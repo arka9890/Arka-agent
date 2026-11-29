@@ -3,6 +3,7 @@ package com.arka.agent
 import android.app.Application
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.arka.agent.core.ApprovalRequest
@@ -710,8 +711,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Gunakan AtomicBoolean untuk menghindari race condition
         if (!desktopAtomic.compareAndSet(false, true)) return
         _desktopBusy.value = true
-        _desktopInstallLog.value = "Menyiapkan apt di Ubuntu…
-"
+        _desktopInstallLog.value = "Menyiapkan apt di Ubuntu…"
         viewModelScope.launch {
             try {
                 val result = repo.installDesktop { chunk ->
