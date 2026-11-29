@@ -22,6 +22,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.launchIn
+
+import java.util.concurrent.atomic.AtomicBoolean
+
 
 /**
  * State seluruh aplikasi.
@@ -117,6 +125,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val desktopSession: StateFlow<DesktopSession?> = _desktopSession.asStateFlow()
 
     private val _desktopBusy = MutableStateFlow(false)
+    private val desktopAtomic = java.util.concurrent.atomic.AtomicBoolean(false)
     val desktopBusy: StateFlow<Boolean> = _desktopBusy.asStateFlow()
 
     /** Log apt saat memasang desktop grafis. */
@@ -170,7 +179,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var autoInstallStarted = false
 
     /** Dialog pengecualian baterai hanya ditampilkan sekali per proses. */
-    private var batteryPromptShown = false
+    private val batteryPromptShown = java.util.concurrent.atomic.AtomicBoolean(false)
 
     init {
         viewModelScope.launch {
@@ -190,6 +199,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _sessions.value.firstOrNull()?.let { selectSession(it.id) }
             autoInstallIfNeeded()
         }
+    
+        // Konsumsi ChatEngine.finished untuk menampilkan notifikasi
+        viewModelScope.launch {
+            ChatEngine.finished.collect { sessionId ->
+                // Cek apakah notifikasi diaktifkan
+                if (settings.value["notifications"] == "false") return@collect
+                
+                // Cek apakah sesi tersembunyi (pengguna tidak di tab Chat)
+                if (!ChatEngine.isHidden(sessionId)) return@collect
+                
+                // Dapatkan sesi dan pesan terakhir
+                val session = sessions.value.find { it.id == sessionId }
+                if (session == null) return@collect
+                
+                // Dapatkan pesan assistant terakhir untuk sesi ini
+                val messages = runCatching { repo.messages(sessionId) }.getOrNull() ?: return@collect
+                val lastAssistantMsg = messages.lastOrNull { it.role == "assistant" }
+                if (lastAssistantMsg == null) return@collect
+                
+                // Tampilkan notifikasi
+                Notifications.newMessage(
+                    context = appContext,
+                    sessionId = sessionId,
+                    title = session.title.takeIf { it.isNotEmpty() } ?: "Pesan baru",
+                    body = lastAssistantMsg.content.takeIf { it.isNotEmpty() } ?: "AI telah membalas"
+                )
+            }
+        }
+
     }
 
     /**
@@ -348,10 +386,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // kalau Activity dibuat ulang saat model masih menjawab, chat tidak
         // ikut terbatalkan. Foreground service menyalakan CPU + jaringan.
         val background = settings.value["background_run"] != "false"
-        if (background && !batteryPromptShown && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-            !BatteryOptimization.isIgnoring(appContext)
+        if (background && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            !BatteryOptimization.isIgnoring(appContext) && batteryPromptShown.compareAndSet(false, true)
         ) {
-            batteryPromptShown = true
             // Dialog sistem sekali jalan. Kalau pengguna menolak, masih bisa
             // mengaktifkannya kapan saja di Setelan → Agent.
             runCatching {
@@ -455,7 +492,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 notify(e.message ?: "Terjadi kesalahan")
             } finally {
-                ChatEngine.finish(sessionId, job)
+                try {
+                    ChatEngine.finish(sessionId, job)
+                } catch (e: Exception) {
+                    // Log error but ensure UI state is reset
+                    Log.e("MainViewModel", "Error in ChatEngine.finish", e)
+                }
                 // Chat selesai: kartu yang masih menggantung tidak relevan lagi.
                 _approval.value = null
                 _question.value = null
@@ -475,8 +517,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             // Beritahu sisi native dulu: flag cancel dicek di loop stream dan
             // eksekusi tool, jadi perintah lama ikut berhenti.
-            runCatching { repo.cancelChat(sessionId) }
+            // Gunakan withTimeout untuk memastikan tidak hang terlalu lama
+            runCatching {
+                withTimeout(5000) {
+                    repo.cancelChat(sessionId)
+                }
+            }
             ChatEngine.cancelJob(sessionId)
+            // Beri sedikit waktu untuk native cleanup sebelum reset UI
+            delay(100)
             _agentStatus.value = ""
             if (_currentSessionId.value == sessionId) {
                 _busy.value = false
@@ -658,41 +707,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Pasang Xvnc + XFCE (~ratusan MB). Output apt ditampilkan di kartu. */
     fun installDesktop() {
-        if (_desktopBusy.value) return
+        // Gunakan AtomicBoolean untuk menghindari race condition
+        if (!desktopAtomic.compareAndSet(false, true)) return
         _desktopBusy.value = true
-        _desktopInstallLog.value = "Menyiapkan apt di Ubuntu…\n"
+        _desktopInstallLog.value = "Menyiapkan apt di Ubuntu…
+"
         viewModelScope.launch {
-            val result = repo.installDesktop { chunk ->
-                val gabung = _desktopInstallLog.value + chunk
-                _desktopInstallLog.value = if (gabung.length > 6_000) {
-                    gabung.takeLast(6_000)
-                } else {
-                    gabung
+            try {
+                val result = repo.installDesktop { chunk ->
+                    val gabung = _desktopInstallLog.value + chunk
+                    _desktopInstallLog.value = if (gabung.length > 6_000) {
+                        gabung.takeLast(6_000)
+                    } else {
+                        gabung
+                    }
                 }
+                result.onFailure { notify(it.message ?: "Gagal memasang desktop") }
+                if (result.isSuccess) refreshDesktop()
+            } finally {
+                _desktopBusy.value = false
+                desktopAtomic.set(false)
             }
-            result.onFailure { notify(it.message ?: "Gagal memasang desktop") }
-            if (result.isSuccess) refreshDesktop()
-            _desktopBusy.value = false
         }
     }
 
     /** Nyalakan Xvnc + XFCE, lalu simpan sesinya untuk viewer. */
     fun startDesktop() {
-        if (_desktopBusy.value) return
+        // Gunakan AtomicBoolean untuk menghindari race condition
+        if (!desktopAtomic.compareAndSet(false, true)) return
         _desktopBusy.value = true
         viewModelScope.launch {
-            val result = runCatching { repo.startDesktop() }
-            result.onSuccess {
-                _desktopSession.value = it
-                refreshDesktop()
+            try {
+                val result = runCatching { repo.startDesktop() }
+                result.onSuccess {
+                    _desktopSession.value = it
+                    refreshDesktop()
+                }
+                result.onFailure { notify(it.message ?: "Gagal menyalakan desktop") }
+            } finally {
+                _desktopBusy.value = false
+                desktopAtomic.set(false)
             }
-            result.onFailure { notify(it.message ?: "Gagal menyalakan desktop") }
-            _desktopBusy.value = false
         }
     }
 
     fun stopDesktop() {
-        if (_desktopBusy.value) return
+        if (desktopAtomic.get()) return  // Gunakan atomic flag untuk konsistensi
         disconnectDesktop()
         viewModelScope.launch {
             runCatching { repo.stopDesktop() }

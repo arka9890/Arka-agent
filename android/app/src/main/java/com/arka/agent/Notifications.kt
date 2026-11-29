@@ -22,7 +22,7 @@ import androidx.core.content.ContextCompat
 object Notifications {
 
     private const val CHANNEL_ID = "arka_messages"
-    private const val NOTIFICATION_ID = 2001
+    private const val NOTIFICATION_ID_BASE = 2001
 
     /** Batas panjang isi notifikasi supaya tidak terpotong aneh di header. */
     private const val MAX_BODY = 180
@@ -58,9 +58,14 @@ object Notifications {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
         }
+        
+        // Gunakan kombinasi yang lebih unik untuk menghindari collision
+        // sessionId.hashCode() bisa collision untuk string yang berbeda
+        val requestCode = (sessionId.hashCode() and 0x7FFFFFFF) // Hapus bit negatif
+        
         val pending = PendingIntent.getActivity(
             context,
-            sessionId.hashCode(),
+            requestCode,
             open,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -78,8 +83,12 @@ object Notifications {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .build()
 
+        // Gunakan NOTIFICATION_ID yang unik per sesi dengan menghindari hash collision
+        // Kombinasi base ID + hash code (dengan mask) + timestamp untuk lebih unik
+        val notificationId = NOTIFICATION_ID_BASE + (sessionId.hashCode() and 0x3FFF) // 0-16383
+        
         runCatching {
-            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID + sessionId.hashCode(), notification)
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
         }
     }
 

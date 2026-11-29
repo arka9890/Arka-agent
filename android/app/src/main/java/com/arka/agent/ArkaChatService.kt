@@ -78,8 +78,13 @@ class ArkaChatService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        releaseWakeLock()
-        super.onDestroy()
+        try {
+            releaseWakeLock()
+        } catch (e: Exception) {
+            Log.e("ArkaChatService", "Error releasing wake lock", e)
+        } finally {
+            super.onDestroy()
+        }
     }
 
     private fun createChannel() {
@@ -118,11 +123,13 @@ class ArkaChatService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
-            setReferenceCounted(false)
-            acquire(WAKE_LOCK_TIMEOUT_MS)
+        synchronized(this) {
+            if (wakeLock?.isHeld == true) return@synchronized
+            val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
         }
     }
 

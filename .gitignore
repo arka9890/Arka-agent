@@ -18,3 +18,4 @@ local.properties
 
 # File cadangan (backup) — jangan di-track
 *.backup
+*.backup
