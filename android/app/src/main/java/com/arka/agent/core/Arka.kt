@@ -110,6 +110,7 @@ object Arka {
     external fun desktopMouse(x: Int, y: Int, click: Boolean): Int
     external fun desktopKey(key: String): Int
     external fun desktopType(text: String): Int
+    external fun gpuProbeText(): String
 
     // --------------------------------------------------------- setting
     external fun settingsJson(): String

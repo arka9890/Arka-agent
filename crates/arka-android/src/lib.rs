@@ -773,6 +773,94 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_desktopType<'local>(
     ))
 }
 
+/// Periksa apakah perangkat mengekspos GPU ke aplikasi dan apakah proot
+/// melihat perangkat yang sama. Hasilnya teks siap baca di UI.
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_gpuProbeText<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    json_result(&mut env, || {
+        fn entries(path: &str) -> Vec<String> {
+            std::fs::read_dir(path)
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(|e| {
+                        e.ok()
+                            .map(|x| x.file_name().to_string_lossy().to_string())
+                    })
+                    .collect()
+                })
+                .unwrap_or_default()
+        }
+        fn prop(key: &str) -> String {
+            std::process::Command::new("getprop")
+                .arg(key)
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string())
+        }
+
+        let dri = entries("/dev/dri");
+        let drm = entries("/sys/class/drm");
+        let mut out = String::new();
+        out.push_str("=== PERANGKAT ANDROID ===\n");
+        out.push_str(&format!("Model      : {}\n", prop("ro.product.model")));
+        out.push_str(&format!("Chipset    : {}\n", prop("ro.board.platform")));
+        out.push_str(&format!("Hardware   : {}\n", prop("ro.hardware")));
+        out.push_str(&format!("Android    : {}\n", prop("ro.build.version.release")));
+        out.push_str(&format!(
+            "/dev/dri   : {}\n",
+            if dri.is_empty() { "TIDAK ADA".to_string() } else { dri.join(", ") }
+        ));
+        out.push_str(&format!(
+            "/sys/class/drm : {}\n",
+            if drm.is_empty() { "TIDAK ADA".to_string() } else { drm.join(", ") }
+        ));
+        for dev in ["/dev/kgsl-3d0", "/dev/mali0", "/dev/nvidia0"] {
+            out.push_str(&format!("{dev:<15}: {}\n", std::path::Path::new(dev).exists()));
+        }
+        for lib in [
+            "/system/lib64/libEGL.so",
+            "/system/lib64/libGLESv2.so",
+            "/system/lib64/libvulkan.so",
+        ] {
+            out.push_str(&format!("{lib:<32}: {}\n", std::path::Path::new(lib).exists()));
+        }
+
+        out.push_str("\n=== DALAM UBUNTU (proot) ===\n");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cmd = "echo '/dev/dri:'; ls -l /dev/dri 2>&1 | head -20; \
+                   echo 'glxinfo:'; command -v glxinfo 2>/dev/null || echo '(tidak ada)'; \
+                   echo 'mesa/GL:'; dpkg -l 2>/dev/null | grep -iE 'mesa|libgl1' | head -10 || true";
+        let (code, guest) = proot_manager::run_capture(
+            cmd,
+            &cancel,
+            &mut |_| {},
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .unwrap_or((-1, "Gagal menjalankan pemeriksaan di Ubuntu".to_string()));
+        out.push_str(&guest);
+        out.push_str(&format!("\n(exit {code})\n"));
+        if dri.is_empty() {
+            out.push_str(
+                "\nKESIMPULAN: perangkat tidak mengekspos /dev/dri ke aplikasi. \
+                 Akselerasi GPU lewat proot tidak memungkinkan; VirGL pun butuh \
+                 dukungan EGL/DRM dari perangkat.\n",
+            );
+        } else {
+            out.push_str(
+                "\nKESIMPULAN: /dev/dri tersedia. VirGL/Mesa berpotensi dipakai, \
+                 tapi perlu biner virglrenderer khusus Android dan belum teruji.\n",
+            );
+        }
+        Ok(out)
+    })
+}
+
 // -------------------------------------------------------------- settings
 
 /// Prompt sistem bawaan (isi awal editor prompt di Setelan).

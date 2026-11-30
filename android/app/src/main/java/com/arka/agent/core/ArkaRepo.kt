@@ -460,6 +460,8 @@ class ArkaRepo(private val context: Context) {
 
     suspend fun desktopType(text: String): Int = io { Arka.desktopType(text) }
 
+    suspend fun gpuProbe(): String = io { Arka.gpuProbeText() }
+
     /**
      * Jalankan perintah di Ubuntu. Output mengalir ke [onOutput]; nilai
      * kembalian adalah exit code (-1 kalau gagal/dihentikan).

@@ -74,6 +74,7 @@ fun DesktopScreen(
     val log by vm.desktopInstallLog.collectAsState()
     val frame by vm.desktopFrame.collectAsState()
     val state by vm.desktopState.collectAsState()
+    val gpuProbe by vm.gpuProbe.collectAsState()
     var typed by remember { mutableStateOf("") }
 
     // Sambung ulang hanya kalau sesinya berubah. Pindah tab tidak memutus
@@ -132,6 +133,21 @@ fun DesktopScreen(
                     ) {
                         Text(if (busy) "Memasang…" else tr("Pasang desktop", "Install desktop", "導入"))
                     }
+                    OutlinedButton(onClick = { vm.checkGpu() }, enabled = !busy) {
+                        Text(tr("Cek GPU", "Check GPU", "GPU 確認"))
+                    }
+                }
+                if (gpuProbe.isNotBlank()) {
+                    Spacer(Modifier.height(Space.sm))
+                    Text(
+                        gpuProbe,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = clay.muted,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 240.dp)
+                            .verticalScroll(rememberScrollState()),
+                    )
                 }
             }
         }

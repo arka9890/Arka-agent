@@ -144,6 +144,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _desktopPointerCount = MutableStateFlow(0)
     val desktopPointerCount: StateFlow<Int> = _desktopPointerCount.asStateFlow()
 
+    private val _gpuProbe = MutableStateFlow("")
+    val gpuProbe: StateFlow<String> = _gpuProbe.asStateFlow()
+
     /** Klien VNC dimiliki ViewModel supaya tidak putus saat tab berganti. */
     private var vncClient: VncClient? = null
 
@@ -704,6 +707,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshDesktop() = viewModelScope.launch {
         _desktopStatus.value = runCatching { repo.desktopStatus() }
             .getOrDefault(DesktopStatus())
+    }
+
+    /** Periksa dukungan GPU perangkat + apa yang terlihat Ubuntu di proot. */
+    fun checkGpu() {
+        if (_desktopBusy.value) return
+        _desktopBusy.value = true
+        _gpuProbe.value = "Memeriksa perangkat dan Ubuntu…"
+        viewModelScope.launch {
+            val hasil = runCatching { repo.gpuProbe() }
+            _gpuProbe.value = hasil.getOrElse { "Gagal memeriksa GPU: ${it.message}" }
+            _desktopBusy.value = false
+        }
     }
 
     /** Pasang Xvnc + XFCE (~ratusan MB). Output apt ditampilkan di kartu. */
