@@ -23,8 +23,10 @@ use serde_json::json;
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::JNIEnv;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 // Permintaan batal instalasi & eksekusi terminal (global: hanya satu yang
 // boleh berjalan sekaligus).
@@ -52,6 +54,14 @@ fn cancel_token(source: &'static AtomicBool) -> std::sync::Arc<AtomicBool> {
         }
     });
     token
+}
+
+fn tail_str(s: &str, n: usize) -> String {
+    let v: Vec<char> = s.chars().collect();
+    if v.len() <= n {
+        return s.to_string();
+    }
+    v[v.len() - n..].iter().collect()
 }
 
 fn fail(env: &mut JNIEnv, msg: impl AsRef<str>) {
@@ -771,6 +781,150 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_desktopType<'local>(
     xdotool(&format!(
         "DISPLAY=:1 xdotool type --clearmodifiers --delay 12 -- '{escaped}'"
     ))
+}
+
+// ------------------------------------------------------------- VirGL (GPU)
+
+static VIRGL_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+fn virgl_child() -> &'static Mutex<Option<Child>> {
+    VIRGL_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+/// Siapkan server VirGL Android + pustaka ANGLE, lalu nyalakan.
+///
+/// Server harus berjalan DI HOST (Android), bukan di proot, karena ia memakai
+/// EGL/GLES Android. Proot Ubuntu disambung lewat socket /tmp/.virgl_test.
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_gpuEnableText<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    json_result(&mut env, || {
+        use std::fs;
+        use std::time::Duration;
+
+        let base = paths::data_dir()?.join("virgl");
+        let lib = base.join("lib");
+        let tmp = base.join("tmp");
+        fs::create_dir_all(&lib).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+
+        let workspace = paths::workspace()?;
+        let setup = workspace.join(".virgl-setup");
+        fs::create_dir_all(&setup).map_err(|e| e.to_string())?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .build()
+            .map_err(|e| e.to_string())?;
+        for (name, url) in [
+            (
+                "virgl.deb",
+                "https://github.com/ar37-rs/virgl-angle/releases/download/latest/virglrenderer_1.1.1-latest_aarch64.deb",
+            ),
+            (
+                "angle.deb",
+                "https://github.com/ar37-rs/virgl-angle/releases/download/latest/angle-android_2.1.24570_minimal.deb",
+            ),
+        ] {
+            let bytes = client
+                .get(url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.bytes())
+                .map_err(|e| format!("Gagal mengunduh {name}: {e}"))?;
+            fs::write(setup.join(name), bytes).map_err(|e| e.to_string())?;
+        }
+
+        // Ekstrak memakai dpkg-deb di dalam Ubuntu (host tidak punya dpkg-deb).
+        let extract = "mkdir -p /root/storage/.virgl-root; \
+                       dpkg-deb -x /root/storage/.virgl-setup/angle.deb /root/storage/.virgl-root; \
+                       dpkg-deb -x /root/storage/.virgl-setup/virgl.deb /root/storage/.virgl-root";
+        let cancel = AtomicBool::new(false);
+        let (code, out) = proot_manager::run_capture(
+            extract,
+            &cancel,
+            &mut |_| {},
+            Some(Duration::from_secs(300)),
+        )?;
+        if code != 0 {
+            return Err(format!("Gagal mengekstrak VirGL (exit {code}): {}", tail_str(&out, 500)));
+        }
+
+        let prefix = workspace.join(".virgl-root/data/data/com.termux/files/usr");
+        let angle = prefix.join("opt/angle-android/gl");
+        let renderer = prefix.join("lib");
+        for (from, to) in [
+            (angle.join("libEGL_angle.so"), "libEGL.so.1"),
+            (angle.join("libGLESv2_angle.so"), "libGLESv2.so.2"),
+            (angle.join("libGLESv1_CM_angle.so"), "libGLESv1_CM.so.1"),
+            (angle.join("libfeature_support_angle.so"), "libfeature_support_angle.so"),
+            (renderer.join("libvirglrenderer.so.1.9.1"), "libvirglrenderer.so.1"),
+        ] {
+            if from.is_file() {
+                fs::copy(&from, lib.join(to)).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let server = paths::native_lib_dir()?.join("libvirgl_test_server.so");
+        if !server.is_file() {
+            return Err("Biner server VirGL tidak ada di APK (arm64-v8a).".to_string());
+        }
+        let sock = tmp.join(".virgl_test");
+        let mut cmd = Command::new(&server);
+        cmd.arg("--use-egl-surfaceless")
+            .arg("--use-gles")
+            .env("LD_LIBRARY_PATH", lib.to_string_lossy().to_string())
+            .env("TMPDIR", tmp.to_string_lossy().to_string())
+            .env("VTEST_SOCKET_NAME", sock.to_string_lossy().to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        if let Some(mut old) = virgl_child().lock().map_err(|e| e.to_string())?.take() {
+            unsafe { libc::kill(-(old.id() as i32), libc::SIGKILL) };
+            let _ = old.wait();
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Gagal menjalankan server VirGL: {e}"))?;
+        *virgl_child()
+            .lock()
+            .map_err(|e| e.to_string())? = Some(child);
+        proot_manager::set_gpu_active(true);
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(format!(
+            "Server VirGL aktif. Socket: {} ({})",
+            sock.display(),
+            if sock.exists() { "ada" } else { "belum ada" }
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_gpuDisable<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    unit_result(&mut env, || {
+        proot_manager::set_gpu_active(false);
+        if let Some(mut child) = virgl_child()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .take()
+        {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+        }
+        Ok(())
+    })
 }
 
 /// Periksa apakah perangkat mengekspos GPU ke aplikasi dan apakah proot

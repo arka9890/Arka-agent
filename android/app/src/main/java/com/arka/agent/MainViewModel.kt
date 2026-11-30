@@ -147,6 +147,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _gpuProbe = MutableStateFlow("")
     val gpuProbe: StateFlow<String> = _gpuProbe.asStateFlow()
 
+    private val _gpuStatus = MutableStateFlow("")
+    val gpuStatus: StateFlow<String> = _gpuStatus.asStateFlow()
+
     /** Klien VNC dimiliki ViewModel supaya tidak putus saat tab berganti. */
     private var vncClient: VncClient? = null
 
@@ -709,6 +712,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .getOrDefault(DesktopStatus())
     }
 
+    /** Aktif/nonaktif VirGL. Berlaku saat desktop dinyalakan berikutnya. */
+    fun setGpuAccel(on: Boolean) {
+        updateSetting("gpu_accel", on.toString())
+        if (!on) {
+            viewModelScope.launch {
+                runCatching { repo.gpuDisable() }
+                _gpuStatus.value = ""
+            }
+        }
+    }
+
     /** Periksa dukungan GPU perangkat + apa yang terlihat Ubuntu di proot. */
     fun checkGpu() {
         if (_desktopBusy.value) return
@@ -753,6 +767,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _desktopBusy.value = true
         viewModelScope.launch {
             try {
+                // GPU VirGL (eksperimen) harus dinyalakan SEBELUM Xvnc,
+                // supaya socket /tmp/.virgl_test sudah ada saat Mesa dimulai.
+                if (settings.value["gpu_accel"] == "true") {
+                    _gpuStatus.value = "Menyiapkan server VirGL…"
+                    val gpu = runCatching { repo.gpuEnable() }
+                    _gpuStatus.value = gpu.getOrElse { "Gagal VirGL: ${it.message}" }
+                }
                 val result = runCatching { repo.startDesktop() }
                 result.onSuccess {
                     _desktopSession.value = it
@@ -772,6 +793,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             runCatching { repo.stopDesktop() }
                 .onFailure { notify(it.message ?: "Gagal mematikan desktop") }
+            if (settings.value["gpu_accel"] == "true") {
+                runCatching { repo.gpuDisable() }
+                _gpuStatus.value = "VirGL dimatikan."
+            }
             _desktopSession.value = null
             refreshDesktop()
         }

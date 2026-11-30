@@ -111,6 +111,8 @@ object Arka {
     external fun desktopKey(key: String): Int
     external fun desktopType(text: String): Int
     external fun gpuProbeText(): String
+    external fun gpuEnableText(): String
+    external fun gpuDisable()
 
     // --------------------------------------------------------- setting
     external fun settingsJson(): String

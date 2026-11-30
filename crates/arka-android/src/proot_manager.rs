@@ -10,6 +10,7 @@
 
 use crate::ctx;
 use arka_core::events::Events;
+use arka_core::paths;
 use arka_core::shell::{ExecOutcome, Shell};
 use serde::Serialize;
 use serde_json::json;
@@ -493,6 +494,12 @@ fn proot_argv(command: &str, tmp: &Path) -> Result<Vec<String>, String> {
         "-b".into(),
         format!("{}:/root/storage", workspace.to_string_lossy()),
     ];
+    // Saat VirGL aktif, socket /tmp/.virgl_test harus terlihat sama dari
+    // host (tempat server render jalan) dan guest (Mesa virpipe).
+    if gpu_active() {
+        argv.push("-b".into());
+        argv.push(format!("{}:/tmp", virgl_tmp_dir()?.to_string_lossy()));
+    }
     argv.push("/usr/bin/env".into());
     argv.push("-i".into());
     argv.push("HOME=/root".into());
@@ -501,6 +508,13 @@ fn proot_argv(command: &str, tmp: &Path) -> Result<Vec<String>, String> {
     argv.push("LANG=C.UTF-8".into());
     argv.push(format!("PROOT_LOADER={}", loader.to_string_lossy()));
     argv.push(format!("PROOT_TMP_DIR={}", tmp.to_string_lossy()));
+    if gpu_active() {
+        argv.push("LIBGL_ALWAYS_SOFTWARE=1".into());
+        argv.push("GALLIUM_DRIVER=virpipe".into());
+        argv.push("MESA_NO_ERROR=1".into());
+        argv.push("MESA_GLES_VERSION_OVERRIDE=3.1".into());
+        argv.push("VTEST_SOCKET_NAME=/tmp/.virgl_test".into());
+    }
     argv.push("/bin/bash".into());
     argv.push("-lc".into());
     argv.push(command.to_string());
@@ -546,6 +560,25 @@ fn spawn_proot(command: &str, tmp: &Path) -> Result<std::process::Child, String>
 /// Lock dipegang sampai child selesai, bukan cuma saat spawn. Callback tetap
 /// milik thread pemanggil (tidak dipindah), jadi aman.
 static TOOL_LOCK: Mutex<()> = Mutex::new(());
+
+/// Apakah sesi desktop memakai VirGL. Dibaca `proot_argv` supaya semua
+/// perintah di dalam Ubuntu melihat socket/encode yang sama.
+static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_gpu_active(active: bool) {
+    GPU_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn gpu_active() -> bool {
+    GPU_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Folder host yang dipakai bersama Ubuntu untuk socket VirGL.
+pub fn virgl_tmp_dir() -> Result<PathBuf, String> {
+    let dir = paths::data_dir()?.join("virgl").join("tmp");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
 
 /// Jalankan perintah dan kembalikan (exit code, gabungan stdout+stderr).
 pub fn run_capture(

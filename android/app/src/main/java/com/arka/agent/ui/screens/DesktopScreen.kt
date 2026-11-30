@@ -26,6 +26,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -69,6 +70,7 @@ fun DesktopScreen(
         return
     }
     val status by vm.desktopStatus.collectAsState()
+    val settings by vm.settings.collectAsState()
     val distro by vm.distro.collectAsState()
     val session by vm.desktopSession.collectAsState()
     val busy by vm.desktopBusy.collectAsState()
@@ -76,6 +78,8 @@ fun DesktopScreen(
     val frame by vm.desktopFrame.collectAsState()
     val state by vm.desktopState.collectAsState()
     val gpuProbe by vm.gpuProbe.collectAsState()
+    val gpuStatus by vm.gpuStatus.collectAsState()
+    val gpuAccel = settings["gpu_accel"] == "true"
     var typed by remember { mutableStateOf("") }
 
     // Sambung ulang hanya kalau sesinya berubah. Pindah tab tidak memutus
@@ -113,6 +117,33 @@ fun DesktopScreen(
                 StatusRow("Server VNC", if (status.vncInstalled) "terpasang" else "belum", status.vncInstalled)
                 StatusRow("Desktop XFCE", if (status.xfceInstalled) "terpasang" else "belum", status.xfceInstalled)
                 StatusRow("Sesi VNC", if (status.running) "berjalan" else "mati", status.running)
+                Spacer(Modifier.height(Space.sm))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("GPU VirGL (eksperimen)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            tr(
+                                "Pakai GPU Android lewat VirGL. Berlaku saat desktop dinyalakan.",
+                                "Use Android GPU via VirGL. Applies on next desktop start.",
+                                "VirGL で Android GPU を使う（再起動時に適用）",
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = clay.muted,
+                        )
+                    }
+                    Switch(checked = gpuAccel, onCheckedChange = { vm.setGpuAccel(it) })
+                }
+                if (gpuStatus.isNotBlank()) {
+                    Text(
+                        gpuStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = clay.accent,
+                    )
+                }
                 if (!status.ubuntu) {
                     Spacer(Modifier.height(Space.sm))
                     Text(
