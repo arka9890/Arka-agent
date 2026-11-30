@@ -508,13 +508,9 @@ fn proot_argv(command: &str, tmp: &Path) -> Result<Vec<String>, String> {
     argv.push("LANG=C.UTF-8".into());
     argv.push(format!("PROOT_LOADER={}", loader.to_string_lossy()));
     argv.push(format!("PROOT_TMP_DIR={}", tmp.to_string_lossy()));
-    if gpu_active() {
-        argv.push("LIBGL_ALWAYS_SOFTWARE=1".into());
-        argv.push("GALLIUM_DRIVER=virpipe".into());
-        argv.push("MESA_NO_ERROR=1".into());
-        argv.push("MESA_GLES_VERSION_OVERRIDE=3.1".into());
-        argv.push("VTEST_SOCKET_NAME=/tmp/.virgl_test".into());
-    }
+    // Jangan paksa virpipe ke SEMUA proses: Xvnc/window manager harus tetap
+    // render dengan software supaya desktop tidak hitam kalau server VirGL
+    // belum siap. Virpipe hanya dipasang ke sesi yang sudah diverifikasi.
     argv.push("/bin/bash".into());
     argv.push("-lc".into());
     argv.push(command.to_string());
@@ -783,7 +779,7 @@ pub fn install_desktop(ev: &dyn Events, cancel: &AtomicBool) -> Result<(), Strin
     }
     let cmd = "apt-get update -qq && \
                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-               tigervnc-standalone-server xfce4 xterm dbus-x11 xdotool";
+               tigervnc-standalone-server xfce4 xterm dbus-x11 xdotool mesa-utils";
     let (code, out) = run_capture(
         cmd,
         cancel,
@@ -847,11 +843,8 @@ pub fn start_desktop() -> Result<String, String> {
                    exec \"$VNC\" :1 -geometry 1024x640 -depth 24 \
                    -rfbport 5901 -localhost yes -ac -SecurityTypes None -desktop Arka \
                    > /tmp/arka-vnc.log 2>&1";
-    let wm_cmd = "export DISPLAY=:1; \
-                  exec /usr/bin/startxfce4 > /tmp/arka-wm.log 2>&1";
     let vnc = spawn_daemon(vnc_cmd)?;
     std::thread::sleep(Duration::from_secs(2));
-    let wm = spawn_daemon(wm_cmd)?;
 
     // Pastikan port benar-benar terbuka sebelum UI mulai menghubungkan viewer.
     let mut ready = false;
@@ -886,11 +879,48 @@ pub fn start_desktop() -> Result<String, String> {
             }
         ));
     }
+    // Uji dulu apakah VirGL benar-benar dipakai. Kalau tidak, jangan
+    // paksakan virpipe ke window manager (gejalanya: layar hitam + kursor).
+    let mut gpu_mode = "software".to_string();
+    if gpu_active() {
+        let cancel = AtomicBool::new(false);
+        let probe = "export DISPLAY=:1; \
+                     LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=virpipe \
+                     MESA_NO_ERROR=1 timeout 15 glxinfo -B 2>&1 | head -30";
+        if let Ok((code, out)) = run_capture(
+            probe,
+            &cancel,
+            &mut |_| {},
+            Some(Duration::from_secs(25)),
+        ) {
+            let low = out.to_lowercase();
+            if code == 0 && (low.contains("virgl") || low.contains("virpipe")) {
+                gpu_mode = "virgl".to_string();
+            }
+        }
+    }
+
+    let prefix = if gpu_mode == "virgl" {
+        "export DISPLAY=:1; export LIBGL_ALWAYS_SOFTWARE=1; \
+         export GALLIUM_DRIVER=virpipe; export MESA_NO_ERROR=1; \
+         export MESA_GLES_VERSION_OVERRIDE=3.1; \
+         export VTEST_SOCKET_NAME=/tmp/.virgl_test; \
+         exec /usr/bin/startxfce4 > /tmp/arka-wm.log 2>&1"
+    } else {
+        "export DISPLAY=:1; exec /usr/bin/startxfce4 > /tmp/arka-wm.log 2>&1"
+    };
+    let wm = spawn_daemon(prefix)?;
     desktop_children()
         .lock()
         .map_err(|e| e.to_string())?
         .extend([vnc, wm]);
-    Ok(json!({"port": 5901, "width": 1024, "height": 640}).to_string())
+    Ok(json!({
+        "port": 5901,
+        "width": 1024,
+        "height": 640,
+        "gpu": gpu_mode,
+    })
+    .to_string())
 }
 
 /// Matikan seluruh grup proses desktop dan bersihkan folder tmp proot-nya.

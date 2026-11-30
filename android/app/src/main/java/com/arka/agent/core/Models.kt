@@ -139,4 +139,5 @@ data class DesktopSession(
     val port: Int = 5901,
     val width: Int = 1024,
     val height: Int = 640,
+    val gpu: String = "",
 )
