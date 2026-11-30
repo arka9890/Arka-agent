@@ -203,12 +203,13 @@ fun DesktopScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = clay.muted,
                 )
-                if (session?.gpu?.isNotBlank() == true) {
+                val sess = session
+                if (sess != null && sess.gpu.isNotBlank()) {
                     Spacer(Modifier.height(Space.sm))
                     Text(
-                        "Render: ${session.gpu}" + if (session.gpu == "software") " (VirGL tidak terpakai)" else "",
+                        "Render: ${sess.gpu}" + if (sess.gpu == "software") " (VirGL tidak terpakai)" else "",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (session.gpu == "virgl") clay.accent else clay.muted,
+                        color = if (sess.gpu == "virgl") clay.accent else clay.muted,
                     )
                 }
                 Spacer(Modifier.height(Space.sm))
