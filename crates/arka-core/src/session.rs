@@ -17,6 +17,13 @@ pub struct Session {
     pub model: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Root workspace sesi ini. Kosong = sesi lama yang belum punya workspace
+    /// sendiri; pemanggil memakai `paths::workspace()` untuk itu.
+    ///
+    /// Disimpan per sesi, bukan global, supaya dua sesi yang berjalan
+    /// bersamaan tidak saling menimpa folder kerja.
+    #[serde(default)]
+    pub workspace: String,
     /// Jumlah pesan; diisi hanya oleh [list].
     #[serde(default)]
     pub message_count: i64,
@@ -41,6 +48,7 @@ pub fn list() -> Result<Vec<Session>, String> {
         let mut stmt = c
             .prepare(
                 "SELECT s.id, s.title, s.provider_id, s.model, s.created_at, s.updated_at,
+                        s.workspace,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
                  FROM sessions s ORDER BY s.updated_at DESC",
             )
@@ -54,7 +62,8 @@ pub fn list() -> Result<Vec<Session>, String> {
                     model: r.get(3)?,
                     created_at: r.get(4)?,
                     updated_at: r.get(5)?,
-                    message_count: r.get(6)?,
+                    workspace: r.get(6)?,
+                    message_count: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -67,7 +76,8 @@ pub fn list() -> Result<Vec<Session>, String> {
 pub fn get(id: &str) -> Result<Session, String> {
     db::with(|c| {
         c.query_row(
-            "SELECT id, title, provider_id, model, created_at, updated_at FROM sessions WHERE id = ?1",
+            "SELECT id, title, provider_id, model, created_at, updated_at, workspace
+             FROM sessions WHERE id = ?1",
             params![id],
             |r| {
                 Ok(Session {
@@ -77,6 +87,7 @@ pub fn get(id: &str) -> Result<Session, String> {
                     model: r.get(3)?,
                     created_at: r.get(4)?,
                     updated_at: r.get(5)?,
+                    workspace: r.get(6)?,
                     message_count: 0,
                 })
             },
@@ -85,14 +96,41 @@ pub fn get(id: &str) -> Result<Session, String> {
     })
 }
 
+/// Id sesi baru (UUID v4).
+///
+/// Dipakai UI untuk menamai folder workspace sesi **sebelum** sesi dibuat,
+/// sehingga id folder sama dengan id sesi dan tidak perlu kolom tambahan.
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Buat sesi baru yang memakai workspace global (perilaku lama).
+///
+/// Dipertahankan untuk pemanggil yang belum memilih folder; UI baru sebaiknya
+/// memakai [`create_in`] supaya sesi punya workspace sendiri.
 pub fn create(
     title: &str,
     provider_id: Option<&str>,
     model: Option<&str>,
 ) -> Result<Session, String> {
+    create_in(title, provider_id, model, "")
+}
+
+/// Buat sesi baru dengan root workspace tertentu.
+///
+/// [workspace] kosong berarti sesi mengikuti workspace global, sama seperti
+/// [`create`]. Path absolut dipakai apa adanya; pemanggil yang bertugas
+/// membuat foldernya (UI) supaya kegagalan pembuatan folder terlihat pengguna
+/// sebelum sesi tercatat.
+pub fn create_in(
+    title: &str,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+    workspace: &str,
+) -> Result<Session, String> {
     let now = db::now_ms();
     let s = Session {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: new_id(),
         title: if title.trim().is_empty() {
             "Sesi baru".to_string()
         } else {
@@ -102,24 +140,45 @@ pub fn create(
         model: model.map(|v| v.to_string()),
         created_at: now,
         updated_at: now,
+        workspace: workspace.trim().to_string(),
         message_count: 0,
     };
     db::with(|c| {
         c.execute(
-            "INSERT INTO sessions (id, title, provider_id, model, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO sessions (id, title, provider_id, model, created_at, updated_at, workspace)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 s.id,
                 s.title,
                 s.provider_id,
                 s.model,
                 s.created_at,
-                s.updated_at
+                s.updated_at,
+                s.workspace
             ],
         )
         .map_err(|e| e.to_string())
     })?;
     Ok(s)
+}
+
+/// Pindahkan sesi ke root workspace lain (dipakai saat pengguna mengganti
+/// folder kerja sesi yang sedang dibuka).
+pub fn set_workspace(session_id: &str, workspace: &str) -> Result<(), String> {
+    db::with(|c| {
+        c.execute(
+            "UPDATE sessions SET workspace = ?2, updated_at = ?3 WHERE id = ?1",
+            params![session_id, workspace.trim(), db::now_ms()],
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|n| {
+            if n == 0 {
+                Err("Sesi tidak ditemukan".into())
+            } else {
+                Ok(())
+            }
+        })
+    })
 }
 
 pub fn rename(id: &str, title: &str) -> Result<(), String> {
@@ -140,6 +199,11 @@ pub fn rename(id: &str, title: &str) -> Result<(), String> {
 }
 
 pub fn delete(id: &str) -> Result<(), String> {
+    // Izin shell/berkas milik sesi ini tidak boleh hidup lebih lama dari
+    // sesinya. Id sesi berupa UUID sehingga tidak akan dipakai ulang, tapi
+    // membiarkan entri izin menumpuk hanya membuang memori dan membuat
+    // pemeriksaan `has` melihat data yang sudah tidak relevan.
+    crate::sandbox::revoke_session(id);
     db::with(|c| {
         c.execute("DELETE FROM messages WHERE session_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -347,4 +411,71 @@ pub fn set_memory(
         .map_err(|e| e.to_string())
         .map(|_| ())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Database uji bersama + kunci, supaya test tidak saling menimpa.
+    ///
+    /// `db::init` hanya berlaku sekali per proses, jadi semua test di sini
+    /// memakai database yang sama dan membersihkan barisnya sendiri.
+    fn db_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("arka-session-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        db::init(&dir.join("session.db").to_string_lossy()).unwrap();
+        db::with(|c| {
+            c.execute("DELETE FROM sessions", [])
+                .map_err(|e| e.to_string())
+                .map(|_| ())
+        })
+        .unwrap();
+        guard
+    }
+
+    #[test]
+    fn sesi_menyimpan_workspace_sendiri() {
+        let _g = db_guard();
+        let s = create_in("Satu", None, None, "/tmp/ws-satu").unwrap();
+        assert_eq!(s.workspace, "/tmp/ws-satu");
+
+        // Dibaca ulang dari database, bukan hanya dari nilai balik `create`.
+        let lagi = get(&s.id).unwrap();
+        assert_eq!(lagi.workspace, "/tmp/ws-satu");
+
+        // Dan muncul di daftar, yang dipakai UI untuk memilih workspace bersama.
+        let daftar = list().unwrap();
+        assert_eq!(daftar[0].workspace, "/tmp/ws-satu");
+    }
+
+    #[test]
+    fn sesi_tanpa_workspace_tetap_kosong() {
+        let _g = db_guard();
+        // Sesi lama (atau pemanggil yang belum memilih folder) harus tetap
+        // bisa dibuat tanpa workspace; pemanggil memakai workspace global.
+        let s = create("Dua", None, None).unwrap();
+        assert_eq!(s.workspace, "");
+        assert_eq!(get(&s.id).unwrap().workspace, "");
+    }
+
+    #[test]
+    fn workspace_sesi_bisa_diganti() {
+        let _g = db_guard();
+        let s = create_in("Tiga", None, None, "/tmp/ws-lama").unwrap();
+        set_workspace(&s.id, "/tmp/ws-baru").unwrap();
+        assert_eq!(get(&s.id).unwrap().workspace, "/tmp/ws-baru");
+    }
+
+    #[test]
+    fn dua_sesi_punya_workspace_berbeda() {
+        let _g = db_guard();
+        let a = create_in("A", None, None, "/tmp/ws-a").unwrap();
+        let b = create_in("B", None, None, "/tmp/ws-b").unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(get(&a.id).unwrap().workspace, "/tmp/ws-a");
+        assert_eq!(get(&b.id).unwrap().workspace, "/tmp/ws-b");
+    }
 }

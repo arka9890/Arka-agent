@@ -24,7 +24,7 @@ object Arka {
 
     // ------------------------------------------------------------- sesi
     external fun sessionsJson(): String
-    external fun createSession(title: String, providerId: String, model: String): String
+    external fun createSession(title: String, providerId: String, model: String, workspace: String): String
     external fun renameSession(id: String, title: String)
     external fun deleteSession(id: String)
     external fun messagesJson(sessionId: String): String
@@ -70,6 +70,7 @@ object Arka {
         providerId: String,
         model: String,
         messagesJson: String,
+        workspace: String,
         cb: ChatCallback,
     ): String
 
@@ -77,6 +78,12 @@ object Arka {
 
     /** Jawab kartu persetujuan skill (dipanggil dari UI). */
     external fun resolveApproval(id: String, approved: Boolean)
+
+    /**
+     * Jawab kartu persetujuan dengan tingkat izin: 0 tolak, 1 izinkan sekali,
+     * 2 izinkan untuk sesi ini.
+     */
+    external fun resolveApprovalChoice(id: String, choice: Int)
 
     /** Jawab kartu pertanyaan pilihan ganda (indeks pilihan). */
     external fun answerQuestion(id: String, choice: Int)

@@ -464,12 +464,29 @@ fn proot_env(tmp: &Path) -> Result<Vec<(String, String)>, String> {
 
 /// Rangkaian argumen proot untuk menjalankan [command] di dalam Ubuntu.
 fn proot_argv(command: &str, tmp: &Path) -> Result<Vec<String>, String> {
+    proot_argv_in(command, tmp, None)
+}
+
+/// Sama seperti [`proot_argv`], tetapi folder kerja bisa ditentukan.
+///
+/// [workspace] `None` = workspace dari setelan (perilaku lama). Agent mengirim
+/// folder sesi supaya tiap sesi punya `/root/storage` sendiri: bind proot
+/// dipetakan ke folder sesi itu, dan cwd di dalam Ubuntu tetap
+/// `/root/storage` sehingga prompt & path yang dilihat model tidak berubah.
+fn proot_argv_in(
+    command: &str,
+    tmp: &Path,
+    workspace: Option<&Path>,
+) -> Result<Vec<String>, String> {
     let proot = ctx::proot_binary()?.ok_or("Binary proot tidak ada di APK ini")?;
     if !is_installed() {
         return Err("Ubuntu 24 belum dipasang".into());
     }
     let rootfs = ctx::rootfs_dir()?;
-    let workspace = ctx::workspace_dir()?;
+    let workspace = match workspace {
+        Some(p) => p.to_path_buf(),
+        None => ctx::workspace_dir()?,
+    };
     let loader = ctx::loader_binary()?.ok_or("Loader proot tidak ada di APK ini")?;
 
     let mut argv: Vec<String> = vec![
@@ -517,8 +534,12 @@ fn proot_argv(command: &str, tmp: &Path) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-fn spawn_proot(command: &str, tmp: &Path) -> Result<std::process::Child, String> {
-    let argv = proot_argv(command, tmp)?;
+fn spawn_proot_in(
+    command: &str,
+    tmp: &Path,
+    workspace: Option<&Path>,
+) -> Result<std::process::Child, String> {
+    let argv = proot_argv_in(command, tmp, workspace)?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     for (k, v) in proot_env(tmp)? {
@@ -583,6 +604,21 @@ pub fn run_capture(
     on_chunk: &mut dyn FnMut(&str),
     timeout: Option<Duration>,
 ) -> Result<(i32, String), String> {
+    run_capture_in(command, cancel, None, on_chunk, timeout)
+}
+
+/// [`run_capture`] dengan folder kerja sesi.
+///
+/// [workspace] `None` = workspace global (terminal manual, diagnostik,
+/// instalasi). Agent mengirim folder sesi supaya sesi terpisah benar-benar
+/// terpisah di tingkat bind proot, bukan hanya di argumen perintah.
+pub fn run_capture_in(
+    command: &str,
+    cancel: &AtomicBool,
+    workspace: Option<&Path>,
+    on_chunk: &mut dyn FnMut(&str),
+    timeout: Option<Duration>,
+) -> Result<(i32, String), String> {
     if cancel.load(Ordering::Relaxed) {
         return Ok((-1, String::new()));
     }
@@ -597,7 +633,7 @@ pub fn run_capture(
     // menimpa file internal proot. Dibersihkan setelah child selesai.
     let tmp = proot_run_tmp_dir()?;
     let result = (|| -> Result<(i32, String), String> {
-        let mut child = spawn_proot(command, &tmp)?;
+        let mut child = spawn_proot_in(command, &tmp, workspace)?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -965,6 +1001,28 @@ impl Shell for ProotShell {
         // Tool chat: 120 detik. Satu perintah macet tidak boleh menghentikan
         // seluruh antrean TOOL_LOCK dan semua chat lain.
         self.exec_with_timeout(command, cancel, on_chunk, Some(Duration::from_secs(120)))
+    }
+
+    fn exec_in(
+        &self,
+        command: &str,
+        cwd: Option<&std::path::Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ExecOutcome, String> {
+        // Batas 120 detik sama seperti `exec`: satu perintah macet tidak boleh
+        // menghentikan antrean TOOL_LOCK dan semua chat lain.
+        if command.trim().is_empty() {
+            return Err("Perintah kosong".into());
+        }
+        let timeout = Some(Duration::from_secs(120));
+        let (code, output) = run_capture_in(command, cancel, cwd, on_chunk, timeout)?;
+        Ok(ExecOutcome {
+            code,
+            output,
+            timed_out: code == -2,
+            canceled: cancel.load(Ordering::Relaxed),
+        })
     }
 
     fn exec_with_timeout(

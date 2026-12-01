@@ -47,6 +47,8 @@ pub enum Msg {
         action: String,
         target: String,
         detail: String,
+        /// Tampilkan tombol "Izinkan untuk sesi ini".
+        allow_session: bool,
     },
     Question {
         /// Sesi asal pertanyaan (`ask_user` memblok thread sesi ini saja).
@@ -109,12 +111,23 @@ impl Events for ChanEvents {
         });
     }
     fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
+        self.approval_scoped(id, action, target, detail, false);
+    }
+    fn approval_scoped(
+        &self,
+        id: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+        allow_session: bool,
+    ) {
         self.send(Msg::Approval {
             session: self.session.clone(),
             id: id.to_string(),
             action: action.to_string(),
             target: target.to_string(),
             detail: detail.to_string(),
+            allow_session,
         });
     }
     fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) {

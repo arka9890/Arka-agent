@@ -64,6 +64,7 @@ fun ApprovalCardDialog(
     request: ApprovalRequest,
     onApprove: () -> Unit,
     onReject: () -> Unit,
+    onApproveSession: () -> Unit = {},
 ) {
     Dialog(
         onDismissRequest = onReject,
@@ -114,8 +115,23 @@ fun ApprovalCardDialog(
                         Text(tr("Tolak", "Reject", "拒否"))
                     }
                     Spacer(Modifier.width(Space.xs))
+                    // Izin bertingkat hanya untuk tool yang memang tidak bisa
+                    // dibatasi per operasi (`run_command`). Default-nya tetap
+                    // "sekali", jadi pengguna harus memilih naik sendiri.
+                    if (request.allowSession) {
+                        TextButton(onClick = onApproveSession) {
+                            Text(tr("Izinkan sesi ini", "Allow for session", "このセッションで許可"))
+                        }
+                        Spacer(Modifier.width(Space.xs))
+                    }
                     Button(onClick = onApprove) {
-                        Text(tr("Izinkan", "Allow", "許可"))
+                        Text(
+                            if (request.allowSession) {
+                                tr("Izinkan sekali", "Allow once", "1 回だけ許可")
+                            } else {
+                                tr("Izinkan", "Allow", "許可")
+                            }
+                        )
                     }
                 }
             }
@@ -385,3 +401,81 @@ private fun uriFor(context: android.content.Context, hostPath: String): Uri =
         // crash — VideoView masih bisa membaca file milik aplikasi sendiri.
         Uri.fromFile(java.io.File(hostPath))
     }
+
+/**
+ * Dialog pemilihan workspace untuk sesi baru.
+ *
+ * Pengguna memilih membuat folder kerja baru (terpisah dari sesi lain) atau
+ * memakai folder sesi lain yang sudah ada. Tanpa pilihan ini, semua sesi
+ * akan berbagi satu folder tanpa disadari.
+ */
+@Composable
+fun NewSessionWorkspaceDialog(
+    sessions: List<com.arka.agent.core.Session>,
+    onNewWorkspace: () -> Unit,
+    onShare: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(
+            Modifier.fillMaxSize().background(Color(0x99000000)),
+            contentAlignment = Alignment.Center,
+        ) {
+            ClayCard(
+                Modifier.fillMaxWidth().padding(Space.lg),
+            ) {
+                Text(
+                    tr("Workspace sesi baru", "Workspace for new session", "新しいセッションのワークスペース"),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Spacer(Modifier.height(Space.sm))
+                Text(
+                    tr(
+                        "Sesi ini bisa punya folder kerja sendiri, atau memakai folder sesi lain yang sudah ada.",
+                        "This session can have its own working folder, or share an existing session's folder.",
+                        "このセッション専用の作業フォルダーを使うか、既存のセッションのフォルダーを共有できます。",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = clay.muted,
+                )
+                Spacer(Modifier.height(Space.md))
+                Button(
+                    onClick = onNewWorkspace,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(tr("Buat workspace baru", "Create new workspace", "新しいワークスペースを作成"))
+                }
+
+                // Hanya workspace yang sudah dipilih tampil di sini: sesi lama
+                // (workspace kosong) memakai folder global dan tidak bisa dibagi.
+                val shared = sessions.filter { it.workspace.isNotBlank() }
+                if (shared.isNotEmpty()) {
+                    Spacer(Modifier.height(Space.sm))
+                    Text(
+                        tr("Atau pakai yang sudah ada:", "Or use an existing one:", "または既存のものを使用:"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = clay.muted,
+                    )
+                    shared.forEach { session ->
+                        TextButton(
+                            onClick = { onShare(session.workspace) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                "${session.title}\n${session.workspace}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(Space.sm))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) {
+                        Text(tr("Batal", "Cancel", "キャンセル"))
+                    }
+                }
+            }
+        }
+    }
+}

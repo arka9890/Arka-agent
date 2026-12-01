@@ -425,6 +425,7 @@ impl ArkaGui {
                 action,
                 target,
                 detail,
+                allow_session,
             } => {
                 // Tambahkan, jangan timpa: sesi lain masih menunggu jawaban.
                 self.state.chat.approvals.push(state::ApprovalCard {
@@ -433,6 +434,7 @@ impl ArkaGui {
                     action,
                     target,
                     detail,
+                    allow_session,
                 });
             }
             Msg::Question {
@@ -922,6 +924,102 @@ impl ArkaGui {
                         .attachments
                         .push(screens::chat::attachment_from(&f));
                     close = true;
+                }
+            }
+            Modal::NewSessionWorkspace => {
+                // Pilihan workspace untuk sesi baru. `pick` menampung aksi
+                // supaya `self.state` tidak dipinjam dua kali di dalam
+                // closure `show`.
+                let mut pick: Option<Option<String>> = None;
+                let shared = self.state.all_session_workspaces();
+                egui::Window::new(
+                    self.state.tr(
+                        "Workspace sesi baru",
+                        "Workspace for new session",
+                        "新しいセッションのワークスペース",
+                    ),
+                )
+                .collapsible(false)
+                .resizable(true)
+                .default_width(440.0 * theme::scale_of(ctx))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(self.state.tr(
+                            "Sesi ini bisa punya folder kerja sendiri, atau memakai                              folder sesi lain yang sudah ada.",
+                            "This session can have its own working folder, or share                              an existing session's folder.",
+                            "このセッション専用の作業フォルダーを使うか、既存のセッションの                             フォルダーを共有できます。",
+                        ))
+                        .size(theme::fs(ui, 13.0))
+                        .color(colors.muted),
+                    );
+                    ui.add_space(theme::SP_SM);
+
+                    if widgets::clay_button(
+                        ui,
+                        colors,
+                        &self.state.tr(
+                            "Buat workspace baru",
+                            "Create new workspace",
+                            "新しいワークスペースを作成",
+                        ),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        pick = Some(None);
+                    }
+
+                    if !shared.is_empty() {
+                        ui.add_space(theme::SP_SM);
+                        ui.label(
+                            RichText::new(self.state.tr(
+                                "Atau pakai workspace yang sudah ada:",
+                                "Or use an existing workspace:",
+                                "または既存のワークスペースを使用:",
+                            ))
+                            .size(theme::fs(ui, 12.0))
+                            .color(colors.muted),
+                        );
+                        for (title, path) in &shared {
+                            let label = format!("{title}\n{path}");
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label).size(theme::fs(ui, 12.0)),
+                                    )
+                                    .fill(colors.surface_raised),
+                                )
+                                .clicked()
+                            {
+                                pick = Some(Some(path.clone()));
+                            }
+                        }
+                    }
+
+                    ui.add_space(theme::SP_SM);
+                    if widgets::clay_button(
+                        ui,
+                        colors,
+                        &self.state.tr("Batal", "Cancel", "キャンセル"),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
+
+                match pick {
+                    Some(None) => {
+                        self.state.create_session_with_new_workspace();
+                        close = true;
+                    }
+                    Some(Some(path)) => {
+                        self.state.create_session_sharing(&path);
+                        close = true;
+                    }
+                    None => {}
                 }
             }
             Modal::ConfirmDelete(id) => {

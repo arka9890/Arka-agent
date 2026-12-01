@@ -16,6 +16,7 @@ pub mod file;
 pub mod memory;
 pub mod paths;
 pub mod prompt;
+pub mod sandbox;
 pub mod provider;
 pub mod secret;
 pub mod session;
@@ -23,6 +24,7 @@ pub mod settings;
 pub mod shell;
 pub mod skill;
 pub mod terminal;
+pub mod tools;
 pub mod ui;
 
 pub use events::{Events, NoopEvents};

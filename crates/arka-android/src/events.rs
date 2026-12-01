@@ -63,11 +63,23 @@ impl Events for JniEvents<'_> {
     }
 
     fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
+        self.approval_scoped(id, action, target, detail, false);
+    }
+
+    fn approval_scoped(
+        &self,
+        id: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+        allow_session: bool,
+    ) {
         let payload = serde_json::json!({
             "id": id,
             "action": action,
             "target": target,
             "detail": detail,
+            "allowSession": allow_session,
         })
         .to_string();
         ju::emit_str(&mut self.env.borrow_mut(), &self.cb, "onApproval", &payload);

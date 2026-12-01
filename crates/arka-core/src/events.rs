@@ -21,6 +21,8 @@ pub enum UiEvent {
         action: String,
         target: String,
         detail: String,
+        /// Tampilkan tombol "Izinkan untuk sesi ini".
+        allow_session: bool,
     },
     Question {
         id: String,
@@ -63,11 +65,22 @@ impl Events for ChannelEvents {
         self.send(UiEvent::Tool(label.to_string(), display.to_string()));
     }
     fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
+        self.approval_scoped(id, action, target, detail, false);
+    }
+    fn approval_scoped(
+        &self,
+        id: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+        allow_session: bool,
+    ) {
         self.send(UiEvent::Approval {
             id: id.to_string(),
             action: action.to_string(),
             target: target.to_string(),
             detail: detail.to_string(),
+            allow_session,
         });
     }
     fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) {
@@ -96,8 +109,8 @@ pub fn drain(rx: &mpsc::Receiver<UiEvent>, ev: &dyn Events) {
             UiEvent::Error(t) => ev.error(&t),
             UiEvent::ToolStart(l) => ev.tool_start(&l),
             UiEvent::Tool(l, d) => ev.tool(&l, &d),
-            UiEvent::Approval { id, action, target, detail } => {
-                ev.approval(&id, &action, &target, &detail)
+            UiEvent::Approval { id, action, target, detail, allow_session } => {
+                ev.approval_scoped(&id, &action, &target, &detail, allow_session)
             }
             UiEvent::Question { id, question, options, files } => {
                 ev.question(&id, &question, &options, &files)
@@ -128,6 +141,19 @@ pub trait Events {
     fn tool(&self, label: &str, display: &str);
     /// Minta persetujuan pengguna (`id` dipakai untuk menjawab).
     fn approval(&self, id: &str, action: &str, target: &str, detail: &str);
+    /// Sama seperti [`Events::approval`], tetapi boleh menampilkan pilihan
+    /// "izinkan untuk sesi ini". Default: teruskan ke versi tanpa pilihan,
+    /// sehingga implementasi lama tetap berjalan.
+    fn approval_scoped(
+        &self,
+        id: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+        _allow_session: bool,
+    ) {
+        self.approval(id, action, target, detail)
+    }
     /// Pertanyaan pilihan ganda + pratinjau file.
     fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]);
     /// Progres operasi panjang (0–100).

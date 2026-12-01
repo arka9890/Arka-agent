@@ -20,7 +20,35 @@ use std::time::{Duration, Instant};
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static APPROVALS: OnceLock<Mutex<HashMap<String, mpsc::Sender<bool>>>> = OnceLock::new();
+static APPROVALS: OnceLock<Mutex<HashMap<String, mpsc::Sender<i32>>>> = OnceLock::new();
+
+/// Jawaban kartu persetujuan.
+///
+/// Dulu hanya `bool`, tapi kartu sekarang menawarkan "izinkan sekali" lawan
+/// "izinkan untuk sesi ini". Dua-duanya berarti "lanjutkan", jadi pemanggil
+/// lama yang hanya peduli ya/tidak tetap bisa memakai [`ask_approval`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approval {
+    Deny,
+    /// Hanya untuk satu operasi ini.
+    Once,
+    /// Berlaku sampai sesi ditutup.
+    Session,
+}
+
+impl Approval {
+    pub fn allowed(self) -> bool {
+        !matches!(self, Approval::Deny)
+    }
+
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            2 => Approval::Session,
+            1 => Approval::Once,
+            _ => Approval::Deny,
+        }
+    }
+}
 static QUESTIONS: OnceLock<Mutex<HashMap<String, mpsc::Sender<usize>>>> = OnceLock::new();
 
 fn next_id(prefix: &str) -> String {
@@ -35,6 +63,24 @@ pub fn ask_approval(
     detail: &str,
     cancel: &AtomicBool,
 ) -> Result<bool, String> {
+    ask_approval_scoped(ev, action, target, detail, false, cancel)
+        .map(|a| a.allowed())
+}
+
+/// Kartu persetujuan dengan pilihan tingkat izin.
+///
+/// [allow_session] `true` menampilkan tombol "Izinkan untuk sesi ini" di
+/// samping "Izinkan sekali". Dipakai `run_command`, yang tidak bisa dibatasi
+/// per path sehingga pilihan tingkat sesi masuk akal; tool berkas tidak
+/// memakainya karena izinnya memang per operasi.
+pub fn ask_approval_scoped(
+    ev: &dyn Events,
+    action: &str,
+    target: &str,
+    detail: &str,
+    allow_session: bool,
+    cancel: &AtomicBool,
+) -> Result<Approval, String> {
     let id = next_id("apv");
     let (tx, rx) = mpsc::channel();
     APPROVALS
@@ -42,8 +88,8 @@ pub fn ask_approval(
         .lock()
         .map_err(|e| e.to_string())?
         .insert(id.clone(), tx);
-    ev.approval(&id, action, target, detail);
-    let answer = wait_bool(&rx, cancel, ANSWER_TIMEOUT);
+    ev.approval_scoped(&id, action, target, detail, allow_session);
+    let answer = wait_choice(&rx, cancel, ANSWER_TIMEOUT);
     if let Some(map) = APPROVALS.get() {
         if let Ok(mut guard) = map.lock() {
             guard.remove(&id);
@@ -52,19 +98,19 @@ pub fn ask_approval(
     answer
 }
 
-fn wait_bool(
-    rx: &mpsc::Receiver<bool>,
+fn wait_choice(
+    rx: &mpsc::Receiver<i32>,
     cancel: &AtomicBool,
     timeout: Duration,
-) -> Result<bool, String> {
+) -> Result<Approval, String> {
     let deadline = Instant::now() + timeout;
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(v) => return Ok(v),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            Ok(v) => return Ok(Approval::from_code(v)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Approval::Deny),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
-                    return Ok(false);
+                    return Ok(Approval::Deny);
                 }
             }
         }
@@ -109,10 +155,16 @@ pub fn ask_question(
 
 /// Jawaban kartu persetujuan dari UI.
 pub fn resolve_approval(id: &str, approved: bool) {
+    resolve_approval_choice(id, if approved { 1 } else { 0 });
+}
+
+/// Jawaban kartu persetujuan dengan tingkat izin: `0` tolak, `1` sekali,
+/// `2` untuk sesi ini. Nilai lain dianggap tolak.
+pub fn resolve_approval_choice(id: &str, choice: i32) {
     if let Some(map) = APPROVALS.get() {
         if let Ok(mut guard) = map.lock() {
             if let Some(tx) = guard.remove(id) {
-                let _ = tx.send(approved);
+                let _ = tx.send(choice);
             }
         }
     }

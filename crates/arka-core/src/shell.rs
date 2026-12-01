@@ -52,6 +52,26 @@ pub trait Shell: Send + Sync {
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ExecOutcome, String>;
 
+    /// Jalankan perintah di folder kerja tertentu.
+    ///
+    /// Dipisah dari [`exec`] karena `exec` memakai workspace global, sedangkan
+    /// agent menjalankan perintah atas nama **satu sesi** yang bisa punya
+    /// folder sendiri. Implementasi yang tidak mendukung cwd per sesi boleh
+    /// memakai default (meneruskan ke [`exec`]), tetapi platform yang punya
+    /// workspace sendiri (Windows: `cwd`, Android: bind proot) wajib
+    /// mengimplementasikannya — kalau tidak, sesi akan diam-diam berbagi
+    /// folder.
+    fn exec_in(
+        &self,
+        command: &str,
+        cwd: Option<&std::path::Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ExecOutcome, String> {
+        let _ = cwd;
+        self.exec(command, cancel, on_chunk)
+    }
+
     /// [`exec`] dengan batas waktu (detik). Default mengabaikan [timeout].
     ///
     /// Dipisah dari [`exec`] karena dua pemanggil punya kebutuhan berbeda:

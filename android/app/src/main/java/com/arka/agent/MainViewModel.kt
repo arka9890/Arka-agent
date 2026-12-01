@@ -333,6 +333,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .onFailure { notify(it.message ?: "Gagal menjawab persetujuan") }
     }
 
+    /**
+     * Jawab kartu persetujuan dengan tingkat izin:
+     * 0 tolak, 1 izinkan sekali, 2 izinkan untuk sesi ini.
+     */
+    fun resolveApprovalChoice(id: String, choice: Int) = viewModelScope.launch {
+        _approval.value = null
+        runCatching { repo.resolveApprovalChoice(id, choice) }
+            .onFailure { notify(it.message ?: "Gagal menjawab persetujuan") }
+    }
+
     /** Jawab kartu pertanyaan pilihan ganda. Kartu lain tetap menunggu. */
     fun answerQuestion(id: String, choice: Int) = viewModelScope.launch {
         _questions.value = _questions.value.filterNot { it.id == id }
@@ -376,10 +386,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun newSession() = viewModelScope.launch {
+    /**
+     * Buat sesi baru.
+     *
+     * [workspace] kosong = buat folder workspace baru untuk sesi ini. Isi
+     * dengan path folder sesi lain = pakai bersama (mis. melanjutkan proyek
+     * yang sama di sesi berbeda).
+     */
+    fun newSession(workspace: String = "") = viewModelScope.launch {
         val provider = _providers.value.firstOrNull { it.isDefault } ?: _providers.value.firstOrNull()
         runCatching {
-            val s = repo.createSession("Sesi baru", provider?.id, provider?.model)
+            val ws = workspace.ifBlank { repo.newSessionWorkspace() }
+            val s = repo.createSession("Sesi baru", provider?.id, provider?.model, ws)
             // Tunggu daftar sesi terisi dulu supaya UI tidak sempat menampilkan
             // layar "belum ada sesi" setelah menekan tombol buat sesi.
             reloadSessions()
@@ -523,6 +541,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     providerId = provider?.id,
                     model = session?.model ?: provider?.model,
                     history = history,
+                    // Workspace sesi ini (kosong = sesi lama → global).
+                    workspace = session?.workspace.orEmpty(),
                     onDelta = { delta ->
                         // Simpan ke buffer global dulu supaya UI baru yang
                         // dibuat ulang tetap bisa menampilkan jawaban yang

@@ -157,6 +157,9 @@ pub struct ApprovalCard {
     pub action: String,
     pub target: String,
     pub detail: String,
+    /// Tampilkan tombol "Izinkan untuk sesi ini" (`run_command`). Tool berkas
+    /// tidak memakainya karena izinnya memang per operasi.
+    pub allow_session: bool,
 }
 
 /// Kartu pertanyaan pilihan ganda (`ask_user`).
@@ -509,6 +512,11 @@ pub struct FilesUi {
     /// Pemilih ini dipakai bila platform tidak punya dialog OS (Linux saat
     /// pengembangan) — dan tetap berguna sebagai uji CI karena bisa diklik.
     pub picker_dir: Option<PathBuf>,
+    /// Workspace sesi yang sedang ditampilkan tab File.
+    ///
+    /// `None` = workspace global. Diisi saat pengguna memilih workspace sesi
+    /// tertentu, sehingga satu tab File bisa membuka workspace semua sesi.
+    pub session_root: Option<PathBuf>,
 }
 
 impl Default for FilesUi {
@@ -520,6 +528,7 @@ impl Default for FilesUi {
             new_folder: None,
             confirm_trash: None,
             picker_dir: None,
+            session_root: None,
         }
     }
 }
@@ -661,6 +670,9 @@ pub enum Modal {
     ConfirmDelete(String),
     /// Pemilih berkas lampiran (di dalam aplikasi).
     PickFile,
+    /// Pilih workspace untuk sesi baru: buat folder baru, atau pakai folder
+    /// sesi yang sudah ada.
+    NewSessionWorkspace,
 }
 
 impl AppState {
@@ -1179,7 +1191,50 @@ impl AppState {
         }
     }
 
+    /// Buka dialog pemilihan workspace untuk sesi baru.
+    ///
+    /// Sesi baru tidak langsung dibuat: pengguna memilih dulu mau workspace
+    /// baru (kosong, terpisah) atau memakai workspace yang sudah ada. Tanpa
+    /// pilihan ini, setiap sesi akan diam-diam berbagi satu folder — persis
+    /// yang ingin dihindari.
+    pub fn request_new_session(&mut self) {
+        self.modal = Modal::NewSessionWorkspace;
+    }
+
+    /// Buat sesi dengan workspace baru di bawah folder induk sesi.
+    ///
+    /// Nama folder memakai id sesi supaya unik dan tidak bentrok; dibuat lebih
+    /// dulu supaya kegagalan pembuatan folder terlihat sebelum sesi tercatat.
+    pub fn create_session_with_new_workspace(&mut self) {
+        let dir = self.sessions_root().join(arka_core::session::new_id());
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notify(format!(
+                "{} {}: {e}",
+                self.tr("Gagal membuat workspace", "Failed to create workspace", "ワークスペースの作成に失敗しました"),
+                dir.display()
+            ));
+            return;
+        }
+        self.create_session_in(&dir.to_string_lossy());
+    }
+
+    /// Buat sesi yang memakai folder sesi lain sebagai workspace bersama.
+    pub fn create_session_sharing(&mut self, workspace: &str) {
+        self.create_session_in(workspace);
+    }
+
+    /// Folder induk semua workspace sesi.
+    pub fn sessions_root(&self) -> PathBuf {
+        self.paths.data_dir.join("sessions")
+    }
+
+    /// Buat sesi dengan workspace baru tanpa dialog — dipakai saat aplikasi
+    /// start dengan daftar sesi kosong, ketika tidak ada yang bisa ditanya.
     pub fn create_session(&mut self) {
+        self.create_session_with_new_workspace();
+    }
+
+    fn create_session_in(&mut self, workspace: &str) {
         let provider = if self.chat.provider_id.is_empty() {
             None
         } else {
@@ -1190,18 +1245,51 @@ impl AppState {
         } else {
             Some(self.chat.model.clone())
         };
-        match arka_core::session::create(
+        match arka_core::session::create_in(
             &self.tr("Sesi baru", "New session", "新しいセッション"),
             provider.as_deref(),
             model.as_deref(),
+            workspace,
         ) {
             Ok(s) => {
                 self.refresh_sessions();
                 self.open_session(s.id);
                 self.chat.focus_input = true;
+                self.modal = Modal::None;
             }
             Err(e) => self.notify(e),
         }
+    }
+
+    /// Workspace sesi yang sedang dibuka, atau workspace global kalau sesi
+    /// belum punya sendiri (sesi lama).
+    pub fn session_workspace(&self) -> PathBuf {
+        let Some(id) = self.active_session.as_deref() else {
+            return self.workspace();
+        };
+        match arka_core::session::get(id) {
+            Ok(s) if !s.workspace.trim().is_empty() => PathBuf::from(s.workspace),
+            _ => self.workspace(),
+        }
+    }
+
+    /// Workspace semua sesi, untuk tab File dan pilihan workspace bersama.
+    ///
+    /// Mengembalikan pasangan (judul sesi, path). Duplikat dibuang supaya dua
+    /// sesi yang berbagi folder tidak tampil dua kali.
+    pub fn all_session_workspaces(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for s in arka_core::session::list().unwrap_or_default() {
+            let ws = s.workspace.trim();
+            if ws.is_empty() {
+                continue;
+            }
+            if out.iter().any(|(_, p)| p == ws) {
+                continue;
+            }
+            out.push((s.title, ws.to_string()));
+        }
+        out
     }
 
     pub fn delete_session(&mut self, id: &str) {

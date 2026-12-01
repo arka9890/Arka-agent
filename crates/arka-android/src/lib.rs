@@ -140,10 +140,12 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_createSession<'local>(
     title: JString<'local>,
     provider_id: JString<'local>,
     model: JString<'local>,
+    workspace: JString<'local>,
 ) -> JString<'local> {
     let title = ju::arg_str(&mut env, &title);
     let provider_id = ju::arg_str(&mut env, &provider_id);
     let model = ju::arg_str(&mut env, &model);
+    let workspace = ju::arg_str(&mut env, &workspace);
     json_result(&mut env, || {
         let p = if provider_id.trim().is_empty() {
             None
@@ -155,7 +157,7 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_createSession<'local>(
         } else {
             Some(model.as_str())
         };
-        let s = session::create(&title, p, m)?;
+        let s = session::create_in(&title, p, m, &workspace)?;
         serde_json::to_string(&s).map_err(|e| e.to_string())
     })
 }
@@ -411,6 +413,7 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_chatStream<'local>(
     provider_id: JString<'local>,
     model: JString<'local>,
     messages_json: JString<'local>,
+    workspace: JString<'local>,
     cb: JObject<'local>,
 ) -> JString<'local> {
     // Argumen dibaca lebih dulu karena `env` kemudian dimiliki JniEvents.
@@ -419,6 +422,7 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_chatStream<'local>(
         provider_id: ju::arg_str(&mut env, &provider_id),
         model: ju::arg_str(&mut env, &model),
         messages_json: ju::arg_str(&mut env, &messages_json),
+        workspace: ju::arg_str(&mut env, &workspace),
     };
 
     let events = JniEvents::new(env, cb);
@@ -452,6 +456,19 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_resolveApproval<'local>(
 ) {
     let id = ju::arg_str(&mut env, &id);
     ui::resolve_approval(&id, approved != 0);
+}
+
+/// Jawaban kartu persetujuan dengan tingkat izin: 0 tolak, 1 sekali,
+/// 2 untuk sesi ini.
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_resolveApprovalChoice<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    id: JString<'local>,
+    choice: jint,
+) {
+    let id = ju::arg_str(&mut env, &id);
+    ui::resolve_approval_choice(&id, choice);
 }
 
 /// Jawaban pertanyaan pilihan ganda dari UI (indeks pilihan, < 0 = batal).

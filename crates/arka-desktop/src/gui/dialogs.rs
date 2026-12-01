@@ -18,15 +18,25 @@ use arka_core::ui;
 /// Terapkan keputusan ke kartu **paling depan** (yang digambar paling atas),
 /// lalu buang dari antrean. Kartu sesi lain tetap menunggu jawabannya.
 pub fn apply_approval(state: &mut AppState, approved: bool) {
+    apply_approval_choice(state, if approved { 1 } else { 0 });
+}
+
+/// Terapkan jawaban kartu dengan tingkat izin: `0` tolak, `1` sekali,
+/// `2` untuk sesi ini.
+pub fn apply_approval_choice(state: &mut AppState, choice: i32) {
     if state.chat.approvals.is_empty() {
         return;
     }
     let card = state.chat.approvals.remove(0);
-    ui::resolve_approval(&card.id, approved);
-    state.notify(if approved {
-        state.tr("Disetujui.", "Approved.", "承認しました。")
-    } else {
-        state.tr("Ditolak.", "Rejected.", "拒否しました。")
+    ui::resolve_approval_choice(&card.id, choice);
+    state.notify(match choice {
+        2 => state.tr(
+            "Diizinkan untuk sesi ini.",
+            "Allowed for this session.",
+            "このセッションで許可しました。",
+        ),
+        1 => state.tr("Diizinkan sekali.", "Allowed once.", "1 回だけ許可しました。"),
+        _ => state.tr("Ditolak.", "Rejected.", "拒否しました。"),
     });
 }
 
@@ -69,7 +79,7 @@ fn approval_window(
     colors: &ClayColors,
     card: &ApprovalCard,
 ) {
-    let mut answer: Option<bool> = None;
+    let mut answer: Option<i32> = None;
     egui::Window::new(state.tr("Izin diperlukan", "Permission needed", "許可が必要です"))
         .collapsible(false)
         .resizable(false)
@@ -90,21 +100,38 @@ fn approval_window(
             }
             ui.add_space(theme::SP_MD);
             ui.horizontal(|ui| {
-                if widgets::clay_button(ui, colors, &state.tr("Setujui", "Approve", "承認"), true)
+                // Izin bertingkat: satu kali (default, paling aman) atau
+                // sampai sesi ditutup. Tool berkas tidak menampilkan pilihan
+                // kedua karena izinnya memang per operasi.
+                let once = if card.allow_session {
+                    state.tr("Izinkan sekali", "Allow once", "1 回だけ許可")
+                } else {
+                    state.tr("Setujui", "Approve", "承認")
+                };
+                if widgets::clay_button(ui, colors, &once, true).clicked() {
+                    answer = Some(1);
+                }
+                if card.allow_session
+                    && widgets::clay_button(
+                        ui,
+                        colors,
+                        &state.tr("Izinkan sesi ini", "Allow for session", "このセッションで許可"),
+                        true,
+                    )
                     .clicked()
                 {
-                    answer = Some(true);
+                    answer = Some(2);
                 }
                 if widgets::clay_button(ui, colors, &state.tr("Tolak", "Reject", "拒否"), true)
                     .clicked()
                 {
-                    answer = Some(false);
+                    answer = Some(0);
                 }
             });
         });
 
     if let Some(a) = answer {
-        apply_approval(state, a);
+        apply_approval_choice(state, a);
     }
 }
 
@@ -293,6 +320,7 @@ mod tests {
             action: "Jalankan perintah".into(),
             target: "ls".into(),
             detail: String::new(),
+            allow_session: true,
         }];
         apply_approval(&mut s, true);
         assert!(s.chat.approvals.is_empty());
@@ -324,6 +352,7 @@ mod tests {
             action: "a".into(),
             target: "b".into(),
             detail: String::new(),
+            allow_session: false,
         }];
         s.chat.questions = vec![QuestionCard {
             session: "sesi-a".into(),

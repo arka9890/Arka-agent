@@ -117,6 +117,9 @@ fun ChatScreen(vm: MainViewModel) {
     var refreshingModels by remember { mutableStateOf(false) }
     var modelInput by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<FileInfo?>(null) }
+    // Dialog pilihan workspace untuk sesi baru: buat folder baru, atau pakai
+    // folder sesi lain yang sudah ada.
+    var newSessionPicker by remember { mutableStateOf(false) }
     val lang = LocalLanguage.current
     val context = LocalContext.current
     val clipboard = remember {
@@ -202,7 +205,7 @@ fun ChatScreen(vm: MainViewModel) {
             )
 
             if (current == null) {
-                EmptyChat(onStart = { vm.newSession() })
+                EmptyChat(onStart = { newSessionPicker = true })
             } else {
                 // Box dengan weight: tinggi daftar pesan dibatasi sisa ruang
                 // kolom, sehingga InputBar selalu terlihat di bawah. Jangan
@@ -267,12 +270,27 @@ fun ChatScreen(vm: MainViewModel) {
                     drawer = false
                 },
                 onNew = {
-                    vm.newSession()
+                    newSessionPicker = true
                     drawer = false
                 },
                 onRename = { id, title -> vm.renameSession(id, title) },
                 onDelete = { id -> vm.deleteSession(id) },
                 onCompact = { id -> vm.compactSession(id) },
+            )
+        }
+
+        if (newSessionPicker) {
+            NewSessionWorkspaceDialog(
+                sessions = sessions,
+                onNewWorkspace = {
+                    newSessionPicker = false
+                    vm.newSession()
+                },
+                onShare = { workspace ->
+                    newSessionPicker = false
+                    vm.newSession(workspace)
+                },
+                onDismiss = { newSessionPicker = false },
             )
         }
 
@@ -283,8 +301,9 @@ fun ChatScreen(vm: MainViewModel) {
         approval?.let { request ->
             ApprovalCardDialog(
                 request = request,
-                onApprove = { vm.resolveApproval(request.id, true) },
-                onReject = { vm.resolveApproval(request.id, false) },
+                onApprove = { vm.resolveApprovalChoice(request.id, 1) },
+                onApproveSession = { vm.resolveApprovalChoice(request.id, 2) },
+                onReject = { vm.resolveApprovalChoice(request.id, 0) },
             )
         }
 

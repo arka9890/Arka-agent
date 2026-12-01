@@ -12,6 +12,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 
 /**
  * Satu-satunya pintu ke [Arka]: membungkus panggilan native dengan
@@ -40,9 +41,9 @@ class ArkaRepo(private val context: Context) {
         json.decodeFromString(Arka.sessionsJson())
     }
 
-    suspend fun createSession(title: String, providerId: String?, model: String?): Session = io {
+    suspend fun createSession(title: String, providerId: String?, model: String?, workspace: String = ""): Session = io {
         json.decodeFromString(
-            Arka.createSession(title, providerId.orEmpty(), model.orEmpty()),
+            Arka.createSession(title, providerId.orEmpty(), model.orEmpty(), workspace),
         )
     }
 
@@ -127,6 +128,8 @@ class ArkaRepo(private val context: Context) {
         providerId: String?,
         model: String?,
         history: List<Message>,
+        /** Root workspace sesi ini; kosong = workspace global (sesi lama). */
+        workspace: String = "",
         onDelta: (String) -> Unit,
         onToolStart: (String) -> Unit = {},
         onTool: (String, String) -> Unit = { _, _ -> },
@@ -146,6 +149,7 @@ class ArkaRepo(private val context: Context) {
                 providerId.orEmpty(),
                 model.orEmpty(),
                 payload,
+                workspace,
                 object : Arka.ChatCallback {
                     override fun onDelta(text: String) = onDelta(text)
                     override fun onDone(fullText: String) {}
@@ -173,6 +177,11 @@ class ArkaRepo(private val context: Context) {
 
     suspend fun resolveApproval(id: String, approved: Boolean) = io {
         Arka.resolveApproval(id, approved)
+    }
+
+    /** Jawab kartu persetujuan dengan tingkat izin (1 sekali, 2 sesi ini). */
+    suspend fun resolveApprovalChoice(id: String, choice: Int) = io {
+        Arka.resolveApprovalChoice(id, choice)
     }
 
     suspend fun answerQuestion(id: String, choice: Int) = io {
@@ -385,6 +394,20 @@ class ArkaRepo(private val context: Context) {
     fun workspaceFile(path: String): File = File(workspaceRoot(), path)
 
     private fun workspaceRoot(): File = File(appContext.filesDir, "workspace")
+
+    /**
+     * Buat folder workspace baru untuk satu sesi dan kembalikan path host-nya.
+     *
+     * Dipakai saat pengguna memilih "buat workspace baru": tiap sesi mendapat
+     * folder sendiri, jadi perintah dari sesi berbeda tidak saling menimpa
+     * berkas. Folder induk `sessions/` sengaja terpisah dari `workspace/`
+     * (workspace global lama) supaya sesi lama tetap jalan apa adanya.
+     */
+    suspend fun newSessionWorkspace(): String = io {
+        val dir = File(File(appContext.filesDir, "sessions"), UUID.randomUUID().toString())
+        dir.mkdirs()
+        dir.absolutePath
+    }
 
     private fun mimeOf(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
         "png" -> "image/png"

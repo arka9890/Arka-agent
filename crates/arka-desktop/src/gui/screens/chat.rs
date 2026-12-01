@@ -48,7 +48,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
                 state.notify(state.tr("Dihentikan.", "Stopped.", "停止しました。"));
             }
         }
-        Action::NewSession => state.create_session(),
+        Action::NewSession => state.request_new_session(),
         Action::Attach => {
             state.chat.pick_dir = state.workspace();
             state.modal = crate::gui::state::Modal::PickFile;
@@ -470,11 +470,18 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
     state.chat.streaming.clear();
     state.chat.unread.remove(&sid);
 
+    // Workspace sesi ini, bukan workspace global: dua sesi bisa berjalan
+    // bersamaan dengan folder berbeda, jadi nilainya harus ikut permintaan.
+    let workspace = state
+        .session_workspace()
+        .to_string_lossy()
+        .to_string();
     let req = ChatRequest {
         session_id: sid,
         provider_id,
         model,
         messages_json,
+        workspace,
     };
     state.chat.engine.start(req, ctx.clone());
 }

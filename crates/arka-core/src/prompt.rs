@@ -104,6 +104,58 @@ pub fn tools_schema(platform: Platform) -> Value {
     json!([{
         "type": "function",
         "function": {
+            "name": "list_files",
+            "description": "Daftar isi satu folder di workspace. Path relatif dihitung dari root workspace. Tidak butuh izin selama masih di dalam workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Folder yang didaftar, relatif terhadap workspace. Kosong = akar workspace." }
+                }
+            }
+        }
+    }, {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Baca satu berkas teks di workspace. Path di luar workspace membutuhkan izin pengguna sekali pakai. Untuk berkas besar atau biner, pakai run_command.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path berkas, relatif terhadap workspace atau absolut." }
+                },
+                "required": ["path"]
+            }
+        }
+    }, {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Tulis atau timpa satu berkas teks di workspace, folder induk dibuat otomatis. Path di luar workspace membutuhkan izin pengguna sekali pakai.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path berkas, relatif terhadap workspace atau absolut." },
+                    "content": { "type": "string", "description": "Isi berkas lengkap." }
+                },
+                "required": ["path", "content"]
+            }
+        }
+    }, {
+        "type": "function",
+        "function": {
+            "name": "delete_path",
+            "description": "Hapus satu berkas atau folder di workspace. Path di luar workspace membutuhkan izin pengguna sekali pakai.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path yang dihapus, relatif terhadap workspace atau absolut." }
+                },
+                "required": ["path"]
+            }
+        }
+    }, {
+        "type": "function",
+        "function": {
             "name": "run_command",
             "description": run_command_desc(platform),
             "parameters": {
@@ -233,6 +285,46 @@ pub fn anthropic_tools_schema(platform: Platform) -> Value {
         workspace
     };
     json!([{
+        "name": "list_files",
+        "description": "Daftar isi satu folder di workspace. Path relatif dihitung dari root workspace. Tidak butuh izin selama masih di dalam workspace.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Folder yang didaftar, relatif terhadap workspace. Kosong = akar workspace." }
+            }
+        }
+    }, {
+        "name": "read_file",
+        "description": "Baca satu berkas teks di workspace. Path di luar workspace membutuhkan izin pengguna sekali pakai. Untuk berkas besar atau biner, pakai run_command.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Path berkas, relatif terhadap workspace atau absolut." }
+            },
+            "required": ["path"]
+        }
+    }, {
+        "name": "write_file",
+        "description": "Tulis atau timpa satu berkas teks di workspace, folder induk dibuat otomatis. Path di luar workspace membutuhkan izin pengguna sekali pakai.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Path berkas, relatif terhadap workspace atau absolut." },
+                "content": { "type": "string", "description": "Isi berkas lengkap." }
+            },
+            "required": ["path", "content"]
+        }
+    }, {
+        "name": "delete_path",
+        "description": "Hapus satu berkas atau folder di workspace. Path di luar workspace membutuhkan izin pengguna sekali pakai.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Path yang dihapus, relatif terhadap workspace atau absolut." }
+            },
+            "required": ["path"]
+        }
+    }, {
         "name": "run_command",
         "description": run_command_desc(platform),
         "input_schema": {
@@ -396,6 +488,10 @@ mod tests {
             assert_eq!(
                 names,
                 vec![
+                    "list_files",
+                    "read_file",
+                    "write_file",
+                    "delete_path",
                     "run_command",
                     "install_skill",
                     "delete_skill",

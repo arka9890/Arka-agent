@@ -12,7 +12,9 @@ use crate::ai::{self, ChatMsg};
 use crate::events::{drain, ChannelEvents, Events};
 use crate::paths::Platform;
 use crate::provider::Provider as AiProvider;
+use crate::sandbox;
 use crate::shell;
+use crate::tools;
 use crate::ui;
 use crate::{memory, paths, prompt, provider, session, settings, skill};
 
@@ -31,6 +33,27 @@ pub struct ChatRequest {
     pub model: String,
     /// Riwayat pesan (JSON array `ai::ChatMsg`).
     pub messages_json: String,
+    /// Root workspace sesi ini (path host).
+    ///
+    /// Dikirim per permintaan, bukan dibaca dari state global: dua sesi bisa
+    /// berjalan bersamaan dengan folder berbeda, dan `paths::workspace()`
+    /// hanya menyimpan satu nilai.
+    pub workspace: String,
+}
+
+impl ChatRequest {
+    /// Root workspace yang berlaku untuk permintaan ini.
+    ///
+    /// Kosong = sesi lama tanpa workspace sendiri; pakai workspace global
+    /// supaya perilakunya sama seperti sebelum fitur ini ada.
+    fn root(&self) -> std::path::PathBuf {
+        let raw = self.workspace.trim();
+        if raw.is_empty() {
+            paths::workspace_current()
+        } else {
+            std::path::PathBuf::from(raw)
+        }
+    }
 }
 
 static CHAT_CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
@@ -256,6 +279,12 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     let mut context_retries = 0usize;
     let platform = platform();
 
+    // Root workspace untuk tool berkas sesi ini. Dibuat sekali di awal
+    // (bukan dibaca ulang tiap tool) supaya perubahan setelan global di
+    // tengah jalan tidak membuat satu sesi berpindah folder di tengah tugas.
+    let tool_root = req.root();
+    let _ = std::fs::create_dir_all(&tool_root);
+
     // Deadline total: tanpa ini satu balasan bisa berjalan berjam-jam dan
     // terasa seperti freeze (apalagi kalau model/combo lambat).
     let started = Instant::now();
@@ -399,6 +428,9 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     let session2 = session_id.clone();
                     let depth2 = depth;
                     let out_chars = tool_output_chars;
+                    // Sub agent mewarisi workspace induk. Tanpa ini ia
+                    // memakai workspace global dan bisa mengubah folder lain.
+                    let ws2 = tool_root.clone();
                     handles.push((
                         idx,
                         scope.spawn(move || {
@@ -415,7 +447,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                             } else {
                                 run_subagent(
                                     &session2, &p2, &model2, &task, depth2, &cancel2, &cev,
-                                    out_chars,
+                                    out_chars, &ws2,
                                 )
                             };
                             (label, msg.clone(), msg)
@@ -463,7 +495,48 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                 }
             }
 
+            // Konteks tool berkas: root sesi ini + alias path di lingkungan
+            // tool (Android melihat workspace sebagai `/root/storage`).
+            let tool_ctx = tools::Ctx {
+                root: &tool_root,
+                alias: tools_alias(),
+                session: &session_id,
+            };
+
             let (tool_label, display, output) = match call.name.as_str() {
+                // ── Tool berkas terstruktur ──────────────────────────────
+                //
+                // Path di-resolve oleh core (bukan shell), jadi batas
+                // workspace benar-benar ditegakkan: `..`, path absolut di
+                // luar root, dan symlink keluar ditolak atau minta izin.
+                "list_files" => {
+                    let label = format!("list_files {}", arg("path"));
+                    match tools::list_files(&tool_ctx, ev, &cancel, &args) {
+                        Ok((full, model_out)) => (label, full, model_out),
+                        Err(e) => (label, e.clone(), e),
+                    }
+                }
+                "read_file" => {
+                    let label = format!("read_file {}", arg("path"));
+                    match tools::read_file(&tool_ctx, ev, &cancel, &args) {
+                        Ok((full, model_out)) => (label, full, model_out),
+                        Err(e) => (label, e.clone(), e),
+                    }
+                }
+                "write_file" => {
+                    let label = format!("write_file {}", arg("path"));
+                    match tools::write_file(&tool_ctx, ev, &cancel, &args) {
+                        Ok((full, model_out)) => (label, full, model_out),
+                        Err(e) => (label, e.clone(), e),
+                    }
+                }
+                "delete_path" => {
+                    let label = format!("delete_path {}", arg("path"));
+                    match tools::delete_path(&tool_ctx, ev, &cancel, &args) {
+                        Ok((full, model_out)) => (label, full, model_out),
+                        Err(e) => (label, e.clone(), e),
+                    }
+                }
                 "install_skill" => {
                     let url = arg("url");
                     let label = format!("install_skill {url}");
@@ -616,8 +689,22 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                         // kosong yang sama sampai habis batas putaran.
                         let msg = "(model mengirim perintah kosong; tool dilewati)".to_string();
                         ("(perintah kosong)".to_string(), msg.clone(), msg)
+                    } else if let Err(denied) =
+                        ensure_shell_allowed(ev, &cancel, &session_id, &command, &tool_root)
+                    {
+                        // Ditolak: jangan jalankan apa pun, tapi tetap kirim
+                        // hasil tool supaya model tahu dan bisa menyesuaikan,
+                        // bukan mengulang perintah yang sama terus.
+                        (command.clone(), denied.clone(), denied)
                     } else {
-                        match shell.exec(&command, &cancel, &mut |chunk| ev.output(chunk)) {
+                        // Perintah dijalankan di workspace sesi ini, bukan
+                        // folder global: dua sesi bisa berjalan bersamaan.
+                        match shell.exec_in(
+                            &command,
+                            Some(&tool_root),
+                            &cancel,
+                            &mut |chunk| ev.output(chunk),
+                        ) {
                             Ok(outcome) => {
                                 let full = outcome.report();
                                 // Terminal boleh menampilkan lebih banyak;
@@ -825,6 +912,21 @@ impl Events for SubEvents<'_> {
         // Persetujuan skill tetap harus dijawab pengguna.
         self.inner.approval(id, action, target, detail);
     }
+    fn approval_scoped(
+        &self,
+        id: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+        allow_session: bool,
+    ) {
+        // Sub agent memakai sesi induk untuk izin shell, jadi pilihan "untuk
+        // sesi ini" harus tetap ada — kalau diteruskan sebagai `approval`
+        // biasa, tombolnya hilang dan pengguna tidak bisa menaikkan izin
+        // saat sub agent yang sedang bekerja.
+        self.inner
+            .approval_scoped(id, action, target, detail, allow_session);
+    }
     fn question(&self, id: &str, question: &str, options: &[String], files: &[serde_json::Value]) {
         self.inner.question(id, question, options, files);
     }
@@ -850,6 +952,7 @@ fn run_subagent(
     cancel: &Arc<AtomicBool>,
     ev: &dyn Events,
     output_chars: usize,
+    workspace: &std::path::Path,
 ) -> String {
     if depth + 1 > MAX_SUBAGENT_DEPTH {
         return format!(
@@ -893,6 +996,7 @@ Kalau tugas di luar kemampuanmu, katakan terus terang.",
         provider_id: p.id.clone(),
         model: model.to_string(),
         messages_json,
+        workspace: workspace.to_string_lossy().to_string(),
     };
     let sub_ev = SubEvents::new(ev);
     ev.progress(0, "Sub agent mulai bekerja…");
@@ -925,6 +1029,66 @@ fn effective_context_budget(p: &AiProvider, model: &str) -> usize {
         Some(window) => (window * 6 / 10)
             .clamp(settings::CONTEXT_BUDGET_MIN, settings::CONTEXT_BUDGET_MAX),
         None => manual,
+    }
+}
+
+/// Gerbang izin untuk `run_command`.
+///
+/// Shell tidak bisa dibatasi per path: perintah bebas bisa `cd /`, memakai
+/// path absolut, atau memanggil `bash -c`. Jadi satu-satunya pilihan yang
+/// jujur adalah meminta izin sebelum shell dijalankan, dengan dua tingkat:
+/// sekali (hanya perintah ini) atau untuk sesi ini (sampai sesi ditutup).
+///
+/// `Ok(())` = boleh jalan.
+fn ensure_shell_allowed(
+    ev: &dyn Events,
+    cancel: &AtomicBool,
+    session_id: &str,
+    command: &str,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    if sandbox::session_shell_allowed(session_id) {
+        return Ok(());
+    }
+    let detail = format!(
+        "Perintah ini akan dijalankan oleh shell di workspace:\n{}\n\n\
+         `run_command` menjalankan shell bebas, jadi batas workspace TIDAK bisa \
+         ditegakkan untuk perintah di dalamnya. Setujui hanya kalau kamu percaya \
+         perintah ini.\n\n         - Izinkan sekali: hanya perintah ini yang berjalan.\n\
+         - Izinkan untuk sesi ini: perintah berikutnya di sesi yang sama tidak \
+           bertanya lagi sampai sesi ditutup.",
+        root.display()
+    );
+    match ui::ask_approval_scoped(
+        ev,
+        "Jalankan perintah shell",
+        &tail_chars(command.to_string(), 300),
+        &detail,
+        true,
+        cancel,
+    )? {
+        ui::Approval::Deny => Err(
+            "Ditolak pengguna: perintah shell tidak dijalankan. Jangan mengulanginya; \
+             pakai tool berkas (list_files/read_file/write_file) atau tanyakan ke pengguna."
+                .to_string(),
+        ),
+        ui::Approval::Once => Ok(()),
+        ui::Approval::Session => {
+            sandbox::grant_session_shell(session_id);
+            Ok(())
+        }
+    }
+}
+
+/// Nama root workspace di lingkungan tempat tool berjalan.
+///
+/// Di Android, tool berjalan di dalam proot sehingga folder yang sama terlihat
+/// sebagai `/root/storage`. Path itu harus dianggap "di dalam workspace",
+/// kalau tidak setiap bacaan yang benar akan dianggap menembus batas.
+fn tools_alias() -> Option<&'static str> {
+    match paths::platform() {
+        Some(Platform::Android) => Some("/root/storage"),
+        _ => None,
     }
 }
 

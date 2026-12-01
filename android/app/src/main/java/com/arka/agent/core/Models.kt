@@ -12,6 +12,8 @@ data class Session(
     val model: String? = null,
     @SerialName("created_at") val createdAt: Long = 0,
     @SerialName("updated_at") val updatedAt: Long = 0,
+    /** Root workspace sesi ini; kosong = sesi lama yang memakai workspace global. */
+    val workspace: String = "",
     @SerialName("message_count") val messageCount: Int = 0,
 )
 
@@ -90,6 +92,8 @@ data class ApprovalRequest(
     val action: String = "",
     val target: String = "",
     val detail: String = "",
+    /** Tampilkan tombol "izinkan untuk sesi ini" (tool `run_command`). */
+    val allowSession: Boolean = false,
 )
 
 /** Lampiran file yang ikut ditampilkan pada kartu pertanyaan. */

@@ -19,7 +19,13 @@ use crate::platform;
 use crate::preview::Content;
 
 pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
-    let root = state.workspace();
+    // Tab File bisa membuka workspace sesi mana pun. Tanpa pilihan ini, tab
+    // hanya menampilkan satu folder padahal tiap sesi punya foldernya sendiri.
+    let root = state
+        .files_ui
+        .session_root
+        .clone()
+        .unwrap_or_else(|| state.workspace());
     let dir = state.files_ui.dir.clone();
 
     // Baca hanya bila folder berubah atau belum pernah dibaca.
@@ -126,12 +132,43 @@ fn header(
     });
 
     ui.add_space(theme::SP_XS);
-    ui.label(
-        RichText::new(root.display().to_string())
-            .size(fs(ui, 12.0))
-            .color(colors.muted)
-            .monospace(),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(root.display().to_string())
+                .size(fs(ui, 12.0))
+                .color(colors.muted)
+                .monospace(),
+        );
+        // Pemilih workspace sesi: hanya muncul kalau ada sesi yang punya
+        // folder sendiri, supaya tampilan biasa tidak dipenuhi menu kosong.
+        let shared = state.all_session_workspaces();
+        if !shared.is_empty() {
+            ui.menu_button(
+                state.tr("Workspace sesi", "Session workspace", "セッションのワークスペース"),
+                |ui| {
+                    let mut pick: Option<Option<PathBuf>> = None;
+                    if ui
+                        .button(state.tr("Workspace global", "Global workspace", "グローバル"))
+                        .clicked()
+                    {
+                        pick = Some(None);
+                    }
+                    for (title, path) in &shared {
+                        if ui.button(format!("{title} — {path}")).clicked() {
+                            pick = Some(Some(PathBuf::from(path)));
+                        }
+                    }
+                    if let Some(choice) = pick {
+                        state.files_ui.session_root = choice;
+                        // Folder yang sedang dibuka relatif terhadap root lama,
+                        // jadi harus direset saat berpindah workspace.
+                        state.files_ui.dir = String::new();
+                        state.files.invalidate();
+                    }
+                },
+            );
+        }
+    });
 }
 
 fn crumbs(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, dir: &str) {

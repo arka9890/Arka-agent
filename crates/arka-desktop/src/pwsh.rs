@@ -144,8 +144,23 @@ impl PwshShell {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<(String, Option<i32>, pump::Collected, bool), String> {
+        self.run_in(script_text, None, cancel, on_chunk)
+    }
+
+    /// [`run`] dengan folder kerja eksplisit.
+    ///
+    /// `None` = workspace dari setelan (perilaku lama). Agent mengirim cwd
+    /// sesi supaya dua sesi yang berjalan bersamaan tidak berbagi folder.
+    fn run_in(
+        &self,
+        script_text: &str,
+        cwd: Option<&std::path::Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<(String, Option<i32>, pump::Collected, bool), String> {
         let encoded = encode::encode(script_text);
-        let (ws, limits) = self.live();
+        let (default_ws, limits) = self.live();
+        let ws = cwd.map(|p| p.to_path_buf()).unwrap_or(default_ws);
         std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
         let mut proc: sys::Proc = sys::spawn(&self.detected.program, &args(&encoded), &ws)?;
         let attached = proc.attached;
@@ -359,6 +374,16 @@ impl Shell for PwshShell {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ExecOutcome, String> {
+        self.exec_in(command, None, cancel, on_chunk)
+    }
+
+    fn exec_in(
+        &self,
+        command: &str,
+        cwd: Option<&std::path::Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ExecOutcome, String> {
         let command = command.trim();
         if command.is_empty() {
             return Err("Perintah kosong".into());
@@ -378,7 +403,7 @@ impl Shell for PwshShell {
         }
 
         let full = script::build(command);
-        let (raw, process_code, collected, _attached) = self.run(&full, cancel, on_chunk)?;
+        let (raw, process_code, collected, _attached) = self.run_in(&full, cwd, cancel, on_chunk)?;
         let (sentinel_code, clean) = script::parse_output(&raw);
 
         // Urutan kepercayaan: batal > penanda > exit code proses.

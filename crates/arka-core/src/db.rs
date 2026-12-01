@@ -50,6 +50,12 @@ pub fn init(path: &str) -> Result<(), String> {
         "ALTER TABLE sessions ADD COLUMN summary_count INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // Workspace per sesi. Kosong = sesi memakai workspace global (perilaku
+    // lama), jadi database yang sudah ada tetap jalan tanpa migrasi data.
+    let _ = conn.execute(
+        "ALTER TABLE sessions ADD COLUMN workspace TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     // Kalau dua thread balapan, yang kalah cukup memakai koneksi pemenang.
     let _ = DB.set(Mutex::new(conn));
     Ok(())
@@ -92,7 +98,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at  INTEGER NOT NULL,
     summary       TEXT NOT NULL DEFAULT '',
     summary_upto  INTEGER NOT NULL DEFAULT 0,
-    summary_count INTEGER NOT NULL DEFAULT 0
+    summary_count INTEGER NOT NULL DEFAULT 0,
+    workspace     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS messages (
