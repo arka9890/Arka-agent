@@ -105,7 +105,7 @@ fun ChatScreen(vm: MainViewModel) {
     val settings by vm.settings.collectAsState()
     val providers by vm.providers.collectAsState()
     val approval by vm.approval.collectAsState()
-    val question by vm.question.collectAsState()
+    val questions by vm.questions.collectAsState()
     val skills by vm.skills.collectAsState()
 
     var drawer by remember { mutableStateOf(false) }
@@ -288,10 +288,17 @@ fun ChatScreen(vm: MainViewModel) {
             )
         }
 
-        question?.let { request ->
+        // Satu dialog per pertanyaan: dua sesi bisa bertanya bersamaan dan
+        // masing-masing menunggu jawabannya sendiri.
+        questions.forEach { request ->
+            // Judul sesi asal pertanyaan. Daftar sesi bisa belum memuat sesi
+            // ini (mis. baru dibuat), jadi dialog memakai id sebagai cadangan.
+            val questionSession = sessions.firstOrNull { it.id == request.sessionId }
             QuestionCardDialog(
                 request = request,
                 onAnswer = { choice -> vm.answerQuestion(request.id, choice) },
+                sessionTitle = questionSession?.title,
+                fromOtherSession = request.sessionId.isNotBlank() && request.sessionId != currentId,
             )
         }
 

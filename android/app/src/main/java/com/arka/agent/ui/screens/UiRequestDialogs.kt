@@ -53,6 +53,7 @@ import com.arka.agent.core.ApprovalRequest
 import com.arka.agent.core.FilePreview
 import com.arka.agent.core.QuestionRequest
 import com.arka.agent.ui.components.ClayCard
+import com.arka.agent.ui.components.ClayPill
 import com.arka.agent.ui.theme.Space
 import com.arka.agent.ui.theme.clay
 import com.arka.agent.ui.tr
@@ -122,11 +123,23 @@ fun ApprovalCardDialog(
     }
 }
 
-/** Kartu pertanyaan pilihan ganda dari model. */
+/**
+ * Kartu pertanyaan pilihan ganda dari model.
+ *
+ * [sessionTitle] adalah judul sesi asal pertanyaan. Pengguna bisa menjalankan
+ * beberapa sesi sekaligus; tanpa label ini kartu dari sesi latar belakang
+ * terlihat sama dengan kartu sesi yang sedang dibuka. `null`/kosong berarti
+ * judul sesi belum termuat — label jatuh ke potongan id sesi.
+ *
+ * [fromOtherSession] menandai pertanyaan yang bukan milik sesi aktif, supaya
+ * pengguna tidak menjawab sambil mengira itu sesi yang sedang dilihat.
+ */
 @Composable
 fun QuestionCardDialog(
     request: QuestionRequest,
     onAnswer: (Int) -> Unit,
+    sessionTitle: String? = null,
+    fromOtherSession: Boolean = false,
 ) {
     Dialog(
         onDismissRequest = { onAnswer(-1) },
@@ -147,6 +160,29 @@ fun QuestionCardDialog(
                     tr("Pertanyaan dari AI", "Question from AI", "AIからの質問"),
                     style = MaterialTheme.typography.titleMedium,
                 )
+                // Label sesi: pembeda utama saat dua sesi berjalan bersamaan.
+                val sessionLabel = sessionTitle?.takeIf { it.isNotBlank() }
+                    ?: request.sessionId.takeIf { it.isNotBlank() }?.takeLast(6)
+                if (sessionLabel != null) {
+                    Spacer(Modifier.height(Space.xs))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ClayPill(
+                            text = tr(
+                                "Sesi: $sessionLabel",
+                                "Session: $sessionLabel",
+                                "セッション: $sessionLabel",
+                            ),
+                            color = clay.accent,
+                        )
+                        if (fromOtherSession) {
+                            Spacer(Modifier.width(Space.xs))
+                            ClayPill(
+                                text = tr("Bukan sesi aktif", "Not the open session", "表示中のセッションではありません"),
+                                color = clay.muted,
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(Space.sm))
                 Text(request.question, style = MaterialTheme.typography.bodyMedium)
                 val previews = request.files.ifEmpty { listOfNotNull(request.file) }

@@ -41,12 +41,16 @@ pub enum Msg {
         display: String,
     },
     Approval {
+        /// Sesi asal permintaan (tool memblok thread sesi ini).
+        session: String,
         id: String,
         action: String,
         target: String,
         detail: String,
     },
     Question {
+        /// Sesi asal pertanyaan (`ask_user` memblok thread sesi ini saja).
+        session: String,
         id: String,
         question: String,
         options: Vec<String>,
@@ -106,6 +110,7 @@ impl Events for ChanEvents {
     }
     fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
         self.send(Msg::Approval {
+            session: self.session.clone(),
             id: id.to_string(),
             action: action.to_string(),
             target: target.to_string(),
@@ -114,6 +119,7 @@ impl Events for ChanEvents {
     }
     fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) {
         self.send(Msg::Question {
+            session: self.session.clone(),
             id: id.to_string(),
             question: question.to_string(),
             options: options.to_vec(),

@@ -219,9 +219,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _approval = MutableStateFlow<ApprovalRequest?>(null)
     val approval: StateFlow<ApprovalRequest?> = _approval.asStateFlow()
 
-    /** Kartu pertanyaan pilihan ganda dari model. */
-    private val _question = MutableStateFlow<QuestionRequest?>(null)
-    val question: StateFlow<QuestionRequest?> = _question.asStateFlow()
+    /**
+     * Kartu pertanyaan pilihan ganda yang menunggu jawaban, urut kedatangan.
+     *
+     * Dulu hanya satu slot: pertanyaan dari sesi kedua menimpa pertanyaan sesi
+     * pertama, dan `finally` satu sesi menghapus kartu sesi lain. Karena
+     * `ask_user` memblok thread sesinya sampai dijawab, kartu yang hilang
+     * berarti sesi itu menunggu sia-sia sampai batas waktu 5 menit.
+     */
+    private val _questions = MutableStateFlow<List<QuestionRequest>>(emptyList())
+    val questions: StateFlow<List<QuestionRequest>> = _questions.asStateFlow()
 
     private val _notice = MutableStateFlow<String?>(null)
 
@@ -326,9 +333,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .onFailure { notify(it.message ?: "Gagal menjawab persetujuan") }
     }
 
-    /** Jawab kartu pertanyaan pilihan ganda. */
+    /** Jawab kartu pertanyaan pilihan ganda. Kartu lain tetap menunggu. */
     fun answerQuestion(id: String, choice: Int) = viewModelScope.launch {
-        _question.value = null
+        _questions.value = _questions.value.filterNot { it.id == id }
         runCatching { repo.answerQuestion(id, choice) }
             .onFailure { notify(it.message ?: "Gagal menjawab pertanyaan") }
     }
@@ -562,7 +569,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         // ditulis dari thread mana pun.
                         _approval.value = request
                     },
-                    onQuestion = { request -> _question.value = request },
+                    onQuestion = { request ->
+                        // Tandai sesi asalnya: pengguna bisa menjalankan dua
+                        // sesi sekaligus, dan kartu pertanyaan harus jelas
+                        // milik sesi mana. Tambahkan (bukan timpa) supaya
+                        // pertanyaan sesi lain tidak hilang.
+                        val tagged = request.copy(sessionId = sessionId)
+                        _questions.value = _questions.value.filterNot { it.id == tagged.id } + tagged
+                    },
                     onProgress = { _, label -> _agentStatus.value = label },
                 )
 
@@ -583,9 +597,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // Log error but ensure UI state is reset
                     Log.e("MainViewModel", "Error in ChatEngine.finish", e)
                 }
-                // Chat selesai: kartu yang masih menggantung tidak relevan lagi.
+                // Chat selesai: hanya kartu milik sesi ini yang tidak relevan
+                // lagi — kartu sesi lain masih ditunggu thread-nya.
                 _approval.value = null
-                _question.value = null
+                _questions.value = _questions.value.filterNot { it.sessionId == sessionId }
                 _agentStatus.value = ""
                 if (_currentSessionId.value == sessionId) {
                     _busy.value = false

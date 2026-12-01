@@ -589,12 +589,13 @@ fn sidebar_membuka_sesi_yang_diklik() {
 #[test]
 fn kartu_persetujuan_bisa_disetujui() {
     let mut h = Harness::with_default_state();
-    h.state_mut().chat.approval = Some(ApprovalCard {
+    h.state_mut().chat.approvals = vec![ApprovalCard {
+        session: "sesi-a".into(),
         id: "apv-uji".into(),
         action: "Jalankan perintah".into(),
         target: "ls -la".into(),
         detail: "menampilkan isi folder".into(),
-    });
+    }];
 
     // Satu frame untuk mengukur jendela (sama seperti dialog Tentang).
     h.frame();
@@ -604,7 +605,7 @@ fn kartu_persetujuan_bisa_disetujui() {
     h.click(rect.center());
     h.frame();
 
-    assert!(h.state().chat.approval.is_none(), "kartu tidak tertutup");
+    assert!(h.state().chat.approvals.is_empty(), "kartu tidak tertutup");
 }
 
 /// Kejadian dari thread agent benar-benar masuk ke state tampilan.
@@ -652,6 +653,7 @@ fn kejadian_agent_mengalir_ke_state_chat() {
 
     h.gui.handle(
         Msg::Approval {
+            session: "s1".into(),
             id: "apv-1".into(),
             action: "Jalankan".into(),
             target: "ls".into(),
@@ -659,7 +661,7 @@ fn kejadian_agent_mengalir_ke_state_chat() {
         },
         &ctx,
     );
-    assert!(h.state().chat.approval.is_some());
+    assert_eq!(h.state().chat.approvals.len(), 1);
 
     h.gui.handle(
         Msg::Finished {

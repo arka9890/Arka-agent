@@ -151,6 +151,8 @@ pub struct ProviderRow {
 /// Kartu persetujuan tool skill yang sedang menunggu jawaban.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalCard {
+    /// Sesi asal permintaan; beberapa sesi bisa berjalan bersamaan.
+    pub session: String,
     pub id: String,
     pub action: String,
     pub target: String,
@@ -160,10 +162,25 @@ pub struct ApprovalCard {
 /// Kartu pertanyaan pilihan ganda (`ask_user`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuestionCard {
+    /// Sesi asal pertanyaan. Beberapa sesi bisa berjalan bersamaan, dan
+    /// `ask_user` memblok sesinya sendiri — tanpa field ini kartu tidak bisa
+    /// dibedakan saat pengguna membuka sesi lain.
+    pub session: String,
     pub id: String,
     pub question: String,
     pub options: Vec<String>,
     pub files: Vec<serde_json::Value>,
+}
+
+impl QuestionCard {
+    /// Judul sesi asal kartu, kalau masih ada di daftar sesi.
+    pub fn session_title<'a>(&self, sessions: &'a [SessionRow]) -> Option<&'a str> {
+        sessions
+            .iter()
+            .find(|s| s.id == self.session)
+            .map(|s| s.title.as_str())
+            .filter(|t| !t.trim().is_empty())
+    }
 }
 
 /// Semua state tab Chat.
@@ -177,8 +194,12 @@ pub struct ChatState {
     /// Teks pencarian di dropdown model.
     pub model_query: String,
     pub auto_scroll: bool,
-    pub approval: Option<ApprovalCard>,
-    pub question: Option<QuestionCard>,
+    /// Kartu persetujuan yang menunggu, urut kedatangan. Satu slot dulu:
+    /// permintaan sesi kedua menimpa sesi pertama, dan sesi yang tertimpa
+    /// menunggu sia-sia sampai batas waktu core.
+    pub approvals: Vec<ApprovalCard>,
+    /// Kartu `ask_user` yang menunggu, urut kedatangan (alasan sama).
+    pub questions: Vec<QuestionCard>,
     pub attachments: Vec<Attachment>,
     pub engine: Engine,
     /// Log perintah agent, ditampilkan di tab Terminal.
@@ -202,8 +223,8 @@ impl Default for ChatState {
             model: String::new(),
             model_query: String::new(),
             auto_scroll: true,
-            approval: None,
-            question: None,
+            approvals: Vec::new(),
+            questions: Vec::new(),
             attachments: Vec::new(),
             engine: Engine::new(),
             terminal_log: String::new(),

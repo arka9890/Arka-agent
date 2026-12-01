@@ -15,42 +15,50 @@ use super::theme::{self, fs, ClayColors};
 use super::widgets;
 use arka_core::ui;
 
-/// Terapkan jawaban persetujuan ke core lalu tutup kartunya.
+/// Terapkan keputusan ke kartu **paling depan** (yang digambar paling atas),
+/// lalu buang dari antrean. Kartu sesi lain tetap menunggu jawabannya.
 pub fn apply_approval(state: &mut AppState, approved: bool) {
-    if let Some(card) = state.chat.approval.take() {
-        ui::resolve_approval(&card.id, approved);
-        state.notify(if approved {
-            state.tr("Disetujui.", "Approved.", "承認しました。")
-        } else {
-            state.tr("Ditolak.", "Rejected.", "拒否しました。")
-        });
+    if state.chat.approvals.is_empty() {
+        return;
     }
+    let card = state.chat.approvals.remove(0);
+    ui::resolve_approval(&card.id, approved);
+    state.notify(if approved {
+        state.tr("Disetujui.", "Approved.", "承認しました。")
+    } else {
+        state.tr("Ditolak.", "Rejected.", "拒否しました。")
+    });
 }
 
-/// Terapkan pilihan jawaban `ask_user` lalu tutup kartunya.
+/// Terapkan pilihan jawaban untuk kartu `ask_user` paling depan.
 pub fn apply_choice(state: &mut AppState, index: usize) {
-    if let Some(card) = state.chat.question.take() {
-        ui::answer_question(&card.id, index as i32);
+    if state.chat.questions.is_empty() {
+        return;
     }
+    let card = state.chat.questions.remove(0);
+    ui::answer_question(&card.id, index as i32);
 }
 
-/// Tutup kartu tanpa menjawab. Core memperlakukan ini sebagai "tidak ada
-/// jawaban" (tool dianggap ditolak / dilewati).
-pub fn dismiss(state: &mut AppState) {
-    if let Some(card) = state.chat.approval.take() {
-        ui::resolve_approval(&card.id, false);
-    }
-    if let Some(card) = state.chat.question.take() {
+/// Tutup kartu pertanyaan tanpa menjawab (tombol "Lewati" / Esc). Core
+/// memperlakukannya sebagai "tidak ada jawaban". Kartu persetujuan tidak
+/// disentuh: menutup satu kartu tidak boleh menolak permintaan sesi lain.
+pub fn dismiss_question(state: &mut AppState) {
+    if !state.chat.questions.is_empty() {
+        let card = state.chat.questions.remove(0);
         ui::answer_question(&card.id, -1);
     }
 }
 
 /// Gambar kartu yang sedang aktif (kalau ada).
+///
+/// Hanya kartu terdepan yang tampil: menumpuk beberapa jendela di tengah
+/// layar membuat tombolnya saling menutupi. Antrean memastikan kartu dari sesi
+/// lain tidak hilang, hanya menunggu giliran.
 pub fn show(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors) {
-    if let Some(card) = state.chat.approval.clone() {
+    if let Some(card) = state.chat.approvals.first().cloned() {
         approval_window(ctx, state, colors, &card);
     }
-    if let Some(card) = state.chat.question.clone() {
+    if let Some(card) = state.chat.questions.first().cloned() {
         question_window(ctx, state, colors, &card);
     }
 }
@@ -106,6 +114,20 @@ fn question_window(
     colors: &ClayColors,
     card: &QuestionCard,
 ) {
+    // Label sesi dihitung sebelum jendela dibuka: closure `show` meminjam
+    // `state` secara mutable, sedangkan daftar sesi ada di dalamnya.
+    let session_label = card
+        .session_title(&state.sessions)
+        .map(str::to_string)
+        .or_else(|| {
+            // Judul belum termuat (sesi baru / daftar belum disegarkan):
+            // potongan id sudah cukup untuk membedakan dua kartu.
+            let id = card.session.trim();
+            (!id.is_empty()).then(|| id.chars().skip(id.chars().count().saturating_sub(6)).collect())
+        });
+    let other_session = !card.session.trim().is_empty()
+        && state.active_session.as_deref() != Some(card.session.as_str());
+
     let mut chosen: Option<usize> = None;
     let mut close = false;
     egui::Window::new(state.tr("Pertanyaan", "Question", "質問"))
@@ -115,6 +137,27 @@ fn question_window(
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.set_max_width(520.0 * theme::scale_of(ctx));
+            // Penanda sesi: pembeda utama saat dua sesi berjalan bersamaan.
+            if let Some(label) = &session_label {
+                ui.horizontal(|ui| {
+                    let text = state.tr(
+                        &format!("Sesi: {label}"),
+                        &format!("Session: {label}"),
+                        &format!("セッション: {label}"),
+                    );
+                    widgets::clay_pill(ui, colors, &text, colors.accent);
+                    if other_session {
+                        ui.add_space(theme::SP_XS);
+                        let warn = state.tr(
+                            "Bukan sesi aktif",
+                            "Not the open session",
+                            "表示中のセッションではありません",
+                        );
+                        widgets::clay_pill(ui, colors, &warn, colors.muted);
+                    }
+                });
+                ui.add_space(theme::SP_SM);
+            }
             ui.label(RichText::new(&card.question).size(fs(ui, 15.0)));
 
             // Pratinjau file: maksimal 5, sesuai batas yang sama di core
@@ -157,7 +200,7 @@ fn question_window(
     if let Some(i) = chosen {
         apply_choice(state, i);
     } else if close {
-        dismiss(state);
+        dismiss_question(state);
     }
 }
 
@@ -229,7 +272,7 @@ use super::markdown;
 mod tests {
     use super::*;
     use crate::gui::i18n::Lang;
-    use crate::gui::state::{ChatState, Persisted};
+    use crate::gui::state::{ChatState, Persisted, SessionRow};
     use arka_core::paths::AppPaths;
 
     fn state() -> AppState {
@@ -244,48 +287,120 @@ mod tests {
     fn menyetujui_menutup_kartu_dan_memberi_notice() {
         let mut s = state();
         s.chat = ChatState::default();
-        s.chat.approval = Some(ApprovalCard {
+        s.chat.approvals = vec![ApprovalCard {
+            session: "sesi-a".into(),
             id: "apv-uji".into(),
             action: "Jalankan perintah".into(),
             target: "ls".into(),
             detail: String::new(),
-        });
+        }];
         apply_approval(&mut s, true);
-        assert!(s.chat.approval.is_none());
+        assert!(s.chat.approvals.is_empty());
         assert!(s.notice.is_some());
     }
 
     #[test]
     fn memilih_opsi_menutup_kartu() {
         let mut s = state();
-        s.chat.question = Some(QuestionCard {
+        s.chat.questions = vec![QuestionCard {
+            session: "sesi-a".into(),
             id: "qst-uji".into(),
             question: "Pilih".into(),
             options: vec!["A".into(), "B".into()],
             files: Vec::new(),
-        });
+        }];
         apply_choice(&mut s, 1);
-        assert!(s.chat.question.is_none());
+        assert!(s.chat.questions.is_empty());
     }
 
+    /// "Lewati" hanya menutup kartu pertanyaan; permintaan persetujuan sesi
+    /// lain yang sedang menunggu tidak boleh ikut ditolak.
     #[test]
-    fn dismiss_menutup_kedua_jenis_kartu() {
+    fn dismiss_hanya_menutup_kartu_pertanyaan() {
         let mut s = state();
-        s.chat.approval = Some(ApprovalCard {
+        s.chat.approvals = vec![ApprovalCard {
+            session: "sesi-a".into(),
             id: "apv-x".into(),
             action: "a".into(),
             target: "b".into(),
             detail: String::new(),
-        });
-        s.chat.question = Some(QuestionCard {
+        }];
+        s.chat.questions = vec![QuestionCard {
+            session: "sesi-a".into(),
             id: "qst-x".into(),
             question: "q".into(),
             options: vec![],
             files: vec![],
+        }];
+        dismiss_question(&mut s);
+        assert_eq!(s.chat.approvals.len(), 1, "persetujuan sesi lain ikut ditolak");
+        assert!(s.chat.questions.is_empty());
+    }
+
+    /// Dua sesi yang bertanya bersamaan: menjawab satu kartu tidak boleh
+    /// membuang kartu sesi lain, karena `ask_user` memblok thread sesinya
+    /// sampai jawaban datang (atau batas waktu 5 menit habis).
+    #[test]
+    fn dua_sesi_bertanya_kartunya_mengantre() {
+        let mut s = state();
+        s.chat = ChatState::default();
+        for (sesi, id) in [("sesi-a", "qst-1"), ("sesi-b", "qst-2")] {
+            s.chat.questions.push(QuestionCard {
+                session: sesi.into(),
+                id: id.into(),
+                question: "Pilih".into(),
+                options: vec!["A".into(), "B".into()],
+                files: Vec::new(),
+            });
+        }
+
+        // Jawaban pertama hanya menutup kartu terdepan.
+        apply_choice(&mut s, 0);
+        assert_eq!(s.chat.questions.len(), 1);
+        assert_eq!(s.chat.questions[0].session, "sesi-b");
+    }
+
+    /// Kartu sesi lain yang selesai lebih dulu tidak boleh menghapus kartu
+    /// sesi yang masih menunggu.
+    #[test]
+    fn kartu_sesi_lain_tetap_menunggu_saat_satu_sesi_selesai() {
+        let mut s = state();
+        s.chat = ChatState::default();
+        s.chat.questions.push(QuestionCard {
+            session: "sesi-a".into(),
+            id: "qst-a".into(),
+            question: "A?".into(),
+            options: vec!["ya".into(), "tidak".into()],
+            files: Vec::new(),
         });
-        dismiss(&mut s);
-        assert!(s.chat.approval.is_none());
-        assert!(s.chat.question.is_none());
+        // Sesi lain selesai: antrean tidak disentuh oleh alur ini.
+        assert_eq!(s.chat.questions.len(), 1);
+        assert_eq!(s.chat.questions[0].id, "qst-a");
+    }
+
+    /// Label sesi memakai judul dari daftar sesi, dan jatuh ke potongan id
+    /// kalau judulnya belum termuat.
+    #[test]
+    fn label_sesi_memakai_judul_atau_potongan_id() {
+        let mut s = state();
+        s.chat = ChatState::default();
+        let card = QuestionCard {
+            session: "abcdef123456".into(),
+            id: "qst-1".into(),
+            question: "Pilih".into(),
+            options: vec!["A".into(), "B".into()],
+            files: Vec::new(),
+        };
+
+        // Tanpa daftar sesi: potongan id terakhir dipakai sebagai pembeda.
+        assert!(card.session_title(&s.sessions).is_none());
+
+        s.sessions = vec![SessionRow {
+            id: "abcdef123456".into(),
+            title: "Riset pasar".into(),
+            subtitle: String::new(),
+        }];
+        assert_eq!(card.session_title(&s.sessions), Some("Riset pasar"));
     }
 
     #[test]
@@ -293,7 +408,7 @@ mod tests {
         let mut s = state();
         apply_approval(&mut s, true);
         apply_choice(&mut s, 0);
-        dismiss(&mut s);
+        dismiss_question(&mut s);
         assert_eq!(s.lang, Lang::Id);
     }
 }

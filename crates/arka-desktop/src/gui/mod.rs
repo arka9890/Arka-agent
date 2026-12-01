@@ -420,12 +420,15 @@ impl ArkaGui {
                 let _ = session;
             }
             Msg::Approval {
+                session,
                 id,
                 action,
                 target,
                 detail,
             } => {
-                self.state.chat.approval = Some(state::ApprovalCard {
+                // Tambahkan, jangan timpa: sesi lain masih menunggu jawaban.
+                self.state.chat.approvals.push(state::ApprovalCard {
+                    session,
                     id,
                     action,
                     target,
@@ -433,12 +436,14 @@ impl ArkaGui {
                 });
             }
             Msg::Question {
+                session,
                 id,
                 question,
                 options,
                 files,
             } => {
-                self.state.chat.question = Some(state::QuestionCard {
+                self.state.chat.questions.push(state::QuestionCard {
+                    session,
                     id,
                     question,
                     options,

@@ -111,6 +111,12 @@ data class QuestionRequest(
     val file: FilePreview? = null,
     /** Daftar pratinjau file (maksimal 5). */
     val files: List<FilePreview> = emptyList(),
+    /**
+     * Sesi asal pertanyaan. Diisi `MainViewModel` dari closure `onQuestion`,
+     * bukan oleh core: satu proses bisa menjalankan beberapa sesi sekaligus,
+     * dan kartu harus menyebut sesi mana yang sedang bertanya.
+     */
+    val sessionId: String = "",
 )
 
 @Serializable
