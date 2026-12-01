@@ -14,6 +14,7 @@ pub enum UiEvent {
     Delta(String),
     Done(String),
     Error(String),
+    ToolStart(String),
     Tool(String, String),
     Approval {
         id: String,
@@ -55,6 +56,9 @@ impl Events for ChannelEvents {
     fn delta(&self, text: &str) { self.send(UiEvent::Delta(text.to_string())); }
     fn done(&self, text: &str) { self.send(UiEvent::Done(text.to_string())); }
     fn error(&self, message: &str) { self.send(UiEvent::Error(message.to_string())); }
+    fn tool_start(&self, label: &str) {
+        self.send(UiEvent::ToolStart(label.to_string()));
+    }
     fn tool(&self, label: &str, display: &str) {
         self.send(UiEvent::Tool(label.to_string(), display.to_string()));
     }
@@ -90,6 +94,7 @@ pub fn drain(rx: &mpsc::Receiver<UiEvent>, ev: &dyn Events) {
             UiEvent::Delta(t) => ev.delta(&t),
             UiEvent::Done(t) => ev.done(&t),
             UiEvent::Error(t) => ev.error(&t),
+            UiEvent::ToolStart(l) => ev.tool_start(&l),
             UiEvent::Tool(l, d) => ev.tool(&l, &d),
             UiEvent::Approval { id, action, target, detail } => {
                 ev.approval(&id, &action, &target, &detail)
@@ -114,7 +119,12 @@ pub trait Events {
     fn done(&self, text: &str);
     /// Error yang membuat sesi berhenti.
     fn error(&self, message: &str);
-    /// Satu tool dijalankan: [label] singkat, [display] output untuk terminal.
+    /// Satu tool **mulai** dijalankan. Dikirim sebelum perintah/aksi berjalan,
+    /// supaya UI bisa menampilkan langkah yang sedang aktif (bukan hanya
+    /// setelah selesai). Label-nya sama persis dengan yang nanti dikirim ke
+    /// [`Events::tool`], jadi UI bisa mencocokkan awal dan akhir langkah.
+    fn tool_start(&self, _label: &str) {}
+    /// Satu tool selesai: [label] singkat, [display] output untuk terminal.
     fn tool(&self, label: &str, display: &str);
     /// Minta persetujuan pengguna (`id` dipakai untuk menjawab).
     fn approval(&self, id: &str, action: &str, target: &str, detail: &str);

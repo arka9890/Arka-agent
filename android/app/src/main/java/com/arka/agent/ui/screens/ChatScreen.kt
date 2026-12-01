@@ -71,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.arka.agent.ChatEngine
 import com.arka.agent.MainViewModel
 import com.arka.agent.ui.LocalLanguage
 import com.arka.agent.ui.tr
@@ -99,6 +100,8 @@ fun ChatScreen(vm: MainViewModel) {
     val streaming by vm.streamingText.collectAsState()
     val busy by vm.busy.collectAsState()
     val agentStatus by vm.agentStatus.collectAsState()
+    val activity by vm.activity.collectAsState()
+    val turnActive by vm.turnActive.collectAsState()
     val settings by vm.settings.collectAsState()
     val providers by vm.providers.collectAsState()
     val approval by vm.approval.collectAsState()
@@ -217,6 +220,8 @@ fun ChatScreen(vm: MainViewModel) {
                         streaming = streaming,
                         busy = busy,
                         agentStatus = agentStatus,
+                        turnActive = turnActive == currentId,
+                        activity = activity,
                         autoScroll = settings["auto_scroll"] != "false",
                         resolveFile = vm::workspaceFile,
                         onOpenFile = { path ->
@@ -485,6 +490,14 @@ private fun MessageList(
     streaming: String,
     busy: Boolean,
     agentStatus: String,
+    /**
+     * Turn sedang berjalan, termasuk saat token pertama belum tiba. Selama ini
+     * true, bubble jawaban sudah tampil — jadi pengguna melihat "mengerjakan"
+     * alih-alih layar diam.
+     */
+    turnActive: Boolean,
+    /** Langkah tool turn ini untuk panel aktivitas yang bisa dilipat. */
+    activity: List<ChatEngine.ToolStep>,
     autoScroll: Boolean,
     resolveFile: (String) -> java.io.File,
     onOpenFile: (String) -> Unit,
@@ -494,18 +507,23 @@ private fun MessageList(
 ) {
     val listState = rememberLazyListState()
     val lastContent = streaming.ifEmpty { messages.lastOrNull()?.content.orEmpty() }
+    // Bubble live memakan satu slot di akhir daftar. Semua perhitungan posisi
+    // scroll memakai nilai ini supaya ikut turun saat panel aktivitas tumbuh.
+    val liveIndex = if (turnActive || streaming.isNotEmpty()) messages.size else -1
 
     // Lompatan INSTAN, bukan animasi: saat sesi dibuka / diganti, riwayat
     // langsung berada di pesan terakhir. Tidak perlu menunggu scroll berjalan.
     LaunchedEffect(sessionId) {
         if (!autoScroll) return@LaunchedEffect
-        val target = if (streaming.isNotEmpty()) messages.size else messages.lastIndex.coerceAtLeast(0)
+        val target = if (liveIndex >= 0) liveIndex else messages.lastIndex.coerceAtLeast(0)
         if (target >= 0) listState.scrollToItem(target)
     }
 
-    LaunchedEffect(messages.size, lastContent.length, autoScroll) {
+    // `activity.size` ikut jadi pemicu: satu tool baru menambah tinggi bubble
+    // live, dan tanpa ini bagian bawahnya tertutup kolom input.
+    LaunchedEffect(messages.size, lastContent.length, activity.size, liveIndex, autoScroll) {
         if (!autoScroll) return@LaunchedEffect
-        val target = if (streaming.isNotEmpty()) messages.size else messages.lastIndex.coerceAtLeast(0)
+        val target = if (liveIndex >= 0) liveIndex else messages.lastIndex.coerceAtLeast(0)
         if (target >= 0) listState.scrollToItem(target)
     }
 
@@ -530,7 +548,12 @@ private fun MessageList(
                     onDownload = onDownload,
                 )
             }
-            if (streaming.isNotEmpty()) {
+            // Bubble jawaban muncul sejak turn dimulai dan tumbuh selama
+            // token mengalir — bukan satu bubble utuh setelah turn selesai.
+            // Di dalamnya: panel aktivitas (dilipat) di atas, teks jawaban di
+            // bawah. `busy` dipakai untuk penanda "masih berjalan" saja, tidak
+            // lagi menentukan apakah bubble ada.
+            if (liveIndex >= 0) {
                 item(key = "streaming") {
                     MessageBubble(
                         message = Message(
@@ -540,6 +563,9 @@ private fun MessageList(
                             content = streaming,
                         ),
                         streaming = true,
+                        steps = activity,
+                        stepsRunning = busy,
+                        status = if (busy) agentStatus else "",
                         resolveFile = resolveFile,
                         onOpenFile = onOpenFile,
                         onCopy = onCopy,
@@ -547,27 +573,7 @@ private fun MessageList(
                     )
                 }
             }
-            if (busy && agentStatus.isNotBlank()) {
-                item {
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = Space.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            color = clay.accent,
-                            strokeWidth = 2.dp,
-                        )
-                        Spacer(Modifier.width(Space.xs))
-                        Text(
-                            agentStatus,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = clay.accent,
-                        )
-                    }
-                }
-            }
-            if (messages.isEmpty() && streaming.isEmpty()) {
+            if (messages.isEmpty() && liveIndex < 0) {
                 item {
                     Text(
                         if (busy) {

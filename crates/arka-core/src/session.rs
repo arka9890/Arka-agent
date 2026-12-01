@@ -217,6 +217,43 @@ pub fn add_message(
 }
 
 /// Ubah judul sesi otomatis dari pesan user pertama (dipotong 60 karakter).
+
+/// Perbarui konten pesan yang sudah ada (dipakai streaming live: pesan
+/// assistant dibuat saat delta pertama, lalu kontennya di-update terus
+/// sampai turn selesai). Kalau pesan tidak ditemukan, hasilkan error.
+pub fn update_message_content(message_id: &str, content: &str) -> Result<(), String> {
+    db::with(|c| {
+        c.execute(
+            "UPDATE messages SET content = ?2 WHERE id = ?1",
+            params![message_id, content],
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|n| {
+            if n == 0 {
+                Err("Pesan tidak ditemukan".into())
+            } else {
+                Ok(())
+            }
+        })
+    })
+}
+
+/// Hapus satu pesan (dipakai membatalkan pesan assistant yang dibuat saat
+/// stream tapi gagal di tengah dan belum sempat tersimpan utuh).
+pub fn delete_message(message_id: &str) -> Result<(), String> {
+    db::with(|c| {
+        c.execute("DELETE FROM messages WHERE id = ?1", params![message_id])
+            .map_err(|e| e.to_string())
+            .and_then(|n| {
+                if n == 0 {
+                    Err("Pesan tidak ditemukan".into())
+                } else {
+                    Ok(())
+                }
+            })
+    })
+}
+
 pub fn autotitle(session_id: &str, text: &str) -> Result<(), String> {
     let title: String = text
         .trim()

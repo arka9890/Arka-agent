@@ -48,6 +48,10 @@ impl Events for JniEvents<'_> {
         ju::emit_str(&mut self.env.borrow_mut(), &self.cb, "onError", message);
     }
 
+    fn tool_start(&self, label: &str) {
+        ju::emit_str(&mut self.env.borrow_mut(), &self.cb, "onToolStart", label);
+    }
+
     fn tool(&self, label: &str, display: &str) {
         ju::emit_str_str(
             &mut self.env.borrow_mut(),

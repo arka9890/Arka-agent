@@ -47,6 +47,43 @@ object ChatEngine {
         if (sessionId != null) visible.add(sessionId)
     }
 
+    /** Langkah tool yang ditampilkan di panel aktivitas chat. */
+    data class ToolStep(
+        val label: String,
+        /** `running` selama berjalan, `done` setelah selesai. */
+        val status: String = "running",
+        /** Output perintah (dipotong) untuk panel yang dibuka. */
+        val output: String = "",
+        val startedAt: Long = 0L,
+        val endedAt: Long = 0L,
+    ) {
+        val isRunning: Boolean get() = status == RUNNING
+
+        /** Durasi langkah ini; langkah yang masih jalan dihitung sampai sekarang. */
+        fun durationMs(now: Long = System.currentTimeMillis()): Long =
+            if (startedAt == 0L) 0L else (if (endedAt == 0L) now else endedAt) - startedAt
+
+        companion object {
+            const val RUNNING = "running"
+            const val DONE = "done"
+        }
+    }
+
+    /** Batas panjang output per langkah yang disimpan untuk tampilan. */
+    private const val MAX_STEP_OUTPUT = 6_000
+
+    /** Jeda minimum antar-publikasi output live (ms) supaya UI tidak dibanjiri. */
+    private const val OUTPUT_THROTTLE_MS = 120L
+
+    private val stateLock = Any()
+    private val steps = mutableMapOf<String, MutableList<ToolStep>>()
+    private val liveOutput = mutableMapOf<String, StringBuilder>()
+    private val lastPublishAt = mutableMapOf<String, Long>()
+
+    private val _activity = MutableStateFlow<Map<String, List<ToolStep>>>(emptyMap())
+    /** Langkah tool per sesi, untuk panel aktivitas yang bisa dilipat. */
+    val activity: StateFlow<Map<String, List<ToolStep>>> = _activity.asStateFlow()
+
     private val _running = MutableStateFlow<Set<String>>(emptySet())
     /** Id sesi yang sedang menerima jawaban. */
     val running: StateFlow<Set<String>> = _running.asStateFlow()
@@ -75,6 +112,7 @@ object ChatEngine {
         if (!job.isActive) return
         jobs[sessionId] = job
         buffers[sessionId] = StringBuilder()
+        clearActivity(sessionId)
         publish()
         if (background) ArkaChatService.start(app)
     }
@@ -90,6 +128,104 @@ object ChatEngine {
         buffers[sessionId] = StringBuilder()
         publish()
     }
+
+    /** Salinan langkah tool sesi ini (aman dipakai UI). */
+    fun activityOf(sessionId: String): List<ToolStep> = synchronized(stateLock) {
+        steps[sessionId]?.toList() ?: emptyList()
+    }
+
+    /** Model mulai menjalankan satu tool. */
+    fun onToolStart(sessionId: String, label: String) {
+        synchronized(stateLock) {
+            val list = steps.getOrPut(sessionId) { mutableListOf() }
+            list += ToolStep(label = label, startedAt = System.currentTimeMillis())
+            // Output live selalu milik langkah yang paling baru berjalan.
+            liveOutput[sessionId] = StringBuilder()
+            lastPublishAt[sessionId] = 0L
+            publishActivityLocked(sessionId)
+        }
+    }
+
+    /**
+     * Potongan output dari tool yang sedang berjalan.
+     *
+     * Dipanggil dari thread native dan bisa sangat sering (tiap baris apt/git),
+     * jadi publikasi ke UI dibatasi [OUTPUT_THROTTLE_MS]. Tanpa throttle, satu
+     * `apt install` bisa memicu ribuan recomposition per detik.
+     */
+    fun onOutput(sessionId: String, chunk: String) {
+        synchronized(stateLock) {
+            val buf = liveOutput.getOrPut(sessionId) { StringBuilder() }
+            buf.append(chunk)
+            // Simpan hanya ekor output: cukup untuk konteks visual, dan tidak
+            // membuat memori membengkak pada perintah yang mencetak puluhan MB.
+            if (buf.length > MAX_STEP_OUTPUT * 2) {
+                buf.delete(0, buf.length - MAX_STEP_OUTPUT)
+            }
+            val now = System.currentTimeMillis()
+            val last = lastPublishAt[sessionId] ?: 0L
+            if (now - last < OUTPUT_THROTTLE_MS) return@synchronized
+            lastPublishAt[sessionId] = now
+            val list = steps[sessionId] ?: return@synchronized
+            val i = list.indexOfLast { it.isRunning }
+            if (i < 0) return@synchronized
+            list[i] = list[i].copy(output = tail(buf.toString(), MAX_STEP_OUTPUT))
+            publishActivityLocked(sessionId)
+        }
+    }
+
+    /**
+     * Tool selesai. [label] dicocokkan dengan langkah yang sedang berjalan
+     * supaya baris yang sama berubah status, bukan menambah baris baru.
+     */
+    fun onToolDone(sessionId: String, label: String, output: String) {
+        synchronized(stateLock) {
+            val list = steps.getOrPut(sessionId) { mutableListOf() }
+            val now = System.currentTimeMillis()
+            val idx = list.indexOfLast { it.isRunning && it.label == label }
+                .takeIf { it >= 0 }
+                ?: list.indexOfLast { it.isRunning }
+            val text = tail(output, MAX_STEP_OUTPUT)
+            if (idx >= 0) {
+                list[idx] = list[idx].copy(
+                    status = ToolStep.DONE,
+                    output = text,
+                    endedAt = now,
+                )
+            } else {
+                // Tool tanpa penanda awal (mis. langkah dari sub agent versi
+                // lama): tetap tampilkan sebagai langkah yang sudah selesai.
+                list += ToolStep(
+                    label = label,
+                    status = ToolStep.DONE,
+                    output = text,
+                    startedAt = now,
+                    endedAt = now,
+                )
+            }
+            liveOutput[sessionId] = StringBuilder()
+            publishActivityLocked(sessionId)
+        }
+    }
+
+    /** Buang seluruh langkah sesi (dipakai saat turn baru dimulai). */
+    fun clearActivity(sessionId: String) {
+        synchronized(stateLock) {
+            steps.remove(sessionId)
+            liveOutput.remove(sessionId)
+            lastPublishAt.remove(sessionId)
+            publishActivityLocked(sessionId)
+        }
+    }
+
+    private fun publishActivityLocked(sessionId: String) {
+        // Salin peta: StateFlow membandingkan nilai, dan daftar yang sama
+        // tidak akan memicu recomposition kalau objeknya identik.
+        _activity.value = _activity.value + (sessionId to activityOf(sessionId))
+    }
+
+    private fun tail(text: String, max: Int): String =
+        if (text.length <= max) text else "…\n" + text.takeLast(max)
 
     /**
      * Job selesai secara normal / error. [job] dipakai supaya `finally` dari

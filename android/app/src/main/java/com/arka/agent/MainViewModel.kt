@@ -80,6 +80,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _agentStatus = MutableStateFlow("")
     val agentStatus: StateFlow<String> = _agentStatus.asStateFlow()
 
+    /** Langkah tool sesi aktif untuk panel aktivitas yang bisa dilipat. */
+    private val _activity = MutableStateFlow<List<ChatEngine.ToolStep>>(emptyList())
+    val activity: StateFlow<List<ChatEngine.ToolStep>> = _activity.asStateFlow()
+
+    /**
+     * Sesi yang sedang menampilkan bubble jawaban walau token pertama belum
+     * tiba.
+     *
+     * `streamingText` sengaja tetap kosong sampai ada teks sungguhan (dipakai
+     * untuk kursor & markdown). Bubble "sedang mengerjakan" butuh penanda
+     * sendiri, kalau tidak layar tampak diam selama model berpikir atau
+     * menjalankan tool yang lama.
+     */
+    private val _turnActive = MutableStateFlow<String?>(null)
+    val turnActive: StateFlow<String?> = _turnActive.asStateFlow()
+
     private val _providers = MutableStateFlow<List<Provider>>(emptyList())
     val providers: StateFlow<List<Provider>> = _providers.asStateFlow()
 
@@ -306,6 +322,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val running = ChatEngine.isRunning(id)
         _busy.value = running
         _streamingText.value = if (running) ChatEngine.buffered(id) else ""
+        _activity.value = ChatEngine.activityOf(id)
+        _turnActive.value = if (running) id else null
         viewModelScope.launch {
             _messages.value = runCatching { repo.messages(id) }.getOrElse {
                 notify(it.message ?: "Gagal memuat pesan")
@@ -387,6 +405,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _busy.value = true
         _agentStatus.value = "Menyiapkan jawaban…"
         _streamingText.value = ""
+        // Bubble jawaban muncul SEKARANG, bukan setelah turn selesai. Isi
+        // awalnya kosong; UI menampilkan indikator "mengerjakan" sampai token
+        // pertama tiba.
+        _turnActive.value = sessionId
+        _activity.value = emptyList()
         ChatEngine.clearBuffer(sessionId)
 
         // Job dipilik oleh ChatEngine (scope Application), bukan viewModelScope:
@@ -467,9 +490,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             _streamingText.value = ChatEngine.buffered(sessionId)
                         }
                     },
+                    onToolStart = { label -> ChatEngine.onToolStart(sessionId, label) },
                     onTool = { command, output ->
-                        // Perintah agent ditampilkan di Terminal supaya
-                        // pengguna melihat apa yang dijalankan model. Leading
+                        // Langkah yang sama berubah dari "berjalan" menjadi
+                        // selesai di panel aktivitas chat (bukan baris baru).
+                        ChatEngine.onToolDone(sessionId, command, output)
+                        if (_currentSessionId.value == sessionId) {
+                            _activity.value = ChatEngine.activityOf(sessionId)
+                        }
+                        // Perintah agent tetap ditampilkan di Terminal supaya
+                        // riwayat lengkapnya bisa dibaca/di-copy. Leading
                         // newline mem-flush sisa baris dari sesi sebelumnya.
                         appendTerminal("\n[$toolLabel] $ $command\n$output\n")
                         // Refresh daftar file tanpa mengubah folder yang sedang
@@ -477,6 +507,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         // tab File ke direktori lain).
                         ChatEngine.scope.launch {
                             runCatching { _files.value = repo.files(_currentDir.value) }
+                        }
+                    },
+                    onOutput = { chunk ->
+                        // Output live tool yang sedang berjalan, ditampilkan
+                        // di panel aktivitas (dengan throttle di ChatEngine).
+                        ChatEngine.onOutput(sessionId, chunk)
+                        if (_currentSessionId.value == sessionId) {
+                            _activity.value = ChatEngine.activityOf(sessionId)
                         }
                     },
                     onApproval = { request ->
@@ -512,6 +550,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (_currentSessionId.value == sessionId) {
                     _busy.value = false
                     _streamingText.value = ""
+                    _turnActive.value = null
+                    // Langkah terakhir sudah selesai; panel tetap tersedia
+                    // sampai turn berikutnya dimulai.
+                    _activity.value = ChatEngine.activityOf(sessionId)
                 }
             }
         }
@@ -537,6 +579,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (_currentSessionId.value == sessionId) {
                 _busy.value = false
                 _streamingText.value = ""
+                _turnActive.value = null
             }
         }
     }

@@ -73,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.arka.agent.ChatEngine
 import com.arka.agent.MainViewModel
 import com.arka.agent.ui.LocalLanguage
 import com.arka.agent.ui.tr
@@ -116,11 +117,18 @@ private fun parseAttachments(json: String): List<Attachment> = runCatching {
  *
  * User: rata kanan, warna aksen. AI: rata kiri, permukaan clay.
  * `streaming = true` menambahkan kursor berkedip di akhir teks.
+ *
+ * Untuk bubble jawaban yang sedang berjalan, [steps] berisi langkah tool yang
+ * sudah/sedang dijalankan. Panelnya dilipat supaya riwayat tidak tenggelam
+ * oleh output perintah, tapi tetap terbuka sendiri selama ada yang berjalan.
  */
 @Composable
 fun MessageBubble(
     message: Message,
     streaming: Boolean = false,
+    steps: List<ChatEngine.ToolStep> = emptyList(),
+    stepsRunning: Boolean = false,
+    status: String = "",
     resolveFile: (String) -> File = { File(it) },
     onOpenFile: (String) -> Unit = {},
     onCopy: (String) -> Unit = {},
@@ -153,11 +161,22 @@ fun MessageBubble(
                     Spacer(Modifier.height(6.dp))
                 }
             }
-            MarkdownText(
-                text = message.content,
-                color = if (isUser) Color.White else clay.onSurface,
-                showCursor = streaming,
-            )
+            // Panel aktivitas hanya untuk jawaban AI yang sedang berjalan.
+            if (!isUser && steps.isNotEmpty()) {
+                ActivityPanel(steps = steps, running = stepsRunning)
+                Spacer(Modifier.height(6.dp))
+            }
+            if (message.content.isEmpty() && streaming) {
+                // Belum ada token: tampilkan status nyata (mis. "Tool 1/2
+                // berjalan…") supaya layar tidak terlihat diam.
+                ThinkingLine(status.ifBlank { tr("Menyiapkan jawaban…", "Preparing…", "準備中…") })
+            } else {
+                MarkdownText(
+                    text = message.content,
+                    color = if (isUser) Color.White else clay.onSurface,
+                    showCursor = streaming,
+                )
+            }
             if (!streaming) {
                 Row(
                     Modifier.fillMaxWidth().padding(top = 2.dp),
@@ -181,6 +200,30 @@ fun MessageBubble(
                 }
             }
         }
+    }
+}
+
+/**
+ * Baris "sedang berpikir" sebelum token pertama tiba.
+ *
+ * Hanya tampil di dalam bubble jawaban yang sedang berjalan; begitu ada teks,
+ * baris ini hilang sendiri. Tujuannya satu: pengguna tahu aplikasi sedang
+ * bekerja, bukan menggantung.
+ */
+@Composable
+private fun ThinkingLine(status: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        androidx.compose.material3.CircularProgressIndicator(
+            modifier = Modifier.size(12.dp),
+            color = clay.accent,
+            strokeWidth = 2.dp,
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            status,
+            style = MaterialTheme.typography.labelSmall,
+            color = clay.muted,
+        )
     }
 }
 

@@ -100,6 +100,49 @@ pub fn tail_chars(text: String, max: usize) -> String {
     )
 }
 
+/// Label singkat sebuah tool **sebelum** ia dijalankan.
+///
+/// Dipakai untuk memberi tahu UI bahwa langkah ini sedang berjalan. Nilainya
+/// sengaja identik dengan label yang dikirim setelah tool selesai, supaya UI
+/// bisa memperbarui baris yang sama alih-alih menambah baris baru.
+///
+/// `None` untuk tool yang tidak punya label berarti (mis. argumennya rusak).
+fn tool_preview_label(name: &str, args: &serde_json::Value) -> Option<String> {
+    let arg = |key: &str| {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let label = match name {
+        "install_skill" => format!("install_skill {}", arg("url")),
+        "delete_skill" => format!("delete_skill {}", arg("name")),
+        "edit_skill" => format!("edit_skill {}", arg("name")),
+        "set_skill_config" => {
+            let (key, value) = (arg("key"), arg("value"));
+            let name = arg("name");
+            format!("set_skill_config {name} {key}={value}")
+        }
+        "ask_user" => format!("ask_user: {}", arg("question")),
+        // Sama dengan label hasil di dalam body sub agent, jadi baris yang
+        // muncul saat mulai langsung digenapi hasilnya.
+        "subagent" => format!("subagent {}", tail_chars(arg("task"), 100)),
+        _ => {
+            let command = arg("command");
+            if command.trim().is_empty() {
+                "(perintah kosong)".to_string()
+            } else {
+                command
+            }
+        }
+    };
+    if label.trim().is_empty() {
+        None
+    } else {
+        Some(label)
+    }
+}
+
 fn platform() -> Platform {
     paths::platform().unwrap_or(Platform::Android)
 }
@@ -340,6 +383,15 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                         break;
                     }
                     let call = calls[idx].clone();
+                    // Sub agent berjalan di sini (paralel), jadi penanda
+                    // "sedang berjalan" harus dikirim sekarang — bukan di
+                    // loop tool di bawah yang baru berjalan setelah semuanya
+                    // selesai.
+                    if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
+                        if let Some(label) = tool_preview_label(&call.name, &args) {
+                            ev.tool_start(&label);
+                        }
+                    }
                     let cev = chan_events.clone();
                     let cancel2 = cancel.clone();
                     let p2 = p.clone();
@@ -396,6 +448,20 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     .unwrap_or("")
                     .to_string()
             };
+
+            // Kabari UI bahwa langkah ini SEDANG berjalan, sebelum aksinya
+            // dieksekusi. Tanpa ini pengguna hanya melihat daftar tool setelah
+            // semuanya selesai — untuk perintah `apt install` yang butuh
+            // semenit, layar tampak diam tanpa penjelasan.
+            //
+            // Label harus sama persis dengan yang dikirim lewat `ev.tool(...)`
+            // di bawah, karena UI mencocokkan awal & akhir langkah dari label.
+            // Sub agent sudah mendapat penandanya saat thread-nya dijalankan.
+            if call.name != "subagent" {
+                if let Some(preview) = tool_preview_label(&call.name, &args) {
+                    ev.tool_start(&preview);
+                }
+            }
 
             let (tool_label, display, output) = match call.name.as_str() {
                 "install_skill" => {
@@ -894,6 +960,72 @@ mod tests {
         assert!(t.ends_with("ghij"));
         assert!(t.contains("terpotong"));
         assert_eq!(tail_chars("abc".to_string(), 10), "abc");
+    }
+
+    #[test]
+    fn preview_label_sama_dengan_label_hasil() {
+        // Label "sedang berjalan" harus bisa dicocokkan dengan label akhir,
+        // jadi bentuknya diuji langsung di sini: perintah apa adanya,
+        // tool skill dengan argumennya, dan perintah kosong tetap berlabel.
+        let j = |v: serde_json::Value| v;
+        assert_eq!(
+            tool_preview_label("run_command", &j(json!({"command": "ls -la"}))).as_deref(),
+            Some("ls -la")
+        );
+        assert_eq!(
+            tool_preview_label("run_command", &j(json!({}))).as_deref(),
+            Some("(perintah kosong)")
+        );
+        assert_eq!(
+            tool_preview_label("install_skill", &j(json!({"url": "https://x/y"}))).as_deref(),
+            Some("install_skill https://x/y")
+        );
+        assert_eq!(
+            tool_preview_label(
+                "set_skill_config",
+                &j(json!({"name": "pdf", "key": "defaultMode", "value": "ultra"}))
+            )
+            .as_deref(),
+            Some("set_skill_config pdf defaultMode=ultra")
+        );
+        assert_eq!(
+            tool_preview_label("subagent", &j(json!({"task": "riset"}))).as_deref(),
+            Some("subagent riset")
+        );
+    }
+
+    #[test]
+    fn tool_start_dikirim_sebelum_tool_selesai() {
+        use crate::events::{drain, ChannelEvents, Events};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Log(Mutex<Vec<String>>);
+        impl Events for Log {
+            fn delta(&self, _: &str) {}
+            fn done(&self, _: &str) {}
+            fn error(&self, _: &str) {}
+            fn tool_start(&self, l: &str) {
+                self.0.lock().unwrap().push(format!("start:{l}"));
+            }
+            fn tool(&self, l: &str, _: &str) {
+                self.0.lock().unwrap().push(format!("done:{l}"));
+            }
+            fn approval(&self, _: &str, _: &str, _: &str, _: &str) {}
+            fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) {}
+            fn progress(&self, _: i32, _: &str) {}
+            fn output(&self, _: &str) {}
+        }
+
+        let (chan, rx) = ChannelEvents::new();
+        chan.tool_start("ls");
+        chan.tool("ls", "a.txt");
+        let log = Log::default();
+        drain(&rx, &log);
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            vec!["start:ls".to_string(), "done:ls".to_string()]
+        );
     }
 
     #[test]

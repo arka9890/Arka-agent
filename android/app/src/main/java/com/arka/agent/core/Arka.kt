@@ -131,8 +131,17 @@ object Arka {
         fun onDone(fullText: String)
         fun onError(message: String)
 
-        /** Model meminta menjalankan perintah di Ubuntu (agent tool call). */
+        /**
+         * Model **mulai** menjalankan sebuah tool. [label] sama dengan
+         * `onTool`, jadi UI bisa memperbarui baris yang sama saat selesai.
+         */
+        fun onToolStart(label: String)
+
+        /** Model selesai menjalankan perintah di Ubuntu (agent tool call). */
         fun onTool(command: String, output: String)
+
+        /** Potongan output tool yang sedang berjalan (streaming terminal). */
+        fun onOutput(text: String)
 
         /** Model meminta persetujuan untuk mengubah skill. */
         fun onApproval(requestJson: String)

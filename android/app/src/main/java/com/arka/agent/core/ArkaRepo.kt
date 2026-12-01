@@ -128,7 +128,9 @@ class ArkaRepo(private val context: Context) {
         model: String?,
         history: List<Message>,
         onDelta: (String) -> Unit,
+        onToolStart: (String) -> Unit = {},
         onTool: (String, String) -> Unit = { _, _ -> },
+        onOutput: (String) -> Unit = {},
         onApproval: (ApprovalRequest) -> Unit = {},
         onQuestion: (QuestionRequest) -> Unit = {},
         onProgress: (Int, String) -> Unit = { _, _ -> },
@@ -150,7 +152,9 @@ class ArkaRepo(private val context: Context) {
                     override fun onError(message: String) {
                         error = message
                     }
+                    override fun onToolStart(label: String) = onToolStart(label)
                     override fun onTool(command: String, output: String) = onTool(command, output)
+                    override fun onOutput(text: String) = onOutput(text)
                     override fun onApproval(requestJson: String) = onApproval(
                         json.decodeFromString(requestJson)
                     )
