@@ -89,20 +89,31 @@ object Arka {
     external fun answerQuestion(id: String, choice: Int)
 
     // ------------------------------------------------------------ file
-    external fun filesJson(path: String): String
-    external fun readText(path: String): String
-    external fun fileStat(path: String): String
-    external fun deleteFile(path: String)
-    external fun mkdir(path: String)
-    external fun renameFile(from: String, to: String)
-    external fun writeBytes(path: String, data: ByteArray): String
-    external fun workspaceSize(): Long
+    //
+    // Semua fungsi berkas menerima [workspace] sebagai argumen pertama: akar
+    // workspace sesi yang sedang dibuka (path host absolut). Sejak workspace
+    // dipisah per sesi, folder global tidak lagi mewakili apa yang dilihat
+    // model — file buatannya ada di folder sesi. String kosong = folder global
+    // (sesi lama / pemanggil yang memang ingin global).
+    external fun filesJson(workspace: String, path: String): String
+    external fun readText(workspace: String, path: String): String
+    external fun fileStat(workspace: String, path: String): String
+    external fun deleteFile(workspace: String, path: String)
+    external fun mkdir(workspace: String, path: String)
+    external fun renameFile(workspace: String, from: String, to: String)
+    external fun writeBytes(workspace: String, path: String, data: ByteArray): String
+    external fun workspaceSize(workspace: String): Long
 
     // ---------------------------------------------------- distro/shell
     external fun distroStatusJson(): String
     external fun installUbuntu(cb: InstallCallback)
     external fun cancelInstall()
-    external fun execCommand(command: String, cb: ExecCallback): Int
+    /**
+     * Jalankan perintah di Ubuntu. [workspace] = folder sesi yang sedang
+     * dibuka supaya file yang dibuat di terminal muncul di tab File sesi itu;
+     * kosong = folder global.
+     */
+    external fun execCommand(command: String, workspace: String, cb: ExecCallback): Int
     external fun cancelExec()
     external fun diagnostic(): String
 

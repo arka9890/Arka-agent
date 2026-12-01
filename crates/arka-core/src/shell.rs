@@ -87,6 +87,25 @@ pub trait Shell: Send + Sync {
         self.exec(command, cancel, on_chunk)
     }
 
+    /// Gabungan [`exec_in`] dan [`exec_with_timeout`].
+    ///
+    /// Terminal manual butuh keduanya sekaligus: perintahnya mengikuti folder
+    /// sesi yang sedang dibuka (supaya file yang dibuat di terminal muncul di
+    /// tab File sesi itu) dan boleh berjalan lama. Default meneruskan ke
+    /// [`exec_in`], jadi implementasi yang tidak punya batas waktu khusus
+    /// tidak perlu berubah.
+    fn exec_in_with_timeout(
+        &self,
+        command: &str,
+        cwd: Option<&std::path::Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ExecOutcome, String> {
+        let _ = timeout;
+        self.exec_in(command, cwd, cancel, on_chunk)
+    }
+
     /// Tes cepat yang hasilnya ditampilkan apa adanya ke pengguna.
     fn diagnostic(&self) -> Result<String, String>;
 }

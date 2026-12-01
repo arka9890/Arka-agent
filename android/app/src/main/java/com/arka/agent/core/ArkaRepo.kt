@@ -189,9 +189,29 @@ class ArkaRepo(private val context: Context) {
     }
 
     // ------------------------------------------------------------ file
+    //
+    // Semua fungsi berkas menerima [workspace]: akar workspace sesi yang
+    // sedang dibuka (path host absolut, lihat [Session.workspace]). Kosong =
+    // workspace global, dipakai sesi lama yang belum punya folder sendiri.
+    //
+    // Sebelumnya fungsi-fungsi ini selalu membaca workspace global, sehingga
+    // file yang dibuat model (yang berjalan di folder sesi) tidak pernah
+    // muncul di tab File. Sekarang keduanya menunjuk folder yang sama.
 
-    suspend fun files(path: String): List<FileInfo> = io {
-        json.decodeFromString(Arka.filesJson(path))
+    /**
+     * Akar workspace untuk string [workspace] dari [Session].
+     *
+     * Harus sama persis dengan yang dipakai native: `arka_core::paths` memakai
+     * `<filesDir>/workspace` untuk workspace global, dan Kotlin memakai
+     * `<filesDir>/sessions/<uuid>` untuk workspace sesi. Kalau aturan ini
+     * berbeda, preview gambar dan ekspor ke Download akan mencari file di
+     * folder yang salah walau daftar file sudah benar.
+     */
+    fun workspaceRoot(workspace: String): File =
+        if (workspace.isBlank()) File(appContext.filesDir, "workspace") else File(workspace)
+
+    suspend fun files(workspace: String, path: String): List<FileInfo> = io {
+        json.decodeFromString(Arka.filesJson(workspace, path))
     }
 
     /**
@@ -201,8 +221,8 @@ class ArkaRepo(private val context: Context) {
      * (lampiran chat tidak disalin ke workspace, jadi dibaca langsung dari
      * penyedia dokumen perangkat).
      */
-    suspend fun readText(path: String): String = io {
-        if (path.startsWith("content://")) readUriText(path) else Arka.readText(path)
+    suspend fun readText(workspace: String, path: String): String = io {
+        if (path.startsWith("content://")) readUriText(path) else Arka.readText(workspace, path)
     }
 
     /** Baca maksimal 64 KB pertama dari URI SAF (cukup untuk konteks model). */
@@ -311,17 +331,22 @@ class ArkaRepo(private val context: Context) {
         }
     }
 
-    suspend fun fileStat(path: String): FileInfo = io {
-        json.decodeFromString(Arka.fileStat(path))
+    suspend fun fileStat(workspace: String, path: String): FileInfo = io {
+        json.decodeFromString(Arka.fileStat(workspace, path))
     }
 
-    suspend fun deleteFile(path: String) = io { Arka.deleteFile(path) }
+    suspend fun deleteFile(workspace: String, path: String) = io {
+        Arka.deleteFile(workspace, path)
+    }
 
-    suspend fun mkdir(path: String) = io { Arka.mkdir(path) }
+    suspend fun mkdir(workspace: String, path: String) = io { Arka.mkdir(workspace, path) }
 
-    suspend fun renameFile(from: String, to: String) = io { Arka.renameFile(from, to) }
+    suspend fun renameFile(workspace: String, from: String, to: String) = io {
+        Arka.renameFile(workspace, from, to)
+    }
 
-    suspend fun workspaceSize(): Long = io { Arka.workspaceSize() }
+    /** Ukuran total isi workspace [workspace] (kosong = global). */
+    suspend fun workspaceSize(workspace: String): Long = io { Arka.workspaceSize(workspace) }
 
     /**
      * Salin file yang dipilih user (SAF) ke workspace.
@@ -330,7 +355,7 @@ class ArkaRepo(private val context: Context) {
      * ditolak sebelum dibaca ke memori — `readBytes()` pada file 1 GB akan
      * menghabiskan RAM perangkat.
      */
-    suspend fun importFromUri(uri: Uri, dir: String = ""): FileInfo = io {
+    suspend fun importFromUri(uri: Uri, workspace: String, dir: String = ""): FileInfo = io {
         val resolver = appContext.contentResolver
         val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->
@@ -351,15 +376,15 @@ class ArkaRepo(private val context: Context) {
         val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalStateException("File tidak bisa dibaca")
         val rel = if (dir.isBlank()) name else "$dir/$name"
-        json.decodeFromString(Arka.writeBytes(rel, bytes))
+        json.decodeFromString(Arka.writeBytes(workspace, rel, bytes))
     }
 
     /**
      * Salin file workspace ke folder Download publik supaya bisa dibuka
      * aplikasi lain. Sejak Android 10 memakai MediaStore (tanpa izin).
      */
-    suspend fun exportToDownloads(path: String): String = io {
-        val source = File(workspaceRoot(), path)
+    suspend fun exportToDownloads(workspace: String, path: String): String = io {
+        val source = File(workspaceRoot(workspace), path)
         if (!source.isFile) throw IllegalStateException("File tidak ditemukan")
         val name = source.name
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -390,10 +415,9 @@ class ArkaRepo(private val context: Context) {
         }
     }
 
-    /** Path host file workspace (untuk preview gambar/video). */
-    fun workspaceFile(path: String): File = File(workspaceRoot(), path)
-
-    private fun workspaceRoot(): File = File(appContext.filesDir, "workspace")
+    /** Path host file workspace (untuk preview gambar/video/PDF). */
+    fun workspaceFile(workspace: String, path: String): File =
+        File(workspaceRoot(workspace), path)
 
     /**
      * Buat folder workspace baru untuk satu sesi dan kembalikan path host-nya.
@@ -497,9 +521,15 @@ class ArkaRepo(private val context: Context) {
      * Jalankan perintah di Ubuntu. Output mengalir ke [onOutput]; nilai
      * kembalian adalah exit code (-1 kalau gagal/dihentikan).
      */
-    suspend fun exec(command: String, onOutput: (String) -> Unit): Int = io {
+    suspend fun exec(
+        command: String,
+        /** Folder sesi yang sedang dibuka; kosong = workspace global. */
+        workspace: String = "",
+        onOutput: (String) -> Unit,
+    ): Int = io {
         Arka.execCommand(
             command,
+            workspace,
             object : Arka.ExecCallback {
                 override fun onOutput(chunk: String) = onOutput(chunk)
             },

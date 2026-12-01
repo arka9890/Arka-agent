@@ -1044,6 +1044,26 @@ impl Shell for ProotShell {
         })
     }
 
+    fn exec_in_with_timeout(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+        timeout: Option<Duration>,
+    ) -> Result<ExecOutcome, String> {
+        if command.trim().is_empty() {
+            return Err("Perintah kosong".into());
+        }
+        let (code, output) = run_capture_in(command, cancel, cwd, on_chunk, timeout)?;
+        Ok(ExecOutcome {
+            code,
+            output,
+            timed_out: code == -2,
+            canceled: cancel.load(Ordering::Relaxed),
+        })
+    }
+
     fn diagnostic(&self) -> Result<String, String> {
         diagnostic()
     }

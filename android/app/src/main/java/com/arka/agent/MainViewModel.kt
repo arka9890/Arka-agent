@@ -122,6 +122,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _currentDir = MutableStateFlow("")
     val currentDir: StateFlow<String> = _currentDir.asStateFlow()
 
+    /**
+     * Akar workspace sesi yang sedang dibuka (path host absolut).
+     *
+     * Kosong = sesi lama tanpa workspace sendiri, atau belum ada sesi; native
+     * menafsirkan string kosong sebagai workspace global. Semua operasi berkas
+     * dan terminal memakai nilai ini supaya tab File, preview, ekspor, dan
+     * terminal menunjuk folder yang sama dengan tempat model bekerja.
+     */
+    private fun currentWorkspace(): String {
+        val id = _currentSessionId.value ?: return ""
+        return _sessions.value.firstOrNull { it.id == id }?.workspace.orEmpty()
+    }
+
     private val _terminalHistory = MutableStateFlow<List<String>>(emptyList())
     val terminalHistory: StateFlow<List<String>> = _terminalHistory.asStateFlow()
 
@@ -256,7 +269,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _distro.value = runCatching { repo.distroStatus() }.getOrDefault(DistroStatus())
             _desktopStatus.value = runCatching { repo.desktopStatus() }
                 .getOrDefault(DesktopStatus())
-            _files.value = runCatching { repo.files("") }.getOrDefault(emptyList())
+            _files.value = runCatching { repo.files(currentWorkspace(), "") }
+                .getOrDefault(emptyList())
             _terminalHistory.value = runCatching { repo.terminalHistory() }.getOrDefault(emptyList())
             ArkaApp.initError?.let { notify(it) }
             // Pilih sesi terbaru supaya pengguna langsung bisa mengetik.
@@ -383,6 +397,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 notify(it.message ?: "Gagal memuat pesan")
                 emptyList()
             }
+        }
+        // Tab File mengikuti workspace sesi ini. Folder yang sedang dibuka
+        // dikembalikan ke akar: subfolder sesi lama belum tentu ada di sesi
+        // baru, dan pesan "Bukan folder" saat berpindah sesi membingungkan.
+        _currentDir.value = ""
+        viewModelScope.launch {
+            runCatching { _files.value = repo.files(currentWorkspace(), "") }
         }
     }
 
@@ -518,7 +539,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val fileContext = attachments.mapNotNull { att ->
                     if (att.kind != "text") return@mapNotNull null
                     runCatching {
-                        val content = repo.readText(att.uri).take(20_000)
+                        // Lampiran berupa URI SAF, jadi workspace tidak dipakai
+                        // di sini — tetapi parameternya tetap dikirim supaya
+                        // satu bentuk API dipakai di seluruh aplikasi.
+                        val content = repo.readText(currentWorkspace(), att.uri).take(20_000)
                         "Isi file `${att.name}`:\n```\n$content\n```"
                     }.getOrNull()
                 }.joinToString("\n\n")
@@ -573,7 +597,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         // dibuka pengguna (dulu sesi latar bisa memindahkan
                         // tab File ke direktori lain).
                         ChatEngine.scope.launch {
-                            runCatching { _files.value = repo.files(_currentDir.value) }
+                            runCatching {
+                                _files.value = repo.files(currentWorkspace(), _currentDir.value)
+                            }
                         }
                     },
                     onOutput = { chunk ->
@@ -738,14 +764,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshFiles(path: String) = viewModelScope.launch {
         runCatching {
-            _files.value = repo.files(path)
+            // Workspace dibaca sekali: kalau pengguna pindah sesi di tengah
+            // pemuatan, daftar yang tampil tetap milik satu folder (bukan
+            // campuran folder sesi lama dan baru).
+            val ws = currentWorkspace()
+            _files.value = repo.files(ws, path)
             _currentDir.value = path
         }.onFailure { notify(it.message ?: "Gagal membaca folder") }
     }
 
     fun deleteFile(path: String) = viewModelScope.launch {
         runCatching {
-            repo.deleteFile(path)
+            repo.deleteFile(currentWorkspace(), path)
             refreshFiles(_currentDir.value)
         }.onFailure { notify(it.message ?: "Gagal menghapus file") }
     }
@@ -754,14 +784,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val dir = _currentDir.value
         val rel = if (dir.isBlank()) name else "$dir/$name"
         runCatching {
-            repo.mkdir(rel)
+            repo.mkdir(currentWorkspace(), rel)
             refreshFiles(dir)
         }.onFailure { notify(it.message ?: "Gagal membuat folder") }
     }
 
     fun importFile(uri: android.net.Uri) = viewModelScope.launch {
         runCatching {
-            repo.importFromUri(uri, _currentDir.value)
+            repo.importFromUri(uri, currentWorkspace(), _currentDir.value)
             refreshFiles(_currentDir.value)
             notify("File diimpor.")
         }.onFailure { notify(it.message ?: "Gagal mengimpor file") }
@@ -769,27 +799,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun exportFile(path: String) = viewModelScope.launch {
         // Lampiran SAF (content://) disalin dari penyedia dokumen; file
-        // workspace disalin dari rootfs.
+        // workspace disalin dari folder sesi yang sedang dibuka.
         val job = if (path.startsWith("content://")) {
             runCatching { repo.exportUriToDownloads(path) }
         } else {
-            runCatching { repo.exportToDownloads(path) }
+            runCatching { repo.exportToDownloads(currentWorkspace(), path) }
         }
         job.onSuccess { notify(it) }
             .onFailure { notify(it.message ?: "Gagal mengunduh file") }
     }
 
     fun readText(path: String, onResult: (Result<String>) -> Unit) = viewModelScope.launch {
-        onResult(runCatching { repo.readText(path) })
+        val ws = currentWorkspace()
+        onResult(runCatching { repo.readText(ws, path) })
     }
 
     /** Info satu file; dipakai saat lampiran chat diketuk (buka pratinjau). */
     fun statFile(path: String, onResult: (Result<FileInfo>) -> Unit) = viewModelScope.launch {
+        val ws = currentWorkspace()
         onResult(
             if (path.startsWith("content://")) {
                 runCatching { repo.statUri(path) }
             } else {
-                runCatching { repo.fileStat(path) }
+                runCatching { repo.fileStat(ws, path) }
             },
         )
     }
@@ -813,9 +845,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onDone(refs)
     }
 
-    suspend fun workspaceSizeNow(): Long = repo.workspaceSize()
+    /** Ukuran isi workspace sesi aktif (kosong = global). */
+    suspend fun workspaceSizeNow(): Long = repo.workspaceSize(currentWorkspace())
 
-    fun workspaceFile(path: String) = repo.workspaceFile(path)
+    fun workspaceFile(path: String) = repo.workspaceFile(currentWorkspace(), path)
 
     // --------------------------------------------------------- terminal
 
@@ -1027,11 +1060,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         TerminalStore.beginRun(owner)
         TerminalStore.append(owner, "\$ $command\n")
+        // Folder kerja diambil sekarang, bukan setelah perintah antre: kalau
+        // pengguna berpindah sesi selagi menunggu, perintah ini tetap harus
+        // jalan di folder sesi tempat ia diketik.
+        val workspace = currentWorkspace()
         viewModelScope.launch {
             try {
                 _terminalHistory.value = runCatching { repo.pushTerminalHistory(command) }
                     .getOrDefault(_terminalHistory.value)
-                repo.exec(command) { chunk -> TerminalStore.append(owner, chunk) }
+                // Terminal mengikuti workspace sesi yang sedang dibuka: file
+                // yang dibuat di sini muncul di tab File sesi itu.
+                repo.exec(command, workspace) { chunk ->
+                    TerminalStore.append(owner, chunk)
+                }
                 // Perintah bisa membuat/menghapus file: segarkan tab File.
                 refreshFiles(_currentDir.value)
             } catch (e: Exception) {

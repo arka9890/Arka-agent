@@ -6,10 +6,13 @@
 //! Sejak M6 ada dua lapis API:
 //!
 //! * `*_at(root, …)` — **akar eksplisit**, tanpa state global. Ini yang dipakai
-//!   UI desktop, sehingga test bisa menunjuk folder sementara sendiri tanpa
-//!   `paths::init` (yang hanya boleh sekali per proses).
+//!   UI desktop **dan** shim JNI Android, sehingga test bisa menunjuk folder
+//!   sementara sendiri tanpa `paths::init` (yang hanya boleh sekali per
+//!   proses). Android memakai lapis ini supaya tab File bisa mengikuti
+//!   workspace sesi yang sedang dibuka, bukan workspace global.
 //! * fungsi lama (`list`, `read_text`, …) — pembungkus tipis di atas
-//!   `paths::workspace()`, dipakai shim JNI Android. Perilakunya tidak berubah.
+//!   `paths::workspace()`, tersisa untuk pemanggil yang memang ingin folder
+//!   global (mis. diagnostik).
 
 use crate::paths;
 use serde::Serialize;
@@ -794,6 +797,73 @@ mod tests {
         assert_eq!(kind_of("foto.JPEG"), "image");
         assert_eq!(kind_of("data.bin"), "binary");
         assert_eq!(kind_of("tanpa-ekstensi"), "binary");
+    }
+
+    /// Regresi bug "file model tidak muncul di tab File".
+    ///
+    /// Sejak workspace dipisah per sesi, model menulis ke folder sesi
+    /// (`<filesDir>/sessions/<uuid>`), sedangkan tab File membaca workspace
+    /// global (`<filesDir>/workspace`). Dua folder itu berbeda, jadi file yang
+    /// dibuat model tidak pernah terlihat. Test ini mengunci aturannya: isi
+    /// satu akar tidak boleh bocor ke akar lain, dan setiap operasi harus
+    /// memakai akar yang diberikan — bukan akar global diam-diam.
+    #[test]
+    fn akar_eksplisit_tidak_tercampur_dengan_akar_lain() {
+        let sesi = tmp("akar-sesi");
+        let global = tmp("akar-global");
+
+        // Model menulis di folder sesi.
+        write_bytes_at(&sesi, "hasil.txt", b"dari model").unwrap();
+
+        // Tab File membaca folder sesi → terlihat.
+        let isi_sesi = list_at(&sesi, "").unwrap();
+        assert_eq!(
+            isi_sesi.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["hasil.txt"],
+            "file yang ditulis di folder sesi harus muncul saat membaca folder itu"
+        );
+        assert_eq!(read_text_at(&sesi, "hasil.txt").unwrap(), "dari model");
+
+        // Membaca folder global tetap kosong: tidak ada lagi jalur yang
+        // diam-diam membaca/menulis akar lain dari akar yang diminta.
+        assert!(
+            list_at(&global, "").unwrap().is_empty(),
+            "folder global tidak boleh ikut terisi oleh tulisan di folder sesi"
+        );
+        assert!(
+            read_text_at(&global, "hasil.txt").is_err(),
+            "file folder sesi tidak boleh terbaca dari folder global"
+        );
+
+        // Operasi hapus/pindah juga harus menghormati akar yang diberikan.
+        mkdir_at(&sesi, "sub").unwrap();
+        rename_at(&sesi, "hasil.txt", "sub/pindah.txt").unwrap();
+        assert!(stat_at(&sesi, "sub/pindah.txt").is_ok());
+        assert!(list_at(&global, "").unwrap().is_empty());
+        delete_at(&sesi, "sub/pindah.txt").unwrap();
+        assert!(stat_at(&sesi, "sub/pindah.txt").is_err());
+
+        // Ukuran workspace dihitung dari akar yang diminta, bukan global.
+        write_bytes_at(&global, "besar.bin", &[0u8; 1024]).unwrap();
+        assert_eq!(workspace_size_at(&global).unwrap(), 1024);
+        assert_eq!(workspace_size_at(&sesi).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&sesi);
+        let _ = fs::remove_dir_all(&global);
+    }
+
+    /// Path traversal tetap ditolak walau akarnya folder sesi.
+    ///
+    /// Folder sesi berada di dalam `filesDir`, bersebelahan dengan database
+    /// dan rootfs. Kalau `..` lolos, model bisa menulis ke luar workspace-nya.
+    #[test]
+    fn traversal_ditolak_juga_di_akar_sesi() {
+        let sesi = tmp("sesi-traversal");
+        assert!(resolve_at(&sesi, "../arka.db").is_err());
+        assert!(resolve_at(&sesi, "sub/../../rootfs").is_err());
+        assert!(write_bytes_at(&sesi, "../keluar.txt", b"x").is_err());
+        assert!(mkdir_at(&sesi, "../folder").is_err());
+        let _ = fs::remove_dir_all(&sesi);
     }
 
     #[cfg(windows)]

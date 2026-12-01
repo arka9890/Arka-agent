@@ -489,11 +489,14 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_answerQuestion<'local>(
 pub extern "system" fn Java_com_arka_agent_core_Arka_filesJson<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
     path: JString<'local>,
 ) -> JString<'local> {
+    let workspace = ju::arg_str(&mut env, &workspace);
     let path = ju::arg_str(&mut env, &path);
     json_result(&mut env, || {
-        serde_json::to_string(&file::list(&path)?).map_err(|e| e.to_string())
+        let root = ctx::workspace_root(&workspace)?;
+        serde_json::to_string(&file::list_at(&root, &path)?).map_err(|e| e.to_string())
     })
 }
 
@@ -501,21 +504,29 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_filesJson<'local>(
 pub extern "system" fn Java_com_arka_agent_core_Arka_readText<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
     path: JString<'local>,
 ) -> JString<'local> {
+    let workspace = ju::arg_str(&mut env, &workspace);
     let path = ju::arg_str(&mut env, &path);
-    json_result(&mut env, || file::read_text(&path))
+    json_result(&mut env, || {
+        let root = ctx::workspace_root(&workspace)?;
+        file::read_text_at(&root, &path)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_fileStat<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
     path: JString<'local>,
 ) -> JString<'local> {
+    let workspace = ju::arg_str(&mut env, &workspace);
     let path = ju::arg_str(&mut env, &path);
     json_result(&mut env, || {
-        serde_json::to_string(&file::stat(&path)?).map_err(|e| e.to_string())
+        let root = ctx::workspace_root(&workspace)?;
+        serde_json::to_string(&file::stat_at(&root, &path)?).map_err(|e| e.to_string())
     })
 }
 
@@ -523,41 +534,58 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_fileStat<'local>(
 pub extern "system" fn Java_com_arka_agent_core_Arka_deleteFile<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
     path: JString<'local>,
 ) {
+    let workspace = ju::arg_str(&mut env, &workspace);
     let path = ju::arg_str(&mut env, &path);
-    unit_result(&mut env, || file::delete(&path));
+    unit_result(&mut env, || {
+        let root = ctx::workspace_root(&workspace)?;
+        file::delete_at(&root, &path)
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_mkdir<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
     path: JString<'local>,
 ) {
+    let workspace = ju::arg_str(&mut env, &workspace);
     let path = ju::arg_str(&mut env, &path);
-    unit_result(&mut env, || file::mkdir(&path));
+    unit_result(&mut env, || {
+        let root = ctx::workspace_root(&workspace)?;
+        file::mkdir_at(&root, &path)
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_renameFile<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
     from: JString<'local>,
     to: JString<'local>,
 ) {
+    let workspace = ju::arg_str(&mut env, &workspace);
     let from = ju::arg_str(&mut env, &from);
     let to = ju::arg_str(&mut env, &to);
-    unit_result(&mut env, || file::rename(&from, &to));
+    unit_result(&mut env, || {
+        let root = ctx::workspace_root(&workspace)?;
+        file::rename_at(&root, &from, &to)
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_writeBytes<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
     path: JString<'local>,
     data: JByteArray<'local>,
 ) -> JString<'local> {
+    let workspace = ju::arg_str(&mut env, &workspace);
     let path = ju::arg_str(&mut env, &path);
     let bytes = match env.convert_byte_array(&data) {
         Ok(b) => b,
@@ -567,7 +595,8 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_writeBytes<'local>(
         }
     };
     json_result(&mut env, || {
-        let info = file::write_bytes(&path, &bytes)?;
+        let root = ctx::workspace_root(&workspace)?;
+        let info = file::write_bytes_at(&root, &path, &bytes)?;
         serde_json::to_string(&info).map_err(|e| e.to_string())
     })
 }
@@ -576,8 +605,14 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_writeBytes<'local>(
 pub extern "system" fn Java_com_arka_agent_core_Arka_workspaceSize<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
 ) -> jlong {
-    match file::workspace_size() {
+    let workspace = ju::arg_str(&mut env, &workspace);
+    let result = (|| -> Result<i64, String> {
+        let root = ctx::workspace_root(&workspace)?;
+        file::workspace_size_at(&root)
+    })();
+    match result {
         Ok(n) => n,
         Err(e) => {
             fail(&mut env, e);
@@ -632,23 +667,34 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_execCommand<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     command: JString<'local>,
+    workspace: JString<'local>,
     cb: JObject<'local>,
 ) -> jint {
     let command = ju::arg_str(&mut env, &command);
+    let workspace = ju::arg_str(&mut env, &workspace);
 
     exec_cancel().store(false, Ordering::SeqCst);
     let token = cancel_token(exec_cancel());
     let events = JniEvents::new(env, cb);
-    let result = shell::active().and_then(|s| {
-        // Terminal manual boleh jalan lama (`pip install`, build). Beda dengan
-        // tool chat yang dibatasi 120 detik.
-        s.exec_with_timeout(
-            &command,
-            token.as_ref(),
-            &mut |chunk| events.output(chunk),
-            Some(std::time::Duration::from_secs(600)),
-        )
-    });
+    // Terminal mengikuti workspace sesi yang sedang dibuka, sama seperti tab
+    // File. Tanpa ini perintah `touch x` di terminal mendarat di folder global
+    // sementara tab File menampilkan folder sesi, dan pengguna melihat file
+    // yang "hilang".
+    let root = ctx::workspace_root_created(&workspace);
+    let result = match root {
+        Err(e) => Err(e),
+        Ok(root) => shell::active().and_then(|s| {
+            // Terminal manual boleh jalan lama (`pip install`, build). Beda
+            // dengan tool chat yang dibatasi 120 detik.
+            s.exec_in_with_timeout(
+                &command,
+                Some(&root),
+                token.as_ref(),
+                &mut |chunk| events.output(chunk),
+                Some(std::time::Duration::from_secs(600)),
+            )
+        }),
+    };
     token.store(true, Ordering::SeqCst);
     match result {
         Ok(outcome) => {
