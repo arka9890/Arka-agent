@@ -20,8 +20,11 @@ import com.arka.agent.core.QuestionRequest
 import com.arka.agent.core.Session
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
@@ -43,6 +46,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
+        /**
+         * Owner buffer terminal untuk perintah yang tidak terikat sesi.
+         *
+         * Dipakai sebelum sesi pertama dibuat, dan oleh pekerjaan global
+         * seperti instalasi Ubuntu yang berjalan di luar percakapan.
+         */
+        const val LOCAL_OWNER = "local"
+
         /** Setting penanda kapan auto-install terakhir dicoba. */
         private const val AUTO_INSTALL_KEY = "rootfs_auto_attempt"
 
@@ -111,24 +122,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _currentDir = MutableStateFlow("")
     val currentDir: StateFlow<String> = _currentDir.asStateFlow()
 
-    private val _terminalLines = MutableStateFlow<List<String>>(emptyList())
-    val terminalLines: StateFlow<List<String>> = _terminalLines.asStateFlow()
-
     private val _terminalHistory = MutableStateFlow<List<String>>(emptyList())
     val terminalHistory: StateFlow<List<String>> = _terminalHistory.asStateFlow()
 
-    private val _terminalRunning = MutableStateFlow(false)
-    val terminalRunning: StateFlow<Boolean> = _terminalRunning.asStateFlow()
+    /**
+     * Owner buffer terminal yang sedang ditampilkan.
+     *
+     * Terminal kini per sesi: output sesi A tidak muncul saat membuka sesi B.
+     * Saat belum ada sesi (mis. sebelum sesi pertama dibuat) perintah manual
+     * tetap punya tempat sendiri lewat [LOCAL_OWNER], jadi tab Terminal tidak
+     * pernah kosong tanpa alasan.
+     */
+    private val _terminalOwner = MutableStateFlow(LOCAL_OWNER)
+    val terminalOwner: StateFlow<String> = _terminalOwner.asStateFlow()
+
+    /** Baris milik owner yang sedang ditampilkan. */
+    val terminalLines: StateFlow<List<String>> = combine(
+        _terminalOwner, TerminalStore.lines,
+    ) { owner, all -> all[owner].orEmpty() }.stateIn(
+        viewModelScope, SharingStarted.Eagerly, emptyList(),
+    )
+
+    val terminalRunning: StateFlow<Boolean> = combine(
+        _terminalOwner, TerminalStore.running,
+    ) { owner, running -> owner in running }.stateIn(
+        viewModelScope, SharingStarted.Eagerly, false,
+    )
 
     /**
-     * Nomor urut setiap kali isi terminal berubah.
+     * Nomor urut setiap kali isi buffer owner ini berubah (pemicu auto-scroll).
      *
-     * `lines.size` tidak bisa dipakai sebagai pemicu scroll: setelah cap
-     * 2000 baris tercapai, ukuran selalu 2000 walaupun isinya bergeser,
-     * sehingga auto-scroll berhenti dan output baru tidak terlihat.
+     * `lines.size` tidak bisa dipakai: setelah cap [TerminalStore.MAX_LINES]
+     * tercapai, ukurannya selalu sama walaupun isinya bergeser.
      */
-    private val _terminalRevision = MutableStateFlow(0L)
-    val terminalRevision: StateFlow<Long> = _terminalRevision.asStateFlow()
+    val terminalRevision: StateFlow<Long> = combine(
+        _terminalOwner, TerminalStore.revision,
+    ) { owner, all -> all[owner] ?: 0L }.stateIn(
+        viewModelScope, SharingStarted.Eagerly, 0L,
+    )
+
+    /** Sesi lain sedang memakai eksekutor; UI bisa menjelaskan antreannya. */
+    val terminalQueuedBehind: StateFlow<String?> = combine(
+        _terminalOwner, TerminalStore.execOwner,
+    ) { owner, exec -> exec?.takeIf { it != owner } }.stateIn(
+        viewModelScope, SharingStarted.Eagerly, null,
+    )
 
     private val _distro = MutableStateFlow(DistroStatus())
     val distro: StateFlow<DistroStatus> = _distro.asStateFlow()
@@ -193,10 +231,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // Job dan buffer stream dipindahkan ke ChatEngine (scope Application).
     // Kalau tetap di sini, `viewModelScope.cancel()` saat Activity dihancurkan
     // mematikan chat dan native tidak pernah diberitahu. Lihat ChatEngine.
-
-    /** Penjaga [appendTerminal]; output datang dari thread native juga. */
-    private val terminalLock = Any()
-    private var terminalPending = StringBuilder()
 
     /** Cegah auto-install dipicu dua kali dalam satu proses. */
     private var autoInstallStarted = false
@@ -317,6 +351,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // ke sesinya sendiri. Yang kita lakukan hanya "lepas" dari tampilan
         // streaming sesi lama supaya UI sesi baru bersih.
         _currentSessionId.value = id
+        // Terminal mengikuti sesi yang dibuka: output sesi lain tidak ikut
+        // tampil, dan perintah yang diketik di sini masuk ke buffer sesi ini.
+        _terminalOwner.value = id
         // Sesi ini masih menerima jawaban di latar belakang? Tampilkan lagi
         // streaming-nya dan kunci tombol kirim jadi tombol berhenti.
         val running = ChatEngine.isRunning(id)
@@ -353,9 +390,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteSession(id: String) = viewModelScope.launch {
         runCatching {
             repo.deleteSession(id)
+            // Buffer terminal sesi ini tidak ada gunanya lagi; menahannya
+            // hanya memakan memori dan membuat "salin semua" menyalin
+            // percakapan yang sudah dihapus.
+            TerminalStore.drop(id)
             reloadSessions()
             if (_currentSessionId.value == id) {
                 _currentSessionId.value = null
+                _terminalOwner.value = LOCAL_OWNER
                 _messages.value = emptyList()
                 _sessions.value.firstOrNull()?.let { selectSession(it.id) }
             }
@@ -469,10 +511,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
 
-                // Terminal dipakai bersama oleh semua sesi, jadi beri label
-                // supaya output dua sesi yang jalan bersamaan tetap jelas.
-                val toolLabel = session?.title?.take(24) ?: sessionId.take(8)
-
                 val result = repo.chat(
                     sessionId = sessionId,
                     providerId = provider?.id,
@@ -498,10 +536,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         if (_currentSessionId.value == sessionId) {
                             _activity.value = ChatEngine.activityOf(sessionId)
                         }
-                        // Perintah agent tetap ditampilkan di Terminal supaya
-                        // riwayat lengkapnya bisa dibaca/di-copy. Leading
-                        // newline mem-flush sisa baris dari sesi sebelumnya.
-                        appendTerminal("\n[$toolLabel] $ $command\n$output\n")
+                        // Perintah agent masuk ke buffer SESI INI, bukan
+                        // buffer bersama: membuka sesi lain tidak lagi
+                        // menampilkan perintah yang tidak dijalankan di sana.
+                        // Leading newline memisahkan dari output sebelumnya
+                        // yang mungkin belum berakhir dengan newline.
+                        TerminalStore.append(sessionId, "\n\$ $command\n$output\n")
                         // Refresh daftar file tanpa mengubah folder yang sedang
                         // dibuka pengguna (dulu sesi latar bisa memindahkan
                         // tab File ke direktori lain).
@@ -914,10 +954,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _installProgress.value = percent to label
                 },
                 // Output apt-get ikut ditampilkan di tab Terminal supaya
-                // pengguna tahu prosesnya benar-benar berjalan.
-                onOutput = { chunk -> appendTerminal(chunk) },
+                // pengguna tahu prosesnya benar-benar berjalan. Instalasi
+                // bukan milik satu percakapan, jadi masuk ke buffer lokal.
+                onOutput = { chunk -> TerminalStore.append(LOCAL_OWNER, chunk) },
             )
-            flushTerminal()
+            TerminalStore.flush(LOCAL_OWNER)
             _installProgress.value = null
             refreshDistro()
             result
@@ -932,30 +973,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun runCommand(command: String) {
-        if (command.isBlank() || _terminalRunning.value) return
+        val owner = _terminalOwner.value
+        if (command.isBlank()) return
+        if (TerminalStore.isRunning(owner)) return
         // Instalasi memegang TOOL_LOCK; kalau dibiarkan, perintah diam tanpa
         // output sampai instalasi selesai. Lebih baik ditolak dengan jelas.
         if (_installProgress.value != null) {
             notify("Ubuntu masih dipasang — tunggu sampai selesai.")
             return
         }
-        _terminalRunning.value = true
-        appendTerminal("\$ $command\n")
+        // Eksekutor proot hanya satu (rootfs dipakai bersama). Sesi lain yang
+        // kebetulan sedang menjalankan perintah tidak dibatalkan; perintah ini
+        // antre di TOOL_LOCK dan diberi tahu sebabnya.
+        TerminalStore.execOwner.value?.takeIf { it != owner }?.let { other ->
+            val label = _sessions.value.firstOrNull { it.id == other }?.title
+                ?: if (other == LOCAL_OWNER) null else other.take(8)
+            if (label != null) notify("Menunggu perintah di \"$label\" selesai…")
+        }
+        TerminalStore.beginRun(owner)
+        TerminalStore.append(owner, "\$ $command\n")
         viewModelScope.launch {
             try {
                 _terminalHistory.value = runCatching { repo.pushTerminalHistory(command) }
                     .getOrDefault(_terminalHistory.value)
-                repo.exec(command) { chunk -> appendTerminal(chunk) }
+                repo.exec(command) { chunk -> TerminalStore.append(owner, chunk) }
                 // Perintah bisa membuat/menghapus file: segarkan tab File.
                 refreshFiles(_currentDir.value)
             } catch (e: Exception) {
                 // Job dibatalkan (Activity hancur): hentikan juga proses native
                 // supaya TOOL_LOCK tidak terus dipegang oleh perintah yatim.
                 runCatching { repo.cancelExec() }
-                appendTerminal("${e.message}\n")
+                TerminalStore.append(owner, "${e.message}\n")
             } finally {
-                flushTerminal()
-                _terminalRunning.value = false
+                TerminalStore.flush(owner)
+                TerminalStore.endRun(owner)
             }
         }
     }
@@ -965,13 +1016,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearTerminal() {
-        synchronized(terminalLock) {
-            terminalPending = StringBuilder()
-            // Reset di dalam lock supaya potongan dari thread native tidak
-            // menimpa hasil clear.
-            _terminalLines.value = emptyList()
-            _terminalRevision.value++
-        }
+        TerminalStore.clear(_terminalOwner.value)
     }
 
     fun clearTerminalHistory() = viewModelScope.launch {
@@ -979,68 +1024,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _terminalHistory.value = emptyList()
     }
 
+    /** Salin seluruh isi terminal sesi ini ke clipboard. */
+    fun terminalText(): String = TerminalStore.text(_terminalOwner.value)
+
     fun runDiagnostic() = viewModelScope.launch {
+        // Diagnostik milik sesi yang sedang dibuka, bukan buffer global, supaya
+        // hasilnya tetap terlihat saat pengguna kembali ke sesi itu.
+        val owner = _terminalOwner.value
         _diagnostic.value = "Menjalankan tes distro…"
-        appendTerminal("\$ arka-diagnostic\n")
+        TerminalStore.append(owner, "\$ arka-diagnostic\n")
         runCatching { repo.diagnostic() }
             .onSuccess {
                 _diagnostic.value = it
-                appendTerminal("$it\n")
+                TerminalStore.append(owner, "$it\n")
             }
             .onFailure {
                 _diagnostic.value = it.message ?: "Tes distro gagal"
-                appendTerminal("${it.message}\n")
+                TerminalStore.append(owner, "${it.message}\n")
             }
-        flushTerminal()
-    }
-
-    /**
-     * Tambahkan output mentah ke terminal.
-     *
-     * Output proot datang sebagai potongan sembarang (bisa di tengah baris),
-     * jadi potongan disimpan dulu sampai ada newline. Tanpa buffer ini setiap
-     * potongan tampil sebagai baris baru dan output `apt`/`git` jadi berantakan.
-     */
-    private fun appendTerminal(chunk: String) {
-        synchronized(terminalLock) {
-            terminalPending.append(chunk.replace("\r\n", "\n").replace('\r', '\n'))
-            val text = terminalPending.toString()
-            val cut = text.lastIndexOf('\n')
-            if (cut < 0) {
-                // Belum ada baris utuh. Potongan sangat panjang (mis. prompt
-                // tanpa newline) tetap ditampilkan supaya tidak "hilang".
-                if (terminalPending.length > 8192) {
-                    terminalPending = StringBuilder()
-                    pushTerminalLines(listOf(text))
-                }
-                return
-            }
-            terminalPending = StringBuilder(text.substring(cut + 1))
-            pushTerminalLines(text.substring(0, cut).split("\n"))
-        }
-    }
-
-    private fun pushTerminalLines(newLines: List<String>) {
-        if (newLines.isEmpty()) return
-        // Batasi riwayat tampilan supaya scroll tidak melambat setelah ribuan
-        // baris output (mis. `apt upgrade`).
-        val merged = _terminalLines.value + newLines
-        _terminalLines.value = if (merged.size > 2000) merged.takeLast(2000) else merged
-        _terminalRevision.value++
-    }
-
-    /**
-     * Tampilkan sisa buffer yang belum punya newline.
-     *
-     * Tanpa ini, output seperti `printf hello` (tanpa `\n`) tertahan di
-     * `terminalPending` selamanya dan layar hanya menampilkan prompt-nya.
-     */
-    private fun flushTerminal() {
-        synchronized(terminalLock) {
-            val rest = terminalPending.toString()
-            terminalPending = StringBuilder()
-            if (rest.isNotEmpty()) pushTerminalLines(listOf(rest))
-        }
+        TerminalStore.flush(owner)
     }
 
     // --------------------------------------------------------- settings

@@ -1,5 +1,8 @@
 package com.arka.agent.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -22,10 +25,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.DropdownMenu
@@ -43,6 +48,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,14 +81,40 @@ fun TerminalScreen(vm: MainViewModel) {
     val revision by vm.terminalRevision.collectAsState()
     val progress by vm.installProgress.collectAsState()
     val history by vm.terminalHistory.collectAsState()
+    val sessions by vm.sessions.collectAsState()
+    val owner by vm.terminalOwner.collectAsState()
+    val queued by vm.terminalQueuedBehind.collectAsState()
 
     var command by remember { mutableStateOf("") }
     var showHistory by remember { mutableStateOf(false) }
+    var showSessions by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val lang = LocalLanguage.current
+    val context = LocalContext.current
 
     LaunchedEffect(revision) {
         if (lines.isNotEmpty()) listState.animateScrollToItem(lines.lastIndex)
+    }
+
+    // Sesi yang buffer-nya sedang ditampilkan. Owner `local` (perintah manual
+    // sebelum sesi pertama, atau output instalasi) tidak punya judul sesi.
+    val ownerTitle = sessions.firstOrNull { it.id == owner }?.title
+        ?: tr("Tanpa sesi", "No session", "セッションなし")
+
+    val copyAll: () -> Unit = {
+        val text = vm.terminalText()
+        if (text.isBlank()) {
+            vm.notify(trFor(lang, "Terminal masih kosong.", "Terminal is empty.", "ターミナルは空です。"))
+        } else {
+            runCatching {
+                val clip = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clip.setPrimaryClip(ClipData.newPlainText("Arka Terminal", text))
+            }
+                .onSuccess {
+                    vm.notify(trFor(lang, "Isi terminal disalin.", "Terminal copied.", "ターミナルをコピーしました。"))
+                }
+                .onFailure { vm.notify(it.message ?: trFor(lang, "Gagal menyalin.", "Copy failed.", "コピーに失敗しました。")) }
+        }
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = Space.md).imePadding()) {
@@ -102,6 +134,42 @@ fun TerminalScreen(vm: MainViewModel) {
                 text = if (distro.installed) tr("siap", "ready", "準備完了") else tr("belum siap", "not ready", "未準備"),
                 color = if (distro.installed) clay.success else clay.danger,
             )
+            // Terminal per sesi: pemilih ini yang menentukan buffer mana yang
+            // tampil. Tanpa ini pengguna tidak punya cara kembali ke output
+            // sesi lain selain pindah tab Chat.
+            Box {
+                ClayPill(
+                    text = ownerTitle.take(18),
+                    color = clay.accent,
+                    onClick = { showSessions = true },
+                )
+                DropdownMenu(expanded = showSessions, onDismissRequest = { showSessions = false }) {
+                    sessions.forEach { session ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    session.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                )
+                            },
+                            onClick = {
+                                vm.selectSession(session.id)
+                                showSessions = false
+                            },
+                        )
+                    }
+                    if (sessions.isEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text(tr("Belum ada sesi", "No session yet", "セッションがありません")) },
+                            onClick = { showSessions = false },
+                        )
+                    }
+                }
+            }
+            IconButton(onClick = copyAll) {
+                Icon(Icons.Outlined.ContentCopy, tr("Salin semua", "Copy all", "すべてコピー"), tint = clay.muted)
+            }
             Box {
                 IconButton(onClick = { showHistory = true }) {
                     Icon(Icons.Outlined.History, tr("Riwayat", "History", "履歴"), tint = clay.muted)
@@ -205,28 +273,52 @@ fun TerminalScreen(vm: MainViewModel) {
                 .background(clay.surface)
                 .padding(Space.sm),
         ) {
-            LazyColumn(state = listState) {
-                itemsIndexed(lines) { _, line ->
-                    Text(
-                        text = line,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = if (line.startsWith("$ ")) clay.accent else clay.onSurface,
-                    )
-                }
-                if (lines.isEmpty()) {
-                    item {
+            // SelectionContainer: teks output bisa dipilih dan disalin dengan
+            // long-press sistem, sama seperti bubble di tab Chat. Sebelumnya
+            // baris terminal hanya `Text` biasa, jadi tekan-lama tidak
+            // menampilkan apa pun dan satu-satunya cara menyalin adalah
+            // mengetik ulang dari layar.
+            SelectionContainer {
+                LazyColumn(state = listState) {
+                    itemsIndexed(lines) { _, line ->
                         Text(
-                            if (distro.installed) {
-                                tr("Ketik perintah, mis. python3 --version", "Type a command, e.g. python3 --version", "コマンドを入力（例: python3 --version）")
-                            } else {
-                                tr("Pasang Ubuntu 24 dulu untuk membuka terminal.", "Install Ubuntu 24 first to use the terminal.", "ターミナルを使うには先にUbuntu 24をインストールしてください。")
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = clay.muted,
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = if (line.startsWith("$ ")) clay.accent else clay.onSurface,
                         )
+                    }
+                    if (lines.isEmpty()) {
+                        item {
+                            Text(
+                                if (distro.installed) {
+                                    tr("Ketik perintah, mis. python3 --version", "Type a command, e.g. python3 --version", "コマンドを入力（例: python3 --version）")
+                                } else {
+                                    tr("Pasang Ubuntu 24 dulu untuk membuka terminal.", "Install Ubuntu 24 first to use the terminal.", "ターミナルを使うには先にUbuntu 24をインストールしてください。")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = clay.muted,
+                            )
+                        }
                     }
                 }
             }
+        }
+
+        // Eksekutor proot hanya satu (rootfs dipakai bersama), jadi perintah
+        // sesi ini bisa menunggu perintah sesi lain. Tanpa keterangan ini
+        // tombol Run tampak tidak melakukan apa-apa.
+        if (queued != null) {
+            Text(
+                trFor(
+                    lang,
+                    "Menunggu perintah sesi lain selesai…",
+                    "Waiting for another session's command to finish…",
+                    "他のセッションのコマンド完了を待っています…",
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = clay.muted,
+                modifier = Modifier.padding(bottom = Space.xs),
+            )
         }
 
         Row(
