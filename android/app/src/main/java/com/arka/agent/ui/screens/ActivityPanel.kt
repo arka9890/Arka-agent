@@ -78,6 +78,10 @@ fun ActivityPanel(
     // Terbuka otomatis selama ada langkah berjalan; pengguna tetap bisa
     // menutupnya sendiri (dan pilihannya dihormati sampai turn berikutnya).
     var manual by remember(steps.hashCode(), running) { mutableStateOf<Boolean?>(null) }
+    // Daftar langkah juga dilipat: default hanya [MAX_VISIBLE] langkah terakhir
+    // yang tampil, sisanya dibuka lewat satu baris "lihat sebelumnya". Tanpa ini
+    // satu tugas dengan belasan tool mendorong jawaban jauh ke bawah layar.
+    var showAll by remember { mutableStateOf(false) }
     val expanded = manual ?: running
 
     val aktif = steps.count { it.isRunning }
@@ -145,9 +149,60 @@ fun ActivityPanel(
             exit = shrinkVertically() + fadeOut(),
         ) {
             Column(Modifier.padding(top = 6.dp)) {
-                steps.forEach { step -> StepRow(step) }
+                val tersembunyi = (steps.size - MAX_VISIBLE).coerceAtLeast(0)
+                if (tersembunyi > 0) {
+                    MoreStepsRow(
+                        tersembunyi = tersembunyi,
+                        showAll = showAll,
+                        onClick = { showAll = !showAll },
+                    )
+                }
+                val tampil = if (showAll || tersembunyi == 0) steps else steps.takeLast(MAX_VISIBLE)
+                tampil.forEach { step -> StepRow(step) }
             }
         }
+    }
+}
+
+/** Berapa langkah yang tetap terlihat sebelum sisanya dilipat. */
+private const val MAX_VISIBLE = 6
+
+/** Baris "lihat N langkah sebelumnya" / "sembunyikan" di atas daftar langkah. */
+@Composable
+private fun MoreStepsRow(tersembunyi: Int, showAll: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            if (showAll) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+            null,
+            tint = clay.accent,
+            modifier = Modifier.size(13.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            if (showAll) {
+                tr(
+                    "Sembunyikan $tersembunyi langkah",
+                    "Hide $tersembunyi steps",
+                    "$tersembunyi ステップを隠す",
+                )
+            } else {
+                tr(
+                    "Lihat $tersembunyi langkah sebelumnya",
+                    "Show $tersembunyi earlier steps",
+                    "以前の $tersembunyi ステップを表示",
+                )
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = clay.accent,
+            maxLines = 1,
+        )
     }
 }
 
