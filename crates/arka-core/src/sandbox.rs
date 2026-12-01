@@ -65,40 +65,70 @@ impl Target {
     }
 }
 
+/// Kedalaman maksimum rantai symlink yang diikuti sebelum menyerah.
+const MAX_SYMLINK_DEPTH: u32 = 40;
+
 /// Canonicalize kalau ada; kalau belum ada, canonicalize induk terdekat lalu
 /// sambungkan sisa komponennya.
 ///
 /// Tanpa ini, berkas yang **belum dibuat** (`write_file` ke nama baru) tidak
 /// bisa diperiksa: `canonicalize` gagal untuk path yang tidak ada, dan
 /// menyerah di situ berarti penulisan ke luar root lolos tanpa pemeriksaan.
+///
+/// Symlink di-resolve **sendiri**, bukan hanya lewat `canonicalize`, karena
+/// symlink yang **rusak** (targetnya belum ada) membuat `canonicalize` gagal.
+/// Dulu kegagalan itu diterjemahkan jadi "pakai path apa adanya", sehingga
+/// symlink rusak yang menunjuk keluar root terlihat "di dalam" — padahal
+/// kernel tetap mengikuti symlink itu saat berkas ditulis.
 pub fn canonical_lenient(path: &Path) -> PathBuf {
+    canonical_lenient_depth(path, 0)
+}
+
+fn canonical_lenient_depth(path: &Path, depth: u32) -> PathBuf {
+    if depth > MAX_SYMLINK_DEPTH {
+        return path.to_path_buf();
+    }
     if let Ok(c) = path.canonicalize() {
         return c;
     }
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path.to_path_buf();
-    loop {
-        match cur.parent() {
-            Some(parent) => {
-                if let Some(name) = cur.file_name() {
-                    rest.push(name.to_os_string());
-                }
-                if let Ok(c) = parent.canonicalize() {
-                    let mut out = c;
-                    for name in rest.iter().rev() {
-                        out.push(name);
-                    }
-                    return out;
-                }
-                let next = parent.to_path_buf();
-                if next == cur {
-                    return path.to_path_buf();
-                }
-                cur = next;
+
+    // Belum ada (atau symlink rusak): bangun hasilnya komponen demi komponen.
+    //
+    // Tidak bisa memakai `file_name()` untuk memisahkan ujung path: fungsi itu
+    // mengembalikan `None` kalau path berakhir dengan `..`, sehingga
+    // `ws/sub/../../etc/passwd` dulu dikembalikan apa adanya — berisi `..`
+    // mentah yang lolos pemeriksaan `starts_with` di pemanggil padahal kernel
+    // membacanya sebagai `/etc/passwd`.
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            // Naik satu tingkat di atas hasil yang sudah kanonik, jadi `..`
+            // tidak pernah tersisa di keluaran.
+            std::path::Component::ParentDir => {
+                out.pop();
             }
-            None => return path.to_path_buf(),
+            std::path::Component::Normal(name) => {
+                out.push(name);
+                // Symlink di tengah path harus diikuti di sini juga: ia yang
+                // menentukan ke mana komponen berikutnya sebenarnya menunjuk.
+                if let Ok(meta) = std::fs::symlink_metadata(&out) {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(target) = std::fs::read_link(&out) {
+                            let abs = if target.is_absolute() {
+                                target
+                            } else {
+                                out.parent().map(|d| d.join(&target)).unwrap_or(target)
+                            };
+                            out = canonical_lenient_depth(&abs, depth + 1);
+                        }
+                    }
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
+    out
 }
 
 /// Terjemahkan [raw] menjadi [`Target`] relatif terhadap [root].
@@ -347,6 +377,40 @@ mod tests {
             t.scope,
             Scope::Outside,
             "symlink keluar workspace harus terdeteksi"
+        );
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_for_new_file_is_detected() {
+        // Berkas tujuannya belum ada, jadi `canonicalize()` gagal — dulu
+        // kegagalan itu membuat symlink dianggap "di dalam".
+        let root = tmp("symlink-baru");
+        let outside = tmp("symlink-baru-out");
+        std::os::unix::fs::symlink(&outside, root.join("pintu")).unwrap();
+
+        let t = resolve_target(&root, "pintu/baru.txt").unwrap();
+        assert_eq!(t.scope, Scope::Outside, "symlink keluar harus terdeteksi");
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_escape_is_detected() {
+        // Symlink yang targetnya belum ada: `canonicalize()` gagal, dan
+        // kernel tetap mengikutinya saat berkas ditulis.
+        let root = tmp("symlink-rusak");
+        let outside = tmp("symlink-rusak-out");
+        std::os::unix::fs::symlink(outside.join("evil.txt"), root.join("rusak")).unwrap();
+
+        let t = resolve_target(&root, "rusak").unwrap();
+        assert_eq!(
+            t.scope,
+            Scope::Outside,
+            "symlink rusak yang menunjuk keluar harus terdeteksi"
         );
         fs::remove_dir_all(&root).ok();
         fs::remove_dir_all(&outside).ok();

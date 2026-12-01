@@ -109,20 +109,28 @@ pub fn resolve_at(root: &Path, rel: &str) -> Result<PathBuf, String> {
     // selalu menambahkan awalan `\\?\`, sehingga bentuk path bergantung pada
     // apakah berkasnya sudah ada atau belum — perbandingan `starts_with` dan
     // `strip_prefix` jadi gagal, dan UI menyimpan path yang tidak konsisten.
-    let base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // `canonical_lenient` dipakai (bukan `canonicalize`) supaya akar yang
+    // belum dibuat tetap punya bentuk kanonik: tanpa itu leluhur yang
+    // di-canonicalize di bawah tidak akan `starts_with` akar, dan setiap
+    // penulisan pertama di workspace baru akan ditolak.
+    let base = crate::sandbox::canonical_lenient(root);
     let full = base.join(candidate);
-    // Canonicalize hanya kalau ada, supaya symlink keluar workspace juga tertolak.
-    if full.exists() {
-        let canon = full.canonicalize().map_err(|e| e.to_string())?;
-        if !canon.starts_with(&base) {
-            return Err("Path tidak boleh keluar dari workspace".into());
-        }
-        // `canonicalize` di Windows selalu memberi awalan `\\?\`, jadi path
-        // panjang di bawah sudah aman sejak titik ini.
-        return Ok(canon);
+
+    real_path_checked(&base, &full)
+}
+
+/// Terjemahkan [full] ke path nyata dan pastikan hasilnya di dalam [base].
+///
+/// Penanganan symlink (termasuk yang **rusak**) ada di
+/// [`crate::sandbox::canonical_lenient`] supaya jalur UI dan jalur tool model
+/// memakai aturan yang sama persis. Dulu keduanya punya salinan sendiri dan
+/// keduanya sama-sama meloloskan symlink rusak ke luar workspace.
+fn real_path_checked(base: &Path, full: &Path) -> Result<PathBuf, String> {
+    let real = crate::sandbox::canonical_lenient(full);
+    if !real.starts_with(base) {
+        return Err("Path tidak boleh keluar dari workspace".into());
     }
-    // Belum ada (membuat folder/berkas baru): beri awalan sendiri.
-    Ok(long_path(&full))
+    Ok(long_path(&real))
 }
 
 /// Path relatif dari UI dibangun dari `rel` yang dikirim UI, bukan dari
@@ -693,6 +701,75 @@ mod tests {
         fs::write(root.join("a/b/berkas.txt"), b"x").unwrap();
         let err = copy_tree(&root.join("a"), &root.join("a/b/tujuan")).unwrap_err();
         assert!(err.contains("dirinya sendiri"), "pesan tidak jelas: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tulis_berkas_baru_lewat_symlink_keluar_ditolak() {
+        // Celah: `resolve_at` dulu hanya memeriksa symlink kalau berkasnya
+        // SUDAH ada. Berkas baru lewat symlink ke luar workspace lolos, lalu
+        // ditulis oleh kernel ke luar.
+        let root = tmp("symlink-tulis");
+        let luar = tmp("symlink-tulis-luar");
+        std::os::unix::fs::symlink(&luar, root.join("pintu")).unwrap();
+
+        let err = write_bytes_at(&root, "pintu/baru.txt", b"x").unwrap_err();
+        assert!(err.contains("keluar dari workspace"), "{err}");
+        assert!(
+            !luar.join("baru.txt").exists(),
+            "berkas tidak boleh tertulis di luar workspace"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&luar);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkdir_lewat_symlink_keluar_ditolak() {
+        let root = tmp("symlink-mkdir");
+        let luar = tmp("symlink-mkdir-luar");
+        std::os::unix::fs::symlink(&luar, root.join("pintu")).unwrap();
+
+        assert!(mkdir_at(&root, "pintu/folder").is_err());
+        assert!(
+            !luar.join("folder").is_dir(),
+            "folder tidak boleh dibuat di luar workspace"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&luar);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_rusak_keluar_ditolak() {
+        // Symlink yang targetnya belum ada membuat `canonicalize()` gagal.
+        // Dulu kegagalan itu dianggap "aman" dan path dipakai apa adanya —
+        // padahal kernel tetap mengikuti symlink saat menulis.
+        let root = tmp("symlink-rusak");
+        let luar = tmp("symlink-rusak-luar");
+        std::os::unix::fs::symlink(luar.join("evil.txt"), root.join("rusak")).unwrap();
+
+        let err = write_bytes_at(&root, "rusak", b"x").unwrap_err();
+        assert!(err.contains("keluar dari workspace"), "{err}");
+        assert!(
+            !luar.join("evil.txt").exists(),
+            "tidak boleh menulis ke luar"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&luar);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_ke_dalam_workspace_tetap_boleh() {
+        // Pemeriksaan baru tidak boleh ikut memblokir symlink yang sah.
+        let root = tmp("symlink-dalam");
+        fs::create_dir_all(root.join("asli")).unwrap();
+        std::os::unix::fs::symlink(root.join("asli"), root.join("pintu")).unwrap();
+
+        write_bytes_at(&root, "pintu/berkas.txt", b"halo").unwrap();
+        assert_eq!(fs::read(root.join("asli/berkas.txt")).unwrap(), b"halo");
         let _ = fs::remove_dir_all(&root);
     }
 
