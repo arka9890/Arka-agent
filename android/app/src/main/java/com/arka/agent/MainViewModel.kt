@@ -669,6 +669,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ChatEngine.begin(sessionId, job!!, background)
     }
 
+    /**
+     * Cari pesan untuk lompatan dari kutipan reply.
+     *
+     * Mengembalikan id pesan aslinya kalau masih ada di sesi ini. Kalau sudah
+     * dihapus, dipakai pesan pengganti terdekat sebelum turn itu supaya
+     * konteksnya tetap terbaca; `true` hanya kalau lompatannya tepat.
+     */
+    fun jumpToMessage(replyId: String, onResult: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            val list = _messages.value.ifEmpty { runCatching { repo.messages(_currentSessionId.value ?: "") }.getOrNull().orEmpty() }
+            if (list.any { it.id == replyId }) {
+                onResult(true, replyId)
+                return@launch
+            }
+            val source = list.indexOfFirst { it.replyTo == replyId }
+            val fallback = if (source > 0) list[source - 1].id else null
+            onResult(false, fallback)
+        }
+    }
+
     /** Ambil satu pesan berdasarkan id untuk kutipan reply. */
     fun fetchMessage(id: String, onResult: (Message?) -> Unit) = viewModelScope.launch {
         onResult(runCatching { repo.message(id) }.getOrNull())

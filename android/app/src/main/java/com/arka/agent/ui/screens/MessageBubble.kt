@@ -90,6 +90,8 @@ private fun parseAttachments(json: String): List<Attachment> = runCatching {
 @Composable
 fun MessageBubble(
     message: Message,
+    /** Beri penanda sesaat saat kutipan reply diketuk. */
+    highlighted: Boolean = false,
     streaming: Boolean = false,
     steps: List<ChatEngine.ToolStep> = emptyList(),
     stepsRunning: Boolean = false,
@@ -101,6 +103,8 @@ fun MessageBubble(
     onReply: (Message) -> Unit = {},
     /** Callback untuk mengambil pesan yang di-reply (opsional). */
     onFetchReplyMessage: ((String, (Message?) -> Unit) -> Unit)? = null,
+    /** Ketuk kutipan → lompat ke pesan aslinya. */
+    onJumpToReply: (String) -> Unit = {},
 ) {
     val isUser = message.role == "user"
     val attachments = remember(message.attachments) { parseAttachments(message.attachments) }
@@ -144,7 +148,11 @@ fun MessageBubble(
                         bottomEnd = if (isUser) 6.dp else 20.dp,
                     ),
                 )
-                .background(if (isUser) clay.userBubble else clay.aiBubble)
+                .background(
+                    if (highlighted) clay.accentSoft
+                    else if (isUser) clay.userBubble
+                    else clay.aiBubble,
+                )
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             if (attachments.isNotEmpty()) {
@@ -159,6 +167,7 @@ fun MessageBubble(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
+                        .clickable { onJumpToReply(message.replyTo.orEmpty()) }
                         .background(
                             if (isUser) Color.White.copy(alpha = 0.18f)
                             else clay.accentSoft

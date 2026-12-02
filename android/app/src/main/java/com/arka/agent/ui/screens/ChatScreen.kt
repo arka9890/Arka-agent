@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -246,6 +248,26 @@ fun ChatScreen(vm: MainViewModel) {
                         },
                         onFetchReplyMessage = { replyId, callback ->
                             vm.fetchMessage(replyId) { callback(it) }
+                        },
+                        onJumpToReply = { replyId ->
+                            vm.jumpToMessage(replyId) { found, targetId ->
+                                jumpTarget = targetId
+                                if (found) {
+                                    vm.notify(trFor(
+                                        lang,
+                                        "Lompat ke pesan yang dibalas.",
+                                        "Jumped to the replied message.",
+                                        "返信元のメッセージに移動しました。",
+                                    ))
+                                } else {
+                                    vm.notify(trFor(
+                                        lang,
+                                        "Pesan asli sudah tidak ada.",
+                                        "Original message is no longer available.",
+                                        "元のメッセージは見つかりません。",
+                                    ))
+                                }
+                            }
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -549,9 +571,32 @@ private fun MessageList(
     onDownload: (String) -> Unit,
     onReply: (Message) -> Unit,
     onFetchReplyMessage: ((String, (Message?) -> Unit) -> Unit)?,
+    /** Ketuk kutipan → lompat ke pesan aslinya. */
+    onJumpToReply: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
+    // Indeks pesan yang sedang dibalas, dipakai untuk highlight sesaat setelah
+    // kutipan diketuk. `derivedStateOf` menjaga recompose tetap ringan.
+    var highlightedId by remember(sessionId) { mutableStateOf<String?>(null) }
+    val highlightedIndex by remember(messages, highlightedId) {
+        derivedStateOf { messages.indexOfFirst { it.id == highlightedId } }
+    }
+
+    // Indeks tujuan lompatan. Kalau pesan aslinya sudah dihapus, ViewModel
+    // mengembalikan pesan pengganti terdekat supaya konteksnya tetap terbaca.
+    var jumpTarget by remember(sessionId) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(jumpTarget) {
+        val id = jumpTarget ?: return@LaunchedEffect
+        jumpTarget = null
+        val idx = messages.indexOfFirst { it.id == id }
+        if (idx < 0) return@LaunchedEffect
+        highlightedId = id
+        listState.animateScrollToItem(idx)
+        kotlinx.coroutines.delay(1400)
+        if (highlightedId == id) highlightedId = null
+    }
     val lastContent = streaming.ifEmpty { messages.lastOrNull()?.content.orEmpty() }
     // Bubble live memakan satu slot di akhir daftar. Semua perhitungan posisi
     // scroll memakai nilai ini supaya ikut turun saat panel aktivitas tumbuh.
@@ -567,8 +612,8 @@ private fun MessageList(
 
     // `activity.size` ikut jadi pemicu: satu tool baru menambah tinggi bubble
     // live, dan tanpa ini bagian bawahnya tertutup kolom input.
-    LaunchedEffect(messages.size, lastContent.length, activity.size, liveIndex, autoScroll) {
-        if (!autoScroll) return@LaunchedEffect
+    LaunchedEffect(messages.size, lastContent.length, activity.size, liveIndex, autoScroll, highlightedId) {
+        if (!autoScroll || highlightedId != null) return@LaunchedEffect
         val target = if (liveIndex >= 0) liveIndex else messages.lastIndex.coerceAtLeast(0)
         if (target >= 0) listState.scrollToItem(target)
     }
@@ -585,9 +630,10 @@ private fun MessageList(
             contentPadding = PaddingValues(vertical = Space.sm),
             verticalArrangement = Arrangement.spacedBy(Space.sm),
         ) {
-            items(messages, key = { it.id }) { m ->
+            itemsIndexed(messages, key = { _, m -> m.id }) { index, m ->
                 MessageBubble(
                     message = m,
+                    highlighted = index == highlightedIndex,
                     resolveFile = resolveFile,
                     onOpenFile = onOpenFile,
                     onCopy = onCopy,
@@ -620,6 +666,7 @@ private fun MessageList(
                         onDownload = onDownload,
                         onReply = onReply,
                         onFetchReplyMessage = onFetchReplyMessage,
+                        onJumpToReply = onJumpToReply,
                     )
                 }
             }
