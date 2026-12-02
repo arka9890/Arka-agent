@@ -56,6 +56,11 @@ pub fn init(path: &str) -> Result<(), String> {
         "ALTER TABLE sessions ADD COLUMN workspace TEXT NOT NULL DEFAULT ''",
         [],
     );
+    // Kolom reply_to untuk fitur reply seperti WhatsApp
+    let _ = conn.execute(
+        "ALTER TABLE messages ADD COLUMN reply_to TEXT DEFAULT NULL",
+        [],
+    );
     // Kalau dua thread balapan, yang kalah cukup memakai koneksi pemenang.
     let _ = DB.set(Mutex::new(conn));
     Ok(())
@@ -108,7 +113,8 @@ CREATE TABLE IF NOT EXISTS messages (
     role       TEXT NOT NULL,
     content    TEXT NOT NULL,
     attachments TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    reply_to   TEXT DEFAULT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
 

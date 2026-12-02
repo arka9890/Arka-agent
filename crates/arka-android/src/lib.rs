@@ -197,6 +197,48 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_messagesJson<'local>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_addMessageReply<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: JString<'local>,
+    role: JString<'local>,
+    content: JString<'local>,
+    attachments: JString<'local>,
+    reply_to: JString<'local>,
+) -> JString<'local> {
+    let session_id = ju::arg_str(&mut env, &session_id);
+    let role = ju::arg_str(&mut env, &role);
+    let content = ju::arg_str(&mut env, &content);
+    let attachments = ju::arg_str(&mut env, &attachments);
+    let reply_to = ju::arg_str(&mut env, &reply_to);
+    json_result(&mut env, || {
+        let m = session::add_message_reply(
+            &session_id,
+            &role,
+            &content,
+            &attachments,
+            if reply_to.is_empty() { None } else { Some(&reply_to) },
+        )?;
+        serde_json::to_string(&m).map_err(|e| e.to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_messageJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    id: JString<'local>,
+) -> JString<'local> {
+    let id = ju::arg_str(&mut env, &id);
+    json_result(&mut env, || {
+        match session::message(&id)? {
+            Some(m) => serde_json::to_string(&m).map_err(|e| e.to_string()),
+            None => Ok("null".into()),
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_addMessage<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,

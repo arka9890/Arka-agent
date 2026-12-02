@@ -27,6 +27,8 @@ data class Message(
     val content: String,
     val attachments: String = "[]",
     @SerialName("created_at") val createdAt: Long = 0,
+    /** Id pesan yang dibalas (fitur reply seperti WhatsApp). */
+    @SerialName("reply_to") val replyTo: String? = null,
 )
 
 @Serializable

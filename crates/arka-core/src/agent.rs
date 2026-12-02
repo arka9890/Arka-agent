@@ -170,6 +170,67 @@ fn platform() -> Platform {
     paths::platform().unwrap_or(Platform::Android)
 }
 
+/// Ubah `reply_to` menjadi kutipan di awal `content`, sebelum dikirim ke model.
+///
+/// Model tidak punya konsep "reply": satu-satunya cara ia tahu sebuah pesan
+/// menanggapi pesan lain adalah kalau kutipannya ada di teks. Yang dikutip
+/// adalah isi **saat ini** dari pesan tujuan (dicari lewat `id` di riwayat
+/// yang sama), jadi kalau pesan itu sudah dihapus/terpotong ringkasan, kutipan
+/// tidak mengarang isi lama.
+///
+/// Panjang kutipan dibatasi: tujuan fitur ini menunjuk sasaran, bukan
+/// mengirim ulang seluruh jawaban panjang — riwayatnya sudah ada di konteks.
+fn apply_reply_quotes(msgs: &mut [ChatMsg]) {
+    // Salinan (id → ringkasan) diambil lebih dulu supaya pencarian tidak
+    // meminjam `msgs` sambil `msgs` diubah.
+    let index: Vec<(String, String, String)> = msgs
+        .iter()
+        .filter_map(|m| {
+            let id = m.id.clone()?;
+            Some((id, m.role.clone(), m.content.clone()))
+        })
+        .collect();
+
+    for m in msgs.iter_mut() {
+        let Some(target_id) = m.reply_to.clone() else {
+            continue;
+        };
+        let Some((_, role, content)) = index.iter().find(|(id, _, _)| *id == target_id) else {
+            continue;
+        };
+        // Sudah dikutip sebelumnya (mis. riwayat dipakai dua kali): jangan
+        // menumpuk kutipan yang sama.
+        if m.content.starts_with("> ") {
+            continue;
+        }
+        let siapa = if role == "user" { "pengguna" } else { "asisten" };
+        let cuplikan = quote_excerpt(content);
+        m.content = format!("> Kutipan pesan {siapa}:
+> {cuplikan}
+
+{}", m.content);
+    }
+}
+
+/// Satu baris ringkas untuk kutipan reply.
+fn quote_excerpt(text: &str) -> String {
+    let satu_baris: String = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let batas = 200;
+    let chars: Vec<char> = satu_baris.chars().collect();
+    if chars.len() <= batas {
+        satu_baris
+    } else {
+        let mut s: String = chars[..batas].iter().collect();
+        s.push('…');
+        s
+    }
+}
+
 /// Jalankan satu sesi chat sampai model selesai (atau dibatalkan).
 ///
 /// Error yang membuat sesi berhenti sudah dikirim lewat `ev.error(...)`;
@@ -230,6 +291,9 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     } else {
         req.model.clone()
     };
+
+    // Reply: ubah metadata `reply_to` menjadi kutipan teks yang dilihat model.
+    apply_reply_quotes(&mut msgs);
 
     // Ringkas riwayat lama sebelum dikirim. Anggarannya otomatis mengikuti
     // jendela konteks model, jadi model 128k tidak dipaksa meringkas di 24k
@@ -748,6 +812,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     tool_call_id: None,
                     id: None,
                     created_at: None,
+                    reply_to: None,
                 });
                 msgs.push(ChatMsg {
                     role: "user".into(),
@@ -761,6 +826,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     tool_call_id: None,
                     id: None,
                     created_at: None,
+                    reply_to: None,
                 });
             } else {
                 let name = if call.name.is_empty() {
@@ -782,6 +848,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     blocks: None,
                     id: None,
                     created_at: None,
+                    reply_to: None,
                 });
                 msgs.push(ChatMsg {
                     role: "tool".into(),
@@ -791,6 +858,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     blocks: None,
                     id: None,
                     created_at: None,
+                    reply_to: None,
                 });
             }
         }
@@ -1116,6 +1184,84 @@ pub fn default_system_prompt() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_quote_ditambahkan_dan_menunjuk_pesan_tujuan() {
+        let mut msgs = vec![
+            ChatMsg::plain("user", "berapa 2+2?"),
+            ChatMsg::plain("assistant", "4"),
+            ChatMsg {
+                role: "user".into(),
+                content: "terima kasih".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                blocks: None,
+                id: Some("m3".into()),
+                created_at: None,
+                reply_to: Some("m2".into()),
+            },
+        ];
+        // Beri id pada pesan kedua supaya reply menunjuk ke sana.
+        msgs[1].id = Some("m2".into());
+        apply_reply_quotes(&mut msgs);
+
+        let quoted = &msgs[2].content;
+        assert!(quoted.starts_with("> Kutipan pesan asisten:"), "harus diawali kutipan: {quoted}");
+        assert!(quoted.contains("4"), "kutipan memuat isi pesan tujuan");
+        assert!(quoted.ends_with("terima kasih"), "pesan asli tetap utuh");
+    }
+
+    #[test]
+    fn reply_ke_id_tak_ditemukan_dibiarkan_polos() {
+        let mut msgs = vec![
+            ChatMsg::plain("user", "halo"),
+            ChatMsg {
+                role: "user".into(),
+                content: "balasan".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                blocks: None,
+                id: Some("m9".into()),
+                created_at: None,
+                reply_to: Some("tidak-ada".into()),
+            },
+        ];
+        apply_reply_quotes(&mut msgs);
+        assert_eq!(msgs[1].content, "balasan");
+    }
+
+    #[test]
+    fn reply_yang_sudah_dikutip_tidak_dikutip_lagi() {
+        let mut msgs = vec![
+            ChatMsg::plain("user", "isi asli"),
+            ChatMsg {
+                role: "user".into(),
+                content: "> Kutipan pesan pengguna:\n> isi asli\n\nbalasan".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                blocks: None,
+                id: Some("m5".into()),
+                created_at: None,
+                reply_to: Some("m1".into()),
+            },
+        ];
+        msgs[0].id = Some("m1".into());
+        apply_reply_quotes(&mut msgs);
+        assert!(msgs[1].content.starts_with("> Kutipan"));
+        assert_eq!(msgs[1].content.matches("Kutipan").count(), 1);
+    }
+
+    #[test]
+    fn quote_excerpt_meratakan_baris_dan_membatasi_panjang() {
+        let pendek = quote_excerpt("a\nb\n\nc");
+        assert_eq!(pendek, "a b c");
+
+        let panjang = "x".repeat(500);
+        let hasil = quote_excerpt(&panjang);
+        assert!(hasil.ends_with('…'));
+        assert!(hasil.chars().count() <= 201);
+    }
+
 
     #[test]
     fn tail_chars_keeps_tail_and_marks_truncation() {

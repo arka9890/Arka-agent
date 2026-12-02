@@ -475,8 +475,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * [attachments] adalah lampiran dari file manager perangkat (SAF). File
      * TIDAK disalin ke workspace: hanya URI `content://` yang disimpan, dan
      * isinya dibaca langsung dari penyedia dokumen saat dibutuhkan.
+     *
+     * [replyTo] (opsional) adalah id pesan yang dibalas: pesan disimpan dengan
+     * `reply_to` di DB, dan sisi native mengubahnya menjadi kutipan di teks
+     * sebelum dikirim ke model.
      */
-    fun send(text: String, attachments: List<AttachmentRef> = emptyList()) {
+    fun send(text: String, attachments: List<AttachmentRef> = emptyList(), replyTo: String? = null) {
         val body = text.trim()
         if (body.isEmpty()) return
         val sessionId = _currentSessionId.value ?: run {
@@ -520,7 +524,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         job = ChatEngine.scope.launch {
             try {
                 val attachmentJson = attachments.joinToString(",", "[", "]") { it.toJson() }
-                val userMsg = repo.addMessage(sessionId, "user", body, attachmentJson)
+                val userMsg = if (replyTo != null) {
+                    repo.addMessageReply(sessionId, "user", body, attachmentJson, replyTo)
+                } else {
+                    repo.addMessage(sessionId, "user", body, attachmentJson)
+                }
                 // Jangan tampilkan pesan dari sesi latar belakang di chat
                 // sesi lain. Saat sesinya dibuka, riwayat dibaca ulang dari DB.
                 if (_currentSessionId.value == sessionId) {
@@ -659,6 +667,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         ChatEngine.begin(sessionId, job!!, background)
+    }
+
+    /** Ambil satu pesan berdasarkan id untuk kutipan reply. */
+    fun fetchMessage(id: String, onResult: (Message?) -> Unit) = viewModelScope.launch {
+        onResult(runCatching { repo.message(id) }.getOrNull())
     }
 
     /** Hentikan chat yang sedang berjalan pada sesi aktif. */

@@ -32,6 +32,11 @@ pub struct ChatMsg {
     /// Waktu pesan dibuat (ms epoch), dipakai untuk menandai batas ringkasan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    /// Id pesan yang dibalas (fitur reply). Metadata saja: `agent::run_chat`
+    /// mengubahnya menjadi kutipan di dalam `content` sebelum dikirim, jadi
+    /// provider tidak pernah melihat kolom ini.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 impl ChatMsg {
@@ -45,6 +50,7 @@ impl ChatMsg {
             blocks: None,
             id: None,
             created_at: None,
+            reply_to: None,
         }
     }
 }

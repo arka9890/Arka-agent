@@ -64,6 +64,26 @@ class ArkaRepo(private val context: Context) {
         json.decodeFromString(Arka.addMessage(sessionId, role, content, attachments))
     }
 
+    suspend fun addMessageReply(
+        sessionId: String,
+        role: String,
+        content: String,
+        attachments: String = "[]",
+        replyTo: String? = null,
+    ): Message = io {
+        json.decodeFromString(
+            Arka.addMessageReply(
+                sessionId, role, content, attachments,
+                replyTo ?: "",
+            ),
+        )
+    }
+
+    suspend fun message(id: String): Message? = io {
+        val raw = Arka.messageJson(id)
+        if (raw == "null") null else json.decodeFromString(raw)
+    }
+
     suspend fun autotitle(sessionId: String, text: String) =
         io { Arka.autotitleSession(sessionId, text) }
 

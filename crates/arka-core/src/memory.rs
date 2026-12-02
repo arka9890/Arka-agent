@@ -525,6 +525,9 @@ fn from_session_message(m: &session::Message) -> ChatMsg {
         blocks: None,
         id: Some(m.id.clone()),
         created_at: Some(m.created_at),
+        // Metadata reply ikut dibawa supaya kutipan tetap tampil setelah
+        // riwayat dibaca ulang dari database (agent yang mengubahnya jadi teks).
+        reply_to: m.reply_to.clone(),
     }
 }
 
@@ -581,6 +584,7 @@ mod tests {
             blocks: None,
             id: None,
             created_at: None,
+            reply_to: None,
         };
         let mut msgs = vec![
             ChatMsg::plain("system", "sys"),

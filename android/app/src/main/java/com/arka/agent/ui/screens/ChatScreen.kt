@@ -44,7 +44,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -69,6 +68,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.arka.agent.ChatEngine
@@ -120,6 +120,9 @@ fun ChatScreen(vm: MainViewModel) {
     // Dialog pilihan workspace untuk sesi baru: buat folder baru, atau pakai
     // folder sesi lain yang sudah ada.
     var newSessionPicker by remember { mutableStateOf(false) }
+    // Reply state: pesan mana yang sedang dibalas, teksnya untuk preview.
+    var replyingTo by remember { mutableStateOf<Message?>(null) }
+    var replyPreview by remember { mutableStateOf<String?>(null) }
     val lang = LocalLanguage.current
     val context = LocalContext.current
     val clipboard = remember {
@@ -237,6 +240,13 @@ fun ChatScreen(vm: MainViewModel) {
                         },
                         onCopy = onCopy,
                         onDownload = { path -> vm.exportFile(path) },
+                        onReply = { message ->
+                            replyingTo = message
+                            replyPreview = "Balas ke: " + message.content.take(100)
+                        },
+                        onFetchReplyMessage = { replyId, callback ->
+                            vm.fetchMessage(replyId) { callback(it) }
+                        },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -245,17 +255,25 @@ fun ChatScreen(vm: MainViewModel) {
                     skills = skills,
                     attachments = attachments,
                     busy = busy,
+                    replyPreview = replyPreview,
                     onInputChange = { input = it },
                     onAttach = { attachLauncher.launch(arrayOf("*/*")) },
                     onRemoveAttachment = { ref -> attachments = attachments - ref },
                     onSend = {
                         val text = input
                         val files = attachments
-                        vm.send(text, files)
+                        val replyId = replyingTo?.id
+                        vm.send(text, files, replyId)
                         input = ""
                         attachments = emptyList()
+                        replyingTo = null
+                        replyPreview = null
                     },
                     onStop = { vm.stopChat() },
+                    onCancelReply = {
+                        replyingTo = null
+                        replyPreview = null
+                    },
                 )
             }
         }
@@ -529,6 +547,8 @@ private fun MessageList(
     onOpenFile: (String) -> Unit,
     onCopy: (String) -> Unit,
     onDownload: (String) -> Unit,
+    onReply: (Message) -> Unit,
+    onFetchReplyMessage: ((String, (Message?) -> Unit) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -572,6 +592,8 @@ private fun MessageList(
                     onOpenFile = onOpenFile,
                     onCopy = onCopy,
                     onDownload = onDownload,
+                    onReply = onReply,
+                    onFetchReplyMessage = onFetchReplyMessage,
                 )
             }
             // Bubble jawaban muncul sejak turn dimulai dan tumbuh selama
@@ -596,6 +618,8 @@ private fun MessageList(
                         onOpenFile = onOpenFile,
                         onCopy = onCopy,
                         onDownload = onDownload,
+                        onReply = onReply,
+                        onFetchReplyMessage = onFetchReplyMessage,
                     )
                 }
             }
@@ -827,11 +851,13 @@ private fun InputBar(
     attachments: List<AttachmentRef>,
     busy: Boolean,
     skills: List<String>,
+    replyPreview: String?,
     onInputChange: (String) -> Unit,
     onAttach: () -> Unit,
     onRemoveAttachment: (AttachmentRef) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    onCancelReply: () -> Unit,
 ) {
     val showSuggestions = input.startsWith("/") && skills.isNotEmpty()
     val filteredSkills = if (showSuggestions) {
@@ -846,6 +872,26 @@ private fun InputBar(
             .fillMaxWidth()
             .padding(horizontal = Space.md, vertical = Space.sm),
     ) {
+        // Reply preview (kutipan pesan yang dibalas)
+        if (replyPreview != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = Space.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = replyPreview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = clay.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(Space.xs))
+                IconButton(onClick = onCancelReply) {
+                    Icon(Icons.Outlined.Close, tr("Batalkan reply", "Cancel reply", "返信をキャンセル"), tint = clay.muted)
+                }
+            }
+        }
         if (attachments.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth().padding(bottom = Space.xs),

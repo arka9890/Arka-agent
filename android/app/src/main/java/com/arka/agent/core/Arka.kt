@@ -34,6 +34,18 @@ object Arka {
         content: String,
         attachments: String,
     ): String
+
+    /** Sama seperti [addMessage], tetapi menyimpan id pesan yang dibalas. */
+    external fun addMessageReply(
+        sessionId: String,
+        role: String,
+        content: String,
+        attachments: String,
+        replyTo: String,
+    ): String
+
+    /** Satu pesan berdasarkan id, atau `null` kalau sudah tidak ada. */
+    external fun messageJson(id: String): String
     external fun autotitleSession(sessionId: String, text: String)
     external fun setSessionModel(sessionId: String, providerId: String, model: String)
 

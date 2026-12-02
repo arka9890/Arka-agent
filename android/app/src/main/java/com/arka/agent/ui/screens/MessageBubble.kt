@@ -1,10 +1,5 @@
 package com.arka.agent.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,8 +7,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -21,41 +14,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.AttachFile
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.Menu
-import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.PlayCircle
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Send
-import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.Reply
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,20 +44,11 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.arka.agent.ChatEngine
-import com.arka.agent.MainViewModel
-import com.arka.agent.ui.LocalLanguage
 import com.arka.agent.ui.tr
-import com.arka.agent.ui.trFor
-import com.arka.agent.core.FileInfo
 import com.arka.agent.core.Message
-import com.arka.agent.core.Session
-import com.arka.agent.ui.components.ClayCard
-import com.arka.agent.ui.components.ClayPill
-import com.arka.agent.ui.theme.Space
 import com.arka.agent.ui.theme.clay
 import java.io.File
 import androidx.compose.ui.graphics.asImageBitmap
@@ -133,9 +98,36 @@ fun MessageBubble(
     onOpenFile: (String) -> Unit = {},
     onCopy: (String) -> Unit = {},
     onDownload: (String) -> Unit = {},
+    onReply: (Message) -> Unit = {},
+    /** Callback untuk mengambil pesan yang di-reply (opsional). */
+    onFetchReplyMessage: ((String, (Message?) -> Unit) -> Unit)? = null,
 ) {
     val isUser = message.role == "user"
     val attachments = remember(message.attachments) { parseAttachments(message.attachments) }
+    // State untuk kutipan reply
+    var repliedMessage by remember(message.replyTo) { mutableStateOf<Message?>(null) }
+    var repliedText by remember(message.replyTo) { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+
+    // Ambil pesan yang di-reply untuk kutipan
+    LaunchedEffect(message.replyTo) {
+        val replyId = message.replyTo
+        if (replyId != null && onFetchReplyMessage != null) {
+            onFetchReplyMessage(replyId) { msg ->
+                repliedMessage = msg
+                repliedText = if (msg != null) {
+                    val siapa = if (msg.role == "user") "pengguna" else "asisten"
+                    "Membalas ${siapa}: ${msg.content.take(60)}"
+                } else {
+                    "Membalas pesan (tidak ditemukan)"
+                }
+            }
+        } else if (replyId != null) {
+            repliedText = "Membalas pesan"
+        } else {
+            repliedText = null
+        }
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -160,6 +152,40 @@ fun MessageBubble(
                     AttachmentPreview(att, resolveFile, onOpenFile, onDownload)
                     Spacer(Modifier.height(6.dp))
                 }
+            }
+            // Kutipan pesan yang di-reply (seperti WhatsApp/Telegram).
+            if (repliedText != null) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (isUser) Color.White.copy(alpha = 0.18f)
+                            else clay.accentSoft
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = repliedMessage?.let { rm ->
+                            (if (rm.role == "user") {
+                                tr("Pengguna", "User", "ユーザー")
+                            } else {
+                                tr("Asisten", "Assistant", "アシスタント")
+                            }) + " ▾"
+                        } ?: tr("Balasan", "Reply", "返信"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (isUser) Color.White.copy(alpha = 0.9f) else clay.accent,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = repliedMessage?.content?.take(80) ?: repliedText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isUser) Color.White.copy(alpha = 0.85f) else clay.onSurface,
+                        maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
             }
             // Panel aktivitas hanya untuk jawaban AI yang sedang berjalan.
             if (!isUser && steps.isNotEmpty()) {
@@ -197,6 +223,38 @@ fun MessageBubble(
                             modifier = Modifier.size(16.dp),
                         )
                     }
+                    IconButton(
+                        onClick = { menu = true },
+                        modifier = Modifier.size(26.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.Reply,
+                            tr("Balas", "Reply", "返信"),
+                            tint = if (isUser) {
+                                Color.White.copy(alpha = 0.85f)
+                            } else {
+                                clay.muted
+                            },
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text(tr("Balas", "Reply", "返信")) },
+                        onClick = {
+                            menu = false
+                            onReply(message)
+                        },
+                    )
+                    androidx.compose.material3.Divider()
+                    DropdownMenuItem(
+                        text = { Text(tr("Salin", "Copy", "コピー")) },
+                        onClick = {
+                            menu = false
+                            onCopy(message.content)
+                        },
+                    )
                 }
             }
         }
@@ -533,3 +591,4 @@ private fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString
         }
     }
 }
+

@@ -40,6 +40,13 @@ pub struct Message {
     #[serde(default)]
     pub attachments: String,
     pub created_at: i64,
+    /// Id pesan yang dibalas (fitur reply seperti WhatsApp).
+    ///
+    /// `None` = pesan biasa. Disimpan sebagai id, bukan salinan teks, supaya
+    /// kutipan selalu mengikuti isi aslinya (dan pesan yang dihapus tidak
+    /// meninggalkan teks lama yang menyesatkan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 /// Semua sesi, terbaru dulu.
@@ -218,7 +225,7 @@ pub fn messages(session_id: &str) -> Result<Vec<Message>, String> {
     db::with(|c| {
         let mut stmt = c
             .prepare(
-                "SELECT id, session_id, role, content, attachments, created_at
+                "SELECT id, session_id, role, content, attachments, created_at, reply_to
                  FROM messages WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -231,6 +238,7 @@ pub fn messages(session_id: &str) -> Result<Vec<Message>, String> {
                     content: r.get(3)?,
                     attachments: r.get(4)?,
                     created_at: r.get(5)?,
+                    reply_to: r.get(6)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -245,6 +253,49 @@ pub fn add_message(
     content: &str,
     attachments: &str,
 ) -> Result<Message, String> {
+    add_message_reply(session_id, role, content, attachments, None)
+}
+
+/// Satu pesan berdasarkan id, atau `None` kalau sudah tidak ada (mis. pesan
+/// lama yang dihapus). Dipakai UI untuk menampilkan kutipan reply.
+pub fn message(id: &str) -> Result<Option<Message>, String> {
+    db::with(|c| {
+        let mut stmt = c
+            .prepare(
+                "SELECT id, session_id, role, content, attachments, created_at, reply_to
+                 FROM messages WHERE id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query_map(params![id], |r| {
+            Ok(Message {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                attachments: r.get(4)?,
+                created_at: r.get(5)?,
+                reply_to: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(m) => m.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    })
+}
+
+/// Sama seperti [`add_message`], tetapi menyimpan id pesan yang dibalas.
+///
+/// Dipisah (bukan menambah parameter di `add_message`) supaya pemanggil lama
+/// — desktop, sub agent, dan JNI versi lama — tetap berjalan tanpa perubahan.
+pub fn add_message_reply(
+    session_id: &str,
+    role: &str,
+    content: &str,
+    attachments: &str,
+    reply_to: Option<&str>,
+) -> Result<Message, String> {
     let m = Message {
         id: uuid::Uuid::new_v4().to_string(),
         session_id: session_id.to_string(),
@@ -256,18 +307,23 @@ pub fn add_message(
             attachments.to_string()
         },
         created_at: db::now_ms(),
+        reply_to: reply_to
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
     };
     db::with(|c| {
         c.execute(
-            "INSERT INTO messages (id, session_id, role, content, attachments, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO messages (id, session_id, role, content, attachments, created_at, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 m.id,
                 m.session_id,
                 m.role,
                 m.content,
                 m.attachments,
-                m.created_at
+                m.created_at,
+                m.reply_to
             ],
         )
         .map_err(|e| e.to_string())?;
