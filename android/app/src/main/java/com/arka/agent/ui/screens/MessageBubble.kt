@@ -178,7 +178,9 @@ fun MessageBubble(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = repliedMessage?.content?.take(80) ?: repliedText,
+                        text = repliedMessage?.content?.take(80)
+                            ?: repliedText?.take(80)
+                            ?: tr("Membalas pesan", "Replying to a message", "メッセージに返信"),
                         style = MaterialTheme.typography.bodySmall,
                         color = if (isUser) Color.White.copy(alpha = 0.85f) else clay.onSurface,
                         maxLines = 2,
