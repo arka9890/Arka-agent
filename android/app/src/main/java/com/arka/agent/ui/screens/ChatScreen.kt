@@ -125,6 +125,8 @@ fun ChatScreen(vm: MainViewModel) {
     // Reply state: pesan mana yang sedang dibalas, teksnya untuk preview.
     var replyingTo by remember { mutableStateOf<Message?>(null) }
     var replyPreview by remember { mutableStateOf<String?>(null) }
+    // Target lompatan saat kutipan reply diketuk (diisi hasil jumpToMessage).
+    var jumpRequest by remember { mutableStateOf<String?>(null) }
     val lang = LocalLanguage.current
     val context = LocalContext.current
     val clipboard = remember {
@@ -251,7 +253,7 @@ fun ChatScreen(vm: MainViewModel) {
                         },
                         onJumpToReply = { replyId ->
                             vm.jumpToMessage(replyId) { found, targetId ->
-                                jumpTarget = targetId
+                                jumpRequest = targetId
                                 if (found) {
                                     vm.notify(trFor(
                                         lang,
@@ -269,6 +271,8 @@ fun ChatScreen(vm: MainViewModel) {
                                 }
                             }
                         },
+                        jumpRequest = jumpRequest,
+                        onJumpConsumed = { jumpRequest = null },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -573,6 +577,10 @@ private fun MessageList(
     onFetchReplyMessage: ((String, (Message?) -> Unit) -> Unit)?,
     /** Ketuk kutipan → lompat ke pesan aslinya. */
     onJumpToReply: (String) -> Unit = {},
+    /** Target lompatan hasil ViewModel (id pesan tujuan). */
+    jumpRequest: String? = null,
+    /** Dipanggil setelah lompatan selesai diproses. */
+    onJumpConsumed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -583,19 +591,18 @@ private fun MessageList(
         derivedStateOf { messages.indexOfFirst { it.id == highlightedId } }
     }
 
-    // Indeks tujuan lompatan. Kalau pesan aslinya sudah dihapus, ViewModel
-    // mengembalikan pesan pengganti terdekat supaya konteksnya tetap terbaca.
-    var jumpTarget by remember(sessionId) { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(jumpTarget) {
-        val id = jumpTarget ?: return@LaunchedEffect
-        jumpTarget = null
+    LaunchedEffect(jumpRequest) {
+        val id = jumpRequest ?: return@LaunchedEffect
         val idx = messages.indexOfFirst { it.id == id }
-        if (idx < 0) return@LaunchedEffect
+        if (idx < 0) {
+            onJumpConsumed()
+            return@LaunchedEffect
+        }
         highlightedId = id
         listState.animateScrollToItem(idx)
         kotlinx.coroutines.delay(1400)
         if (highlightedId == id) highlightedId = null
+        onJumpConsumed()
     }
     val lastContent = streaming.ifEmpty { messages.lastOrNull()?.content.orEmpty() }
     // Bubble live memakan satu slot di akhir daftar. Semua perhitungan posisi
@@ -640,6 +647,7 @@ private fun MessageList(
                     onDownload = onDownload,
                     onReply = onReply,
                     onFetchReplyMessage = onFetchReplyMessage,
+                    onJumpToReply = onJumpToReply,
                 )
             }
             // Bubble jawaban muncul sejak turn dimulai dan tumbuh selama
