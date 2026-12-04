@@ -357,10 +357,18 @@ fn install_tools(ev: &dyn Events, cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
+/// N karakter terakhir dari [text] tanpa menyalin seluruh teks ke `Vec<char>`.
 fn tail(text: &str, n: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let start = chars.len().saturating_sub(n);
-    chars[start..].iter().collect()
+    let total = text.chars().count();
+    if total <= n {
+        return text.to_string();
+    }
+    let start = text
+        .char_indices()
+        .nth(total - n)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    text[start..].to_string()
 }
 
 // ---------------------------------------------------------------- run
@@ -568,6 +576,32 @@ fn spawn_proot_in(
     })
 }
 
+/// Batas teks yang **disimpan** dari satu perintah (bukan yang ditampilkan).
+///
+/// Semua pemanggil `run_capture` akhirnya hanya mengambil ekor output
+/// (`tail`, `tail_text`, `tail_chars`) atau mencari penanda di baris terakhir.
+/// Menyimpan seluruh output hanya berguna kalau isinya memang dipakai, tapi
+/// `apt-get install xfce4` atau `cat file-besar` bisa mengalirkan puluhan MB
+/// yang lalu dibuang — di perangkat dengan RAM terbatas itu yang membuat
+/// aplikasi dimatikan sistem. Isi penuh tetap **dialirkan** ke `on_chunk`
+/// (terminal & panel aktivitas), jadi tidak ada yang hilang dari pengguna.
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+
+/// Buang bagian depan [buf] kalau melewati batas, dengan tetap menjaga
+/// karakter UTF-8 utuh. Dipanggil hanya saat ukuran melewati 2× batas,
+/// sehingga biaya salinnya teramortisasi (bukan O(n²) per potongan).
+fn trim_capture(buf: &mut String, truncated: &mut bool) {
+    if buf.len() <= MAX_CAPTURE_BYTES * 2 {
+        return;
+    }
+    let mut cut = buf.len() - MAX_CAPTURE_BYTES;
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
+    *truncated = true;
+}
+
 /// Semua perintah proot memakai rootfs, workspace (`/root/storage`), dan
 /// `/dev/shm` yang sama. Dua child yang jalan bersamaan bisa menimpa file
 /// (mis. `git checkout`, `apt`, atau `main.py`) dan merusak rootfs. Karena itu
@@ -684,6 +718,7 @@ pub fn run_capture_in(
         }
 
         let mut collected = String::new();
+        let mut truncated_head = false;
         let mut timed_out = false;
         loop {
             if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
@@ -694,7 +729,10 @@ pub fn run_capture_in(
             match rx.recv_timeout(Duration::from_millis(120)) {
                 Ok(chunk) => {
                     collected.push_str(&chunk);
+                    // Output penuh tetap diteruskan (terminal butuh semuanya);
+                    // yang dibatasi hanya salinan yang disimpan di sini.
                     on_chunk(&chunk);
+                    trim_capture(&mut collected, &mut truncated_head);
                     if cancel.load(Ordering::Relaxed) {
                         kill_group(&mut child);
                         break;
@@ -720,6 +758,15 @@ pub fn run_capture_in(
         while let Ok(chunk) = rx.try_recv() {
             collected.push_str(&chunk);
             on_chunk(&chunk);
+            trim_capture(&mut collected, &mut truncated_head);
+        }
+        if truncated_head {
+            let mut head = format!(
+                "(output awal dipotong; hanya {} KB terakhir yang disimpan)\n",
+                MAX_CAPTURE_BYTES / 1024
+            );
+            head.push_str(&collected);
+            collected = head;
         }
         let status = status.map_err(|e| e.to_string())?;
         if timed_out {
@@ -832,11 +879,7 @@ pub fn install_desktop(ev: &dyn Events, cancel: &AtomicBool) -> Result<(), Strin
 }
 
 fn tail_text(s: &str, n: usize) -> String {
-    let v: Vec<char> = s.chars().collect();
-    if v.len() <= n {
-        return s.to_string();
-    }
-    v[v.len() - n..].iter().collect()
+    tail(s, n)
 }
 
 /// Jalankan satu daemon di proot tanpa `--kill-on-exit`.

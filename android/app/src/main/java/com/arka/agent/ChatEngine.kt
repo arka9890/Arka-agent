@@ -88,10 +88,6 @@ object ChatEngine {
     /** Id sesi yang sedang menerima jawaban. */
     val running: StateFlow<Set<String>> = _running.asStateFlow()
 
-    private val _streaming = MutableStateFlow<Map<String, String>>(emptyMap())
-    /** Teks stream per sesi, dipakai UI saat membuka lagi sesi yang jalan. */
-    val streaming: StateFlow<Map<String, String>> = _streaming.asStateFlow()
-
     fun init(application: Application) {
         app = application
     }
@@ -254,8 +250,20 @@ object ChatEngine {
         finish(sessionId, job)
     }
 
+    /**
+     * Perbarui daftar sesi yang sedang menjawab.
+     *
+     * Dulu fungsi ini juga menyalin isi buffer **semua** sesi ke sebuah
+     * `StateFlow<Map<String, String>>` yang ternyata tidak pernah dibaca UI.
+     * Karena `publish()` dipanggil pada setiap potongan jawaban, satu balasan
+     * panjang berarti puluhan ribu salinan teks utuh yang langsung jadi
+     * sampah — dan itu memicu GC berulang di tengah streaming. Isi buffer
+     * cukup diambil saat dibutuhkan lewat [buffered].
+     */
     private fun publish() {
-        _running.value = jobs.filterValues { it.isActive }.keys.toSet()
-        _streaming.value = buffers.mapValues { it.value.toString() }
+        val active = jobs.filterValues { it.isActive }.keys
+        // Set baru hanya kalau isinya berubah: StateFlow sudah membandingkan
+        // nilai, tapi Set hasil `filterValues` selalu objek baru.
+        if (active != _running.value) _running.value = active
     }
 }

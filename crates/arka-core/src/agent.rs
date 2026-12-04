@@ -111,16 +111,27 @@ pub fn request_cancel(session_id: &str) {
 }
 
 /// Potong output perintah supaya tidak membengkakkan prompt berikutnya.
+///
+/// Sengaja **tidak** mengumpulkan seluruh teks ke `Vec<char>` dulu: `char`
+/// berukuran 4 byte, jadi output 40 MB akan menyalin 160 MB ke memori hanya
+/// untuk mengambil 4.000 karakter terakhir. Di sini salinan yang dibuat
+/// sebesar hasil potongannya saja.
 pub fn tail_chars(text: String, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
+    let total = text.chars().count();
+    if total <= max {
         return text;
     }
-    let skipped = chars.len() - max;
-    format!(
-        "…(terpotong, {skipped} karakter sebelumnya)\n{}",
-        chars[chars.len() - max..].iter().collect::<String>()
-    )
+    let skipped = total - max;
+    // `char_indices().nth()` berhenti di batas karakter pertama yang dipakai,
+    // jadi tidak perlu daftar indeks seluruh teks.
+    let start = text
+        .char_indices()
+        .nth(skipped)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let mut out = format!("…(terpotong, {skipped} karakter sebelumnya)\n");
+    out.push_str(&text[start..]);
+    out
 }
 
 /// Label singkat sebuah tool **sebelum** ia dijalankan.

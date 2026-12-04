@@ -568,38 +568,54 @@ private fun CodeBlock(code: String) {
     }
 }
 
-/** Terapkan **tebal**, *miring*, dan `kode` ke satu paragraf. */
+/**
+ * Terapkan **tebal**, *miring*, dan `kode` ke satu paragraf.
+ *
+ * Dulu setiap karakter membuat `text.substring(i)` — salinan sisa teks
+ * sepanjang n-i. Untuk jawaban 10.000 karakter itu berarti puluhan juta
+ * karakter disalin (dan langsung jadi sampah) **setiap kali** teks berubah.
+ * Karena fungsi ini juga dipakai bubble streaming yang berubah tiap token,
+ * GC tidak pernah tenang. Sekarang penanda dicari dengan indeks dan bagian
+ * teks disalin sekali lewat `append(text, start, end)`.
+ */
 private fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
     var i = 0
-    while (i < text.length) {
-        val rest = text.substring(i)
-        when {
-            rest.startsWith("**") && rest.indexOf("**", 2) > 0 -> {
-                val end = rest.indexOf("**", 2)
+    val n = text.length
+    while (i < n) {
+        // `startsWith(text, offset)` tidak menyalin string seperti
+        // `text.substring(i).startsWith(...)`.
+        if (text.startsWith("**", i)) {
+            val end = text.indexOf("**", i + 2)
+            if (end > 0) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                    append(rest.substring(2, end))
+                    append(text, i + 2, end)
                 }
-                i += end + 2
-            }
-            rest.startsWith("`") && rest.indexOf('`', 1) > 0 -> {
-                val end = rest.indexOf('`', 1)
-                withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) {
-                    append(rest.substring(1, end))
-                }
-                i += end + 1
-            }
-            rest.startsWith("*") && rest.indexOf('*', 1) > 0 -> {
-                val end = rest.indexOf('*', 1)
-                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    append(rest.substring(1, end))
-                }
-                i += end + 1
-            }
-            else -> {
-                append(text[i])
-                i++
+                i = end + 2
+                continue
             }
         }
+        if (text[i] == '`') {
+            val end = text.indexOf('`', i + 1)
+            if (end > 0) {
+                withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) {
+                    append(text, i + 1, end)
+                }
+                i = end + 1
+                continue
+            }
+        }
+        if (text[i] == '*') {
+            val end = text.indexOf('*', i + 1)
+            if (end > 0) {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    append(text, i + 1, end)
+                }
+                i = end + 1
+                continue
+            }
+        }
+        append(text[i])
+        i++
     }
 }
 
