@@ -47,6 +47,12 @@ pub struct Message {
     /// meninggalkan teks lama yang menyesatkan).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// Token yang dipakai provider untuk menghasilkan pesan ini.
+    ///
+    /// 0 = tidak diketahui (pesan lama, atau provider yang tidak mengirim
+    /// metadata `usage`). UI menyembunyikannya alih-alih menulis "0 token".
+    #[serde(default)]
+    pub tokens: i64,
 }
 
 /// Semua sesi, terbaru dulu.
@@ -225,7 +231,7 @@ pub fn messages(session_id: &str) -> Result<Vec<Message>, String> {
     db::with(|c| {
         let mut stmt = c
             .prepare(
-                "SELECT id, session_id, role, content, attachments, created_at, reply_to
+                "SELECT id, session_id, role, content, attachments, created_at, reply_to, tokens
                  FROM messages WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -239,6 +245,7 @@ pub fn messages(session_id: &str) -> Result<Vec<Message>, String> {
                     attachments: r.get(4)?,
                     created_at: r.get(5)?,
                     reply_to: r.get(6)?,
+                    tokens: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -262,7 +269,7 @@ pub fn message(id: &str) -> Result<Option<Message>, String> {
     db::with(|c| {
         let mut stmt = c
             .prepare(
-                "SELECT id, session_id, role, content, attachments, created_at, reply_to
+                "SELECT id, session_id, role, content, attachments, created_at, reply_to, tokens
                  FROM messages WHERE id = ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -275,6 +282,7 @@ pub fn message(id: &str) -> Result<Option<Message>, String> {
                 attachments: r.get(4)?,
                 created_at: r.get(5)?,
                 reply_to: r.get(6)?,
+                tokens: r.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -296,6 +304,22 @@ pub fn add_message_reply(
     attachments: &str,
     reply_to: Option<&str>,
 ) -> Result<Message, String> {
+    add_message_full(session_id, role, content, attachments, reply_to, 0)
+}
+
+/// Semua kolom pesan sekaligus: balasan + jumlah token yang dipakai.
+///
+/// Dipisah lagi (bukan menambah parameter di `add_message_reply`) dengan
+/// alasan yang sama: JNI versi lama dan sub agent tidak mengirim token, dan
+/// memaksa mereka mengisi angka palsu justru menampilkan statistik bohong.
+pub fn add_message_full(
+    session_id: &str,
+    role: &str,
+    content: &str,
+    attachments: &str,
+    reply_to: Option<&str>,
+    tokens: i64,
+) -> Result<Message, String> {
     let m = Message {
         id: uuid::Uuid::new_v4().to_string(),
         session_id: session_id.to_string(),
@@ -311,11 +335,12 @@ pub fn add_message_reply(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
+        tokens: tokens.max(0),
     };
     db::with(|c| {
         c.execute(
-            "INSERT INTO messages (id, session_id, role, content, attachments, created_at, reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO messages (id, session_id, role, content, attachments, created_at, reply_to, tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 m.id,
                 m.session_id,
@@ -323,7 +348,8 @@ pub fn add_message_reply(
                 m.content,
                 m.attachments,
                 m.created_at,
-                m.reply_to
+                m.reply_to,
+                m.tokens
             ],
         )
         .map_err(|e| e.to_string())?;

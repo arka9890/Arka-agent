@@ -44,6 +44,17 @@ pub fn label_with_offset(ms: i64, offset_secs: i64) -> String {
     format!("{h:02}:{m:02}")
 }
 
+/// 1234 → "1.2K" supaya angka token besar tetap ringkas.
+fn fmt_tokens(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 /// Selisih waktu lokal terhadap UTC, dalam detik.
 fn local_offset_secs() -> i64 {
     use std::sync::OnceLock;
@@ -170,8 +181,14 @@ fn footer(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_accent: bool) {
         colors.muted
     };
     ui.horizontal(|ui| {
+        let mut meta = time_label(m.created_at);
+        // Token hanya untuk jawaban model, dan hanya kalau provider melaporkan
+        // metadata `usage` (0 = tidak diketahui, jangan tampilkan "0 token").
+        if !m.is_user() && m.tokens > 0 {
+            meta.push_str(&format!(" · {} token", fmt_tokens(m.tokens)));
+        }
         ui.label(
-            RichText::new(time_label(m.created_at))
+            RichText::new(meta)
                 .size(fs(ui, 10.5))
                 .color(dim),
         );

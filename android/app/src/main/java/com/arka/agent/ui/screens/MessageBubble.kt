@@ -63,6 +63,21 @@ data class Attachment(
     val name: String,
 )
 
+
+/** Jam (HH:mm) lokal dari stempel waktu milidetik epoch. */
+private fun chatTimeLabel(ms: Long): String {
+    if (ms <= 0) return ""
+    val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+    return fmt.format(java.util.Date(ms))
+}
+
+/** 1234 → "1.2K" supaya angka besar tetap ringkas. */
+private fun formatTokens(n: Long): String = when {
+    n >= 1_000_000 -> String.format(java.util.Locale.US, "%.1fM", n / 1_000_000.0)
+    n >= 1_000 -> String.format(java.util.Locale.US, "%.1fK", n / 1_000.0)
+    else -> n.toString()
+}
+
 private fun parseAttachments(json: String): List<Attachment> = runCatching {
     val arr = org.json.JSONArray(json)
     (0 until arr.length()).map { i ->
@@ -217,8 +232,28 @@ fun MessageBubble(
             if (!streaming) {
                 Row(
                     Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.End,
                 ) {
+                    // Jam balasan + token yang dipakai (kalau diketahui) di
+                    // kiri, tombol aksi di kanan.
+                    Text(
+                        text = buildString {
+                            append(chatTimeLabel(message.createdAt))
+                            if (!isUser && message.tokens > 0) {
+                                append("  ·  ")
+                                append(formatTokens(message.tokens))
+                                append(" token")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isUser) {
+                            Color.White.copy(alpha = 0.7f)
+                        } else {
+                            clay.muted
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                     IconButton(
                         onClick = { onCopy(message.content) },
                         modifier = Modifier.size(26.dp),

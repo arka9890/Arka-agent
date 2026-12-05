@@ -61,6 +61,13 @@ pub fn init(path: &str) -> Result<(), String> {
         "ALTER TABLE messages ADD COLUMN reply_to TEXT DEFAULT NULL",
         [],
     );
+    // Token yang dipakai provider untuk menghasilkan pesan ini. Pesan lama
+    // bernilai 0 = "tidak diketahui", bukan "gratis": UI menyembunyikan
+    // angkanya kalau 0 supaya riwayat lama tidak menampilkan "0 token".
+    let _ = conn.execute(
+        "ALTER TABLE messages ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     // Kalau dua thread balapan, yang kalah cukup memakai koneksi pemenang.
     let _ = DB.set(Mutex::new(conn));
     Ok(())
@@ -114,7 +121,8 @@ CREATE TABLE IF NOT EXISTS messages (
     content    TEXT NOT NULL,
     attachments TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
-    reply_to   TEXT DEFAULT NULL
+    reply_to   TEXT DEFAULT NULL,
+    tokens     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
 

@@ -82,6 +82,8 @@ pub struct MsgView {
     pub content: String,
     pub created_at: i64,
     pub attachments: Vec<String>,
+    /// Token yang dipakai provider; 0 = tidak diketahui (sembunyikan).
+    pub tokens: i64,
 }
 
 impl MsgView {
@@ -92,6 +94,7 @@ impl MsgView {
             content: m.content,
             created_at: m.created_at,
             attachments: parse_attachments(&m.attachments),
+            tokens: m.tokens,
         }
     }
 

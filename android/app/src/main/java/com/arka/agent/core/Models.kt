@@ -29,6 +29,12 @@ data class Message(
     @SerialName("created_at") val createdAt: Long = 0,
     /** Id pesan yang dibalas (fitur reply seperti WhatsApp). */
     @SerialName("reply_to") val replyTo: String? = null,
+    /**
+     * Token yang dipakai provider untuk menghasilkan pesan ini.
+     * 0 = tidak diketahui (pesan lama / provider tanpa metadata usage);
+     * UI menyembunyikannya alih-alih menulis "0 token".
+     */
+    val tokens: Long = 0,
 )
 
 @Serializable

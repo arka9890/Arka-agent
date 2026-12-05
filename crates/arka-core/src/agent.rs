@@ -898,8 +898,13 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
 
     // Sub agent tidak menulis ke DB: sesinya hanya milik run ini dan tidak
     // tampil di daftar sesi pengguna.
+    //
+    // `total_tokens` ikut disimpan bersama pesannya: satu jawaban bisa terdiri
+    // dari puluhan permintaan ke provider, dan angka itulah yang ditampilkan
+    // di bubble chat. 0 (provider tanpa metadata `usage`) tetap 0 supaya UI
+    // bisa membedakan "tidak diketahui" dari angka asli.
     let message_id = if opts.persist {
-        match session::add_message(&session_id, "assistant", &final_text, "[]") {
+        match session::add_message_full(&session_id, "assistant", &final_text, "[]", None, total_tokens) {
             Ok(m) => m.id,
             Err(e) => {
                 let msg = format!("Jawaban diterima tetapi gagal disimpan: {e}");
