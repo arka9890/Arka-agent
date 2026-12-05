@@ -655,6 +655,13 @@ impl ArkaGui {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(theme::SP_XS);
+                    let mem_kb = arka_core::sys::current_process_memory_kb();
+                    let mem_label = arka_core::sys::format_memory_kb(mem_kb);
+                    ui.label(
+                        RichText::new(format!("RAM: {}", mem_label))
+                            .size(theme::fs(ui, 11.0))
+                            .color(colors.muted),
+                    );
                     let ws = self.state.workspace();
                     ui.label(
                         RichText::new(ws.display().to_string())

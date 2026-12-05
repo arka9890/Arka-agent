@@ -1,8 +1,8 @@
 package com.arka.agent.ui.screens
 
-import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
+import android.os.Debug
 import android.os.StatFs
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -450,7 +450,7 @@ fun SettingsScreen(vm: MainViewModel) {
         item {
             SettingCard(tr("Sistem", "System", "システム")) {
                 stats?.let { s ->
-                    InfoRow(tr("RAM terpakai", "RAM used", "使用RAM"), "${s.usedRamMb} / ${s.totalRamMb} MB")
+                    InfoRow(tr("RAM aplikasi", "App RAM", "アプリRAM"), "${s.appRamMb} MB")
                     InfoRow(tr("Storage bebas", "Free storage", "空きストレージ"), humanSize(s.freeStorageBytes))
                     InfoRow("CPU", s.cpuAbi)
                     InfoRow("Android", "API ${Build.VERSION.SDK_INT}")
@@ -696,20 +696,21 @@ fun SettingsScreen(vm: MainViewModel) {
 }
 
 private data class SystemStats(
-    val totalRamMb: Long,
-    val usedRamMb: Long,
+    val appRamMb: Long,
     val freeStorageBytes: Long,
     val cpuAbi: String,
 )
 
 private fun readStats(context: Context): SystemStats {
-    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-    val info = ActivityManager.MemoryInfo()
-    am.getMemoryInfo(info)
     val stat = StatFs(context.filesDir.absolutePath)
+
+    // RAM yang dipakai aplikasi ini saja (PSS), bukan total RAM perangkat.
+    val mem = Debug.MemoryInfo()
+    Debug.getMemoryInfo(mem)
+    val appRamMb = (mem.totalPss * 1024L) / (1024L * 1024L)
+
     return SystemStats(
-        totalRamMb = info.totalMem / 1024 / 1024,
-        usedRamMb = (info.totalMem - info.availMem) / 1024 / 1024,
+        appRamMb = appRamMb,
         freeStorageBytes = stat.availableBytes,
         cpuAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "—",
     )

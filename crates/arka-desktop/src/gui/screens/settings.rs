@@ -21,7 +21,7 @@ use crate::gui::prefs::{NumError, NumSpec, Prefs};
 use crate::gui::state::{AppState, Modal};
 use crate::gui::theme::{self, fs, ClayColors, FontScale, ThemeMode};
 use crate::gui::widgets;
-use crate::sysinfo::{self, SysInfo};
+use crate::sysinfo::SysInfo;
 
 pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     let lang = state.lang;
@@ -619,7 +619,7 @@ fn lingkungan(ui: &mut Ui, state: &AppState, lang: Lang, colors: &ClayColors) {
         widgets::kv(
             ui,
             colors,
-            &tr(lang, "RAM", "RAM", "メモリ"),
+            &tr(lang, "RAM aplikasi", "App RAM", "アプリRAM"),
             &ram_text(lang, &i),
         );
         widgets::kv(
@@ -640,14 +640,9 @@ fn dash(lang: Lang, value: &str) -> String {
 }
 
 fn ram_text(lang: Lang, i: &SysInfo) -> String {
-    match (i.ram_used_mb, i.ram_total_mb) {
-        (Some(u), Some(t)) => {
-            let pct = sysinfo::ram_percent(i.ram_used_mb, i.ram_total_mb)
-                .map(|p| format!(" ({p}%)"))
-                .unwrap_or_default();
-            format!("{u} / {t} MB{pct}")
-        }
-        _ => tr(lang, "—", "—", "—"),
+    match i.ram_used_mb {
+        Some(u) => format!("{u} MB"),
+        None => tr(lang, "—", "—", "—"),
     }
 }
 

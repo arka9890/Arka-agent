@@ -23,6 +23,7 @@ pub mod session;
 pub mod settings;
 pub mod shell;
 pub mod skill;
+pub mod sys;
 pub mod terminal;
 pub mod tools;
 pub mod ui;

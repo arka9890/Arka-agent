@@ -60,6 +60,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     # M8: GetDiskFreeSpaceExW (ruang disk di tab Setelan).
     "Win32_Storage_FileSystem",
+    # M8: GetProcessMemoryInfo — RAM proses aplikasi (bukan RAM mesin).
+    "Win32_System_ProcessStatus",
     # M8: pendaftaran AppUserModelID untuk toast (HKCU).
     "Win32_System_Registry",
     # M8: cegah sleep selama streaming (SetThreadExecutionState).

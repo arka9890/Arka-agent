@@ -1,13 +1,18 @@
-//! Statistik mesin untuk tab Setelan: arsitektur, RAM, ruang disk.
+//! Statistik mesin untuk tab Setelan: arsitektur, RAM proses, ruang disk.
 //!
 //! Dipisah dari kode UI karena tiga alasan:
 //!   * `GetDiskFreeSpaceExW` di folder **jaringan** bisa memblokir beberapa
 //!     detik — memanggilnya dari `draw` membekukan jendela (pola yang sama
 //!     dengan deteksi PowerShell di M7);
-//!   * Windows memakai FFI, Linux (CI) memakai `/proc/meminfo`, dan bagian
+//!   * Windows memakai FFI, Linux (CI) memakai `/proc/self/statm`, dan bagian
 //!     yang bisa diuji tanpa OS adalah **parser**-nya;
 //!   * semua ketiadaan data harus terwakili `None`, bukan angka palsu 0 —
-//!     "0 GB bebas" dan "tidak tahu" adalah dua hal berbeda bagi pengguna.
+//!     "0 MB" dan "tidak tahu" adalah dua hal berbeda bagi pengguna.
+//!
+//! Angka RAM di sini sengaja **pemakaian proses Arka Agent sendiri**, bukan
+//! total RAM mesin: tab Setelan Android memakai `Debug.getMemoryInfo().totalPss`
+//! (proses aplikasi), jadi desktop tidak boleh menampilkan angka mesin yang
+//! membuat orang mengira aplikasi memakan semua RAM.
 
 // Beberapa item di bawah hanya dipakai lewat FFI/UI Windows; pada build
 // Linux (CI) jalur itu tidak dikompilasi. Pembatasan ini sengaja
@@ -23,8 +28,9 @@ pub struct SysInfo {
     /// `x64`, `ARM64`, … (nama yang dikenal pengguna Windows).
     pub arch: String,
     pub os: String,
+    /// RAM yang dipakai proses ini (Working Set di Windows, RSS di Linux).
+    /// Bukan RAM total mesin — Android juga melaporkan PSS proses aplikasi.
     pub ram_used_mb: Option<u64>,
-    pub ram_total_mb: Option<u64>,
     /// Ruang disk tempat workspace berada.
     pub disk_free_gb: Option<u64>,
     pub disk_total_gb: Option<u64>,
@@ -53,16 +59,6 @@ pub fn os_name() -> String {
     format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Persentase RAM terpakai, dibulatkan. `None` kalau totalnya tidak diketahui
-/// (atau nol, yang akan membuat pembagian gagal).
-pub fn ram_percent(used_mb: Option<u64>, total_mb: Option<u64>) -> Option<u32> {
-    let (u, t) = (used_mb?, total_mb?);
-    if t == 0 {
-        return None;
-    }
-    Some(((u as f64 / t as f64) * 100.0).round().clamp(0.0, 100.0) as u32)
-}
-
 /// Ubah byte → MB/GB. Dibatasi `u64::MAX` supaya angka aneh dari API (mis.
 /// disk yang melaporkan `u64::MAX` untuk "tidak diketahui") tidak membuat
 /// penampilan meluap.
@@ -74,28 +70,18 @@ pub fn bytes_to_gb(bytes: u64) -> u64 {
     bytes.saturating_div(GB)
 }
 
-/// Baca `/proc/meminfo` (Linux/CI). Hanya dipakai jalur non-Windows.
+/// Baca RSS proses ini dari `/proc/self/statm` (Linux/CI). Hanya dipakai
+/// jalur non-Windows.
 ///
-/// Contoh isi:
-/// `MemTotal:       16311234 kB` / `MemAvailable:    8123456 kB`
-pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
-    let mut total_kb = None;
-    let mut avail_kb = None;
-    for line in text.lines() {
-        let (key, rest) = line.split_once(':')?;
-        let value = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-        match key.trim() {
-            "MemTotal" => total_kb = Some(value),
-            // Kernel lama tidak punya MemAvailable; MemFree lebih kecil dari
-            // RAM yang benar-benar bisa dipakai, tapi lebih baik daripada nol.
-            "MemAvailable" => avail_kb = Some(value),
-            "MemFree" if avail_kb.is_none() => avail_kb = Some(value),
-            _ => {}
-        }
-    }
-    let total = total_kb?;
-    let avail = avail_kb?;
-    Some((bytes_to_mb(total * 1024), bytes_to_mb(avail * 1024)))
+/// Format: `size resident shared text lib data dt` dalam **halaman**. Baris
+/// rusak / kekurangan kolom menghasilkan `None`, bukan angka 0.
+pub fn parse_statm(text: &str, page_size: u64) -> Option<u64> {
+    let resident_pages = text
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>()
+        .ok()?;
+    Some(bytes_to_mb(resident_pages.saturating_mul(page_size)))
 }
 
 /// Ambil statistik. Aman dipanggil dari thread mana pun; **tidak** dari `draw`.
@@ -108,12 +94,7 @@ pub fn collect(workspace: &Path) -> SysInfo {
 
     #[cfg(windows)]
     {
-        if let Some((total, avail)) = win::memory() {
-            let total_mb = bytes_to_mb(total);
-            let avail_mb = bytes_to_mb(avail);
-            info.ram_total_mb = Some(total_mb);
-            info.ram_used_mb = Some(total_mb.saturating_sub(avail_mb));
-        }
+        info.ram_used_mb = win::process_memory().map(bytes_to_mb);
         if let Some((free, total)) = win::disk(workspace) {
             info.disk_free_gb = Some(bytes_to_gb(free));
             info.disk_total_gb = Some(bytes_to_gb(total));
@@ -122,14 +103,11 @@ pub fn collect(workspace: &Path) -> SysInfo {
 
     #[cfg(not(windows))]
     {
-        // CI Linux: cukup RAM. Ruang disk tidak dipakai UI Windows, dan
-        // menambah pembacaan `statvfs` hanya untuk memenuhi kolom yang tidak
+        // CI Linux: cukup RAM proses ini. Ruang disk tidak dipakai UI Windows,
+        // dan menambah pembacaan `statvfs` hanya untuk memenuhi kolom yang tidak
         // ditampilkan bukan prioritas.
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            if let Some((total, avail)) = parse_meminfo(&text) {
-                info.ram_total_mb = Some(total);
-                info.ram_used_mb = Some(total.saturating_sub(avail));
-            }
+        if let Ok(text) = std::fs::read_to_string("/proc/self/statm") {
+            info.ram_used_mb = parse_statm(&text, LINUX_PAGE_SIZE);
         }
         let _ = workspace;
     }
@@ -137,24 +115,34 @@ pub fn collect(workspace: &Path) -> SysInfo {
     info
 }
 
+/// Ukuran halaman memori Linux. `sysconf(_SC_PAGESIZE)` butuh FFI, sedangkan
+/// target yang didukung (x86_64/aarch64) memakai 4096 — dan kalau ternyata
+/// beda, hasilnya hanya meleset, tidak panic.
+#[cfg(not(windows))]
+const LINUX_PAGE_SIZE: u64 = 4096;
+
 #[cfg(windows)]
 mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    /// Total & tersedia (byte).
-    pub fn memory() -> Option<(u64, u64)> {
-        // SAFETY: `MEMORYSTATUSEX` adalah struct POD; `dwLength` wajib diisi
+    /// Working Set proses ini (byte), mirip `totalPss` di Android.
+    pub fn process_memory() -> Option<u64> {
+        // SAFETY: `PROCESS_MEMORY_COUNTERS` adalah struct POD; `cb` wajib diisi
         // sebelum panggilan, dan API hanya menulis ke pointer yang kita beri.
-        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        // `GetCurrentProcess` memakai pseudohandle yang tidak perlu ditutup.
+        let mut m: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        m.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) } == 0 {
             return None;
         }
-        Some((m.ullTotalPhys, m.ullAvailPhys))
+        Some(m.WorkingSetSize as u64)
     }
 
     /// Ruang disk untuk **volume** tempat `dir` berada.
@@ -200,41 +188,17 @@ mod tests {
     }
 
     #[test]
-    fn meminfo_dibaca_dari_baris_kernel_sungguhan() {
-        let text = "MemTotal:       16311234 kB\n\
-                    MemFree:         1234567 kB\n\
-                    MemAvailable:    8123456 kB\n\
-                    Buffers:          123456 kB\n";
-        let (total, avail) = parse_meminfo(text).expect("harus terbaca");
-        assert_eq!(total, bytes_to_mb(16_311_234 * 1024));
-        assert_eq!(avail, bytes_to_mb(8_123_456 * 1024));
+    fn statm_dibaca_dari_baris_kernel_sungguhan() {
+        // resident = 2048 halaman × 4096 = 8 MB.
+        let text = "5000 2048 1200 300 400 1000 0\n";
+        assert_eq!(parse_statm(text, 4096), Some(8));
     }
 
     #[test]
-    fn meminfo_tanpa_available_memakai_memfree() {
-        let text = "MemTotal: 1000 kB\nMemFree: 250 kB\n";
-        let (total, avail) = parse_meminfo(text).expect("harus terbaca");
-        assert_eq!(total, 0, "1000 kB < 1 MB");
-        assert_eq!(avail, 0);
-    }
-
-    #[test]
-    fn meminfo_rusak_menghasilkan_none_bukan_panic() {
-        assert_eq!(parse_meminfo(""), None);
-        assert_eq!(parse_meminfo("MemTotal: banyak kB"), None);
-        assert_eq!(
-            parse_meminfo("MemTotal: 100 kB"),
-            None,
-            "tanpa MemFree/Available"
-        );
-    }
-
-    #[test]
-    fn persen_ram_aman_dari_pembagian_nol() {
-        assert_eq!(ram_percent(Some(50), Some(100)), Some(50));
-        assert_eq!(ram_percent(Some(1), Some(0)), None);
-        assert_eq!(ram_percent(None, Some(100)), None);
-        assert_eq!(ram_percent(Some(200), Some(100)), Some(100), "dijepit");
+    fn statm_rusak_menghasilkan_none_bukan_nol() {
+        assert_eq!(parse_statm("", 4096), None);
+        assert_eq!(parse_statm("100", 4096), None);
+        assert_eq!(parse_statm("100 banyak kB", 4096), None);
     }
 
     #[test]
