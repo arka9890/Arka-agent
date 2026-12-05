@@ -305,6 +305,12 @@ impl ArkaGui {
         dialogs::show(ctx, &mut self.state, &colors);
 
         self.modal(ctx, &colors);
+
+        // RAM & statistik mesin di-refresh periodik (bukan hanya saat ada
+        // interaksi). Tanpa ini, egui berhenti menggambar frame saat jendela
+        // idle, dan angka RAM di sidebar membeku. `request_repaint_after`
+        // memaksa frame (dan pembacaan cache yang kedaluwarsa) tiap 2 detik.
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
     }
 
     // ── Seret & lepas dari Explorer ─────────────────────────────────────────
