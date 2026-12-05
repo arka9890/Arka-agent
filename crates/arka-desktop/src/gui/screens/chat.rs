@@ -96,8 +96,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             if let Some(p) = new_provider {
                 if !p.model.trim().is_empty() && state.chat.model.trim().is_empty() {
                     state.chat.model = p.model.trim().to_string();
-                } else if state.chat.model.trim().is_empty() && let Some(first) = p.models.first() {
-                    state.chat.model = first.clone();
+                } else if state.chat.model.trim().is_empty() {
+                    if let Some(first) = p.models.first() {
+                        state.chat.model = first.clone();
+                    }
                 }
             }
             state.persist_active_model();
