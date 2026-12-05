@@ -743,11 +743,25 @@ impl ArkaGui {
                             ))
                             .clicked()
                         {
-                            self.state.theme = if dark {
+                            let next = if dark {
                                 theme::ThemeMode::Light
                             } else {
                                 theme::ThemeMode::Dark
                             };
+                            self.state.theme = next;
+                            // Simpan juga ke tabel `settings` (kunci `theme`).
+                            // `restore_display` membaca kunci itu saat start,
+                            // jadi tanpa baris ini tombol tema di topbar
+                            // berubah di layar lalu kembali sendiri setelah
+                            // aplikasi dibuka ulang — beda dengan tab Setelan
+                            // yang sudah menulis kunci yang sama.
+                            let key = screens::settings::theme_key(next);
+                            self.state.prefs.theme = key.to_string();
+                            // Tulis langsung kunci `theme` saja, bukan
+                            // `apply_prefs`: fungsi itu ikut menyegarkan
+                            // auto-scroll dari database dan bisa membatalkan
+                            // perubahan lain yang belum ditekan Simpan.
+                            let _ = arka_core::settings::set("theme", key);
                         }
                     });
                 });

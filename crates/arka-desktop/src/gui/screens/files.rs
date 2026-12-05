@@ -18,14 +18,26 @@ use crate::gui::widgets;
 use crate::platform;
 use crate::preview::Content;
 
-pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
-    // Tab File bisa membuka workspace sesi mana pun. Tanpa pilihan ini, tab
-    // hanya menampilkan satu folder padahal tiap sesi punya foldernya sendiri.
-    let root = state
+/// Folder yang sedang dijelajahi tab File: workspace sesi kalau pengguna
+/// memilihnya, kalau tidak workspace global.
+///
+/// Ini sumber akar yang **sama** untuk seluruh operasi tab File (impor,
+/// ekspor, buka, hapus). Sebelumnya `import_now`/`export_now`/`preview_window`
+/// memakai `state.workspace()` sendiri-sendiri, sehingga mengimpor atau
+/// membuka berkas di workspace sesi memakai akar yang salah — berkas masuk ke
+/// workspace global, dan "Buka" menunjuk path yang tidak ada.
+pub fn files_root(state: &AppState) -> std::path::PathBuf {
+    state
         .files_ui
         .session_root
         .clone()
-        .unwrap_or_else(|| state.workspace());
+        .unwrap_or_else(|| state.workspace())
+}
+
+pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
+    // Tab File bisa membuka workspace sesi mana pun. Tanpa pilihan ini, tab
+    // hanya menampilkan satu folder padahal tiap sesi punya foldernya sendiri.
+    let root = files_root(state);
     let dir = state.files_ui.dir.clone();
 
     // Baca hanya bila folder berubah atau belum pernah dibaca.
@@ -437,7 +449,7 @@ fn begin_import(state: &mut AppState) {
 /// Salin berkas/folder luar ke folder yang sedang dibuka. Mengembalikan jumlah
 /// yang berhasil.
 pub fn import_now(state: &mut AppState, paths: &[PathBuf]) -> usize {
-    let root = state.workspace();
+    let root = files_root(state);
     let dir = state.files_ui.dir.clone();
     let mut ok = 0usize;
     let mut err: Option<String> = None;
@@ -881,7 +893,7 @@ fn preview_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
         });
 
     if let Some(rel) = do_open {
-        let root = state.workspace();
+        let root = files_root(state);
         match file::resolve_at(&root, &rel) {
             Ok(p) => {
                 if let Err(e) = platform::open_path(&p) {
@@ -896,7 +908,7 @@ fn preview_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
     }
     if do_trash {
         state.files_ui.preview = None;
-        if let Ok(info) = file::stat_at(&state.workspace().clone(), &rel) {
+        if let Ok(info) = file::stat_at(&files_root(state), &rel) {
             state.files_ui.confirm_trash = Some(info);
         }
         return;
@@ -909,7 +921,7 @@ fn preview_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
 /// Ekspor: dialog "Simpan sebagai" bila OS punya, kalau tidak ke
 /// `<data>/exports` (dipakai di Linux/pengembangan, dan tetap memberi hasil).
 fn export_now(state: &mut AppState, rel: &str) {
-    let root = state.workspace();
+    let root = files_root(state);
     let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
     if let Some(dst) = platform::pick_save(&name) {
         let src = match file::resolve_at(&root, rel) {

@@ -272,10 +272,11 @@ fn toggle(
 fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
     ui.add_space(theme::SP_MD);
     widgets::section(ui, colors, &tr(lang, "Agent", "Agent", "エージェント"));
-    // Snapshot murah (clone string), bukan `Prefs::load()` yang akan melakukan
-    // belasan query database **setiap frame** hanya untuk label "belum simpan".
-    let saved: Prefs = state.prefs.clone();
-    let dirty = saved != state.prefs;
+    // Bandingkan terhadap snapshot **saat terakhir disimpan** (`prefs_saved`),
+    // bukan clone yang diambil di frame yang sama — clone lalu dibandingkan
+    // dengan dirinya sendiri selalu sama, jadi label "belum simpan" tidak
+    // pernah muncul. Snapshot diperbarui di `simpan_sekarang` dan `reset`.
+    let dirty = state.prefs_saved != state.prefs;
 
     widgets::clay_card(ui, colors, None, |ui| {
         num(
@@ -395,6 +396,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             .clicked()
             {
                 state.prefs.reset();
+                state.prefs_saved = state.prefs.clone();
             }
             if dirty {
                 ui.label(
@@ -492,6 +494,7 @@ pub fn simpan_sekarang(state: &mut AppState) {
         state.notice = Some(e);
         return;
     }
+    state.prefs_saved = state.prefs.clone();
     // Auto-scroll tidak ada di `Prefs` (sumbernya `Persisted`), jadi tulis
     // sendiri supaya start berikutnya membaca nilai yang sama.
     arka_core::settings::set(

@@ -572,6 +572,11 @@ pub struct AppState {
     /// Setelan yang tersimpan di tabel `settings` (angka agent, prompt,
     /// notifikasi, background, workspace). Dimuat sekali saat start.
     pub prefs: Prefs,
+    /// Salinan `prefs` saat terakhir disimpan. Dipakai tab Setelan untuk
+    /// menandai "ada perubahan belum disimpan" — membandingkan `prefs`
+    /// terhadap dirinya sendiri di frame yang sama selalu sama, jadi tanpa
+    /// snapshot ini indikatornya tidak pernah muncul.
+    pub prefs_saved: Prefs,
     /// Statistik mesin (RAM/disk/arsitektur), diambil di thread latar karena
     /// `GetDiskFreeSpaceExW` bisa memblokir beberapa detik pada folder jaringan.
     pub sysinfo: SysInfo,
@@ -703,6 +708,7 @@ impl AppState {
             provider: ProviderState::default(),
             db_error: None,
             prefs: Prefs::load(),
+            prefs_saved: Prefs::load(),
             sysinfo: SysInfo::default(),
             sysinfo_rx: None,
             shell_probe_rx: None,
