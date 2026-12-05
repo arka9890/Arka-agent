@@ -149,6 +149,11 @@ pub struct ProviderRow {
     pub name: String,
     pub model: String,
     pub models: Vec<String>,
+    /// Apakah provider punya API key tersimpan (indikator di dropdown chat).
+    pub has_key: bool,
+    /// Provider default di database. Dipakai saat memilih provider untuk sesi
+    /// yang provider-nya sudah tidak ada.
+    pub is_default: bool,
 }
 
 /// Kartu persetujuan tool skill yang sedang menunggu jawaban.
@@ -199,6 +204,21 @@ pub struct ChatState {
     pub model: String,
     /// Teks pencarian di dropdown model.
     pub model_query: String,
+    /// Provider yang daftar modelnya sedang diambil dari header chat.
+    ///
+    /// Pekerjaan jaringan tab Provider biasanya menulis hasilnya ke form yang
+    /// terbuka. Kalau tombolnya ditekan dari dropdown model chat, tidak ada
+    /// form — hasilnya disimpan langsung ke database, dan id ini yang memberi
+    /// tahu ke provider mana.
+    pub models_pid: Option<String>,
+    /// Dialog "ketik nama model" yang sedang terbuka. `Some` = terbuka, isinya
+    /// teks yang sedang diketik.
+    ///
+    /// Dipisah dari [`Self::model`] dan dijadikan dialog tersendiri — bukan
+    /// kotak isian di dalam dropdown — karena popup `ComboBox` egui menutup
+    /// diri pada klik pertama (`CloseOnClick`), sehingga kotak isian di
+    /// dalamnya tidak pernah bisa dipakai mengetik.
+    pub model_input: Option<String>,
     pub auto_scroll: bool,
     /// Kartu persetujuan yang menunggu, urut kedatangan. Satu slot dulu:
     /// permintaan sesi kedua menimpa sesi pertama, dan sesi yang tertimpa
@@ -228,6 +248,8 @@ impl Default for ChatState {
             provider_id: String::new(),
             model: String::new(),
             model_query: String::new(),
+            models_pid: None,
+            model_input: None,
             auto_scroll: true,
             approvals: Vec::new(),
             questions: Vec::new(),
@@ -1137,6 +1159,8 @@ impl AppState {
                 name: p.name.clone(),
                 model: p.model.clone(),
                 models: p.models.clone(),
+                has_key: !p.api_key.trim().is_empty() || p.key_unreadable,
+                is_default: p.is_default,
             })
             .collect();
 
@@ -1173,16 +1197,62 @@ impl AppState {
                 Vec::new()
             }
         };
-        if let Ok(s) = arka_core::session::get(&id) {
-            if let Some(pid) = s.provider_id {
-                if self.chat.providers.iter().any(|p| p.id == pid) {
-                    self.chat.provider_id = pid;
-                }
-            }
-            if let Some(m) = s.model {
-                self.chat.model = m;
-            }
+        // Provider & model sesi ini. Sesi lama bisa punya provider yang sudah
+        // dihapus atau tidak punya model sama sekali; keduanya dulu membuat
+        // header menampilkan pilihan sesi sebelumnya, sehingga pesan dikirim
+        // ke provider yang salah tanpa peringatan.
+        let stored = arka_core::session::get(&id).ok();
+        let pid = stored
+            .as_ref()
+            .and_then(|s| s.provider_id.clone())
+            .filter(|pid| self.chat.providers.iter().any(|p| &p.id == pid));
+        match pid {
+            Some(pid) => self.chat.provider_id = pid,
+            // Provider sesi hilang: pakai default supaya chat tetap bisa jalan.
+            None => self.select_default_provider(),
         }
+        let model = stored
+            .as_ref()
+            .and_then(|s| s.model.clone())
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self.chat.model = match model {
+            Some(m) => m,
+            // Tanpa model: pakai model utama provider yang baru dipilih, bukan
+            // membiarkan model sesi sebelumnya terbawa.
+            None => self
+                .chat
+                .providers
+                .iter()
+                .find(|p| p.id == self.chat.provider_id)
+                .map(|p| p.model.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_default(),
+        };
+        self.chat.model_query.clear();
+        self.chat.model_input = None;
+    }
+
+    /// Pilih provider yang masuk akal saat provider sesi tidak ada lagi.
+    ///
+    /// Urutannya: default yang punya kunci, default apa pun, provider mana pun
+    /// yang punya kunci, lalu yang pertama. Langkah ketiga sengaja ada: kalau
+    /// default belum diisi kuncinya tetapi provider lain sudah, memilih
+    /// provider berkunci membuat chat langsung bisa dipakai — dan itulah satu-
+    /// satunya pilihan yang tidak berakhir di pesan "API key belum diisi".
+    fn select_default_provider(&mut self) {
+        if self.chat.providers.iter().any(|p| p.id == self.chat.provider_id) {
+            return;
+        }
+        let rows = &self.chat.providers;
+        self.chat.provider_id = rows
+            .iter()
+            .find(|p| p.is_default && p.has_key)
+            .or_else(|| rows.iter().find(|p| p.is_default))
+            .or_else(|| rows.iter().find(|p| p.has_key))
+            .or_else(|| rows.first())
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
     }
 
     /// Baca ulang pesan sesi yang sedang dibuka dari database.
@@ -1379,6 +1449,69 @@ impl AppState {
         self.refresh_providers();
     }
 
+    /// Simpan provider + model yang sedang dipilih ke sesi aktif.
+    ///
+    /// Tanpa ini, model yang dipilih di header hanya hidup di state UI:
+    /// membuka sesi itu lagi (atau mengirim pesan setelah pindah sesi) akan
+    /// kembali ke model lama, dan pengguna melihat pilihannya "hilang".
+    pub fn persist_active_model(&mut self) {
+        let Some(sid) = self.active_session.clone() else {
+            return;
+        };
+        let pid = self.chat.provider_id.clone();
+        let model = self.chat.model.clone();
+        if let Err(e) = arka_core::session::set_model(&sid, &pid, &model) {
+            self.notify(e);
+        }
+    }
+
+    /// Ambil daftar model provider aktif dari server (thread latar).
+    ///
+    /// Hasilnya disimpan ke provider di database, jadi dropdown model ikut
+    /// terisi tanpa perlu membuka tab Provider lebih dulu.
+    pub fn refresh_chat_models(&mut self, ctx: &eframe::egui::Context) {
+        if self
+            .provider
+            .job
+            .as_ref()
+            .map(|j| j.running())
+            .unwrap_or(false)
+        {
+            return; // satu pekerjaan jaringan pada satu waktu
+        }
+        let Some(pid) = Some(self.chat.provider_id.clone()).filter(|p| !p.trim().is_empty()) else {
+            self.notify(self.tr(
+                "Pilih provider dulu.",
+                "Choose a provider first.",
+                "先にプロバイダーを選択してください。",
+            ));
+            return;
+        };
+        let p = match arka_core::provider::get(&pid) {
+            Ok(p) => p,
+            Err(e) => {
+                self.notify(e);
+                return;
+            }
+        };
+        // Tanpa kunci, `GET /models` pasti 401 dan pesan provider hanya
+        // membingungkan; sebab yang sebenarnya dikatakan di sini.
+        if p.api_key.trim().is_empty() {
+            self.notify(self.tr(
+                "API key provider ini belum diisi. Isi di tab Provider.",
+                "This provider has no API key yet. Fill it in the Provider tab.",
+                "このプロバイダーのAPIキーが未入力です。プロバイダータブで入力してください。",
+            ));
+            return;
+        }
+        self.chat.models_pid = Some(pid.clone());
+        self.provider.job = Some(super::jobs::start(
+            super::jobs::JobKind::Models,
+            p,
+            ctx.clone(),
+        ));
+    }
+
     /// Buka form: `None` = provider baru, `Some(id)` = ubah.
     pub fn open_provider_form(&mut self, id: Option<&str>) {
         self.provider.form = Some(match id {
@@ -1487,6 +1620,12 @@ impl AppState {
         };
         self.provider.job = None;
         let lang = self.lang;
+        // Pekerjaan dari dropdown model chat: tidak ada form, jadi hasilnya
+        // ditulis langsung ke provider di database.
+        if self.provider.form.is_none() {
+            self.finish_chat_model_job(result);
+            return;
+        }
         let Some(form) = self.provider.form.as_mut() else {
             return;
         };
@@ -1510,6 +1649,39 @@ impl AppState {
                 );
             }
             (_, Ok(_)) => {}
+        }
+    }
+
+    /// Terapkan hasil pengambilan model yang dimulai dari header chat.
+    fn finish_chat_model_job(&mut self, result: Result<super::jobs::JobDone, String>) {
+        let Some(pid) = self.chat.models_pid.take() else {
+            return;
+        };
+        match result {
+            Ok(super::jobs::JobDone::Models(models)) => {
+                if let Err(e) = arka_core::provider::save_models(&pid, &models) {
+                    self.notify(e);
+                    return;
+                }
+                self.refresh_providers();
+                self.notify(format!(
+                    "{} {} {}",
+                    models.len(),
+                    self.tr("model tersedia.", "models available.", "モデルが利用できます。"),
+                    ""
+                ));
+            }
+            // Provider tanpa `/models` menjawab 404: itu bukan kegagalan
+            // fatal, pengguna masih bisa mengetik nama model sendiri.
+            Err(e) => self.notify(format!(
+                "{e} — {}",
+                self.tr(
+                    "ketik nama model secara manual.",
+                    "type the model name manually.",
+                    "モデル名を手動で入力してください。",
+                )
+            )),
+            Ok(_) => {}
         }
     }
 }
