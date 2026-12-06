@@ -121,7 +121,8 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
 fn status_card(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     widgets::section(ui, colors, &state.tr("Shell", "Shell", "シェル"));
     let info = state.term.info.clone();
-    let ws = state.workspace();
+    // Workspace sesi aktif, sama dengan folder tempat perintah dijalankan.
+    let ws = state.session_workspace();
     let stats = state.term.ws;
     let dash = "—".to_string();
 

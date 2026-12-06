@@ -781,7 +781,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                         paths_in.truncate(5);
                         let files = paths_in
                             .iter()
-                            .filter_map(|p| ui::file_preview(p))
+                            .filter_map(|p| ui::file_preview_in(Some(tool_root.as_path()), p))
                             .collect();
                         match ui::ask_question(ev, &question, &options, files, &cancel) {
                             Ok(Some(index)) => format!(

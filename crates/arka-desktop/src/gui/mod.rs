@@ -209,21 +209,39 @@ impl ArkaGui {
         let Some(path) = crate::single::take_pending(&self.state.paths.data_dir) else {
             return;
         };
-        let root = self.state.workspace();
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        match arka_core::file::stat_at(&root, &rel) {
-            Ok(info) => {
-                self.state.tab = state::Tab::File;
-                self.state.files_ui.preview =
-                    Some(crate::preview::PreviewState::load(&root, &info, ctx));
-                self.show_window(ctx);
+        // Berkas bisa berada di workspace sesi mana pun, bukan hanya global.
+        let mut roots = vec![self.state.session_workspace(), self.state.workspace()];
+        roots.extend(
+            self.state
+                .all_session_workspaces()
+                .into_iter()
+                .map(|(_, p)| std::path::PathBuf::from(p)),
+        );
+        roots.dedup();
+        let mut last_err = String::new();
+        for root in roots {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            match arka_core::file::stat_at(&root, &rel) {
+                Ok(info) => {
+                    self.state.tab = state::Tab::File;
+                    self.state.files_ui.session_root = Some(root.clone());
+                    self.state.files_ui.dir = rel
+                        .rsplit_once('/')
+                        .map(|(d, _)| d.to_string())
+                        .unwrap_or_default();
+                    self.state.files_ui.preview =
+                        Some(crate::preview::PreviewState::load(&root, &info, ctx));
+                    self.show_window(ctx);
+                    return;
+                }
+                Err(e) => last_err = e,
             }
-            Err(e) => self.state.notify(e),
         }
+        self.state.notify(last_err);
     }
 
     /// Tombol X: sembunyikan ke tray bila "jalan di latar belakang" aktif.
@@ -715,7 +733,7 @@ impl ArkaGui {
                             .size(theme::fs(ui, 11.0))
                             .color(colors.muted),
                     );
-                    let ws = self.state.workspace();
+                    let ws = self.state.session_workspace();
                     ui.label(
                         RichText::new(ws.display().to_string())
                             .size(theme::fs(ui, 11.0))

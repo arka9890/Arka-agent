@@ -724,6 +724,9 @@ pub struct TermState {
     pub diagnostic: Option<String>,
     pub ws: Option<WsStats>,
     pub stats_job: Option<StatsJob>,
+    /// Workspace yang sedang dihitung `stats_job`/`ws`. Tanpa ini, statistik
+    /// sesi pertama terus ditampilkan saat pindah sesi.
+    pub stats_path: Option<PathBuf>,
     pub focus_input: bool,
     /// Dropdown riwayat perintah sedang terbuka.
     pub show_history: bool,
@@ -1128,9 +1131,12 @@ impl AppState {
                 self.term.input.clear();
                 self.term.focus_input = true;
                 self.term.show_history = false;
-                self.term.job = Some(super::term_job::start(
+                // Perintah manual berjalan di workspace sesi yang sedang
+                // dibuka, bukan folder global (padanan terminal Android).
+                self.term.job = Some(super::term_job::start_in(
                     TaskKind::Run,
                     cmd,
+                    Some(self.session_workspace()),
                     shell,
                     ctx.clone(),
                 ));
@@ -1192,12 +1198,18 @@ impl AppState {
         }
     }
 
-    /// Hitung isi workspace sekali (rekursif → harus di thread latar).
+    /// Hitung isi workspace sekali per sesi (rekursif → thread latar).
     pub fn ensure_workspace_stats(&mut self, ctx: &eframe::egui::Context) {
-        if self.term.ws.is_some() || self.term.stats_job.is_some() {
+        let ws = self.session_workspace();
+        if self.term.stats_job.is_some() {
             return;
         }
-        self.term.stats_job = Some(super::term_job::start_stats(self.workspace(), ctx.clone()));
+        if self.term.ws.is_some() && self.term.stats_path.as_deref() == Some(ws.as_path()) {
+            return;
+        }
+        self.term.stats_path = Some(ws.clone());
+        self.term.ws = None;
+        self.term.stats_job = Some(super::term_job::start_stats(ws, ctx.clone()));
     }
 
     /// Pindahkan hasil pekerjaan terminal yang sudah selesai ke state tampilan.
@@ -1261,11 +1273,19 @@ impl AppState {
             };
         }
 
-        // Ukuran workspace.
+        // Ukuran workspace. Hasil dari sesi yang sudah ditinggalkan dibuang.
+        // Path dihitung sebelum pinjaman mutable `stats_job` supaya tidak
+        // meminjam `self` dua kali.
+        let current_ws = self.session_workspace();
         if let Some(job) = self.term.stats_job.as_mut() {
             if let Some(stats) = job.poll() {
-                self.term.ws = Some(stats);
+                if self.term.stats_path.as_deref() == Some(current_ws.as_path()) {
+                    self.term.ws = Some(stats);
+                }
             }
+        }
+        if self.term.stats_job.as_ref().is_some_and(|j| j.done()) {
+            self.term.stats_job = None;
         }
     }
 
@@ -1347,6 +1367,10 @@ impl AppState {
         self.active_session = Some(id.clone());
         self.chat.streaming.clear();
         self.chat.unread.remove(&id);
+        // Tab File mengikuti workspace sesi yang baru dibuka, bukan pilihan
+        // manual dari sesi sebelumnya.
+        self.files_ui.session_root = None;
+        self.files_ui.dir.clear();
         self.chat.messages = match arka_core::session::messages(&id) {
             Ok(v) => {
                 let mut msgs: Vec<MsgView> = v.into_iter().map(MsgView::from_core).collect();

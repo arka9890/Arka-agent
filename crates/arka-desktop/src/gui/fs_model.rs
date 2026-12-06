@@ -17,6 +17,10 @@ use arka_core::file::{self, FileInfo};
 #[derive(Clone, Debug, Default)]
 pub struct FilesCache {
     dir: Option<String>,
+    /// Akar saat entri dibaca. Dua sesi bisa memakai path relatif yang sama
+    /// ("") dengan workspace berbeda, jadi `dir` saja tidak cukup untuk
+    /// menentukan cache masih valid.
+    root: Option<String>,
     pub entries: Vec<FileInfo>,
     pub error: Option<String>,
     /// `true` setelah percobaan baca pertama selesai (berhasil atau gagal).
@@ -28,13 +32,15 @@ impl FilesCache {
         Self::default()
     }
 
-    pub fn is_stale(&self, dir: &str) -> bool {
-        self.dir.as_deref() != Some(dir)
+    pub fn is_stale(&self, root: &Path, dir: &str) -> bool {
+        let root = root.to_string_lossy();
+        self.dir.as_deref() != Some(dir) || self.root.as_deref() != Some(root.as_ref())
     }
 
     /// Muat ulang isi folder `rel` di dalam `root`.
     pub fn refresh(&mut self, root: &Path, rel: &str) {
         self.dir = Some(rel.to_string());
+        self.root = Some(root.to_string_lossy().to_string());
         self.loaded = true;
         // Folder kerja mungkin belum ada sebelum perintah pertama. Itu kondisi
         // normal, bukan error: `list_at` memberi pesan yang bisa ditampilkan.
@@ -60,7 +66,7 @@ impl FilesCache {
 
     /// Muat ulang hanya bila folder berubah atau belum pernah dibaca.
     pub fn ensure(&mut self, root: &Path, rel: &str) -> bool {
-        if self.loaded && !self.is_stale(rel) {
+        if self.loaded && !self.is_stale(root, rel) {
             return false;
         }
         self.refresh(root, rel);
@@ -301,6 +307,25 @@ mod tests {
         assert!(c.ensure(&dir, "sub"));
         assert!(c.entries.iter().all(|e| e.path.starts_with("sub/")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Dua sesi bisa memakai path relatif yang sama ("") dengan akar berbeda;
+    /// cache harus ikut akar, bukan hanya path relatif.
+    #[test]
+    fn cache_membaca_ulang_saat_akar_workspace_berubah() {
+        let a = tmp("akar-a");
+        let b = tmp("akar-b");
+        fs::write(a.join("a.txt"), b"a").unwrap();
+        fs::write(b.join("b.txt"), b"b").unwrap();
+
+        let mut c = FilesCache::new();
+        assert!(c.ensure(&a, ""));
+        assert_eq!(c.entries[0].path, "a.txt");
+        assert!(c.ensure(&b, ""), "akar berbeda wajib baca ulang");
+        assert_eq!(c.entries[0].path, "b.txt");
+
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
     }
 
     #[test]

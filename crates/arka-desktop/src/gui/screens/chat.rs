@@ -912,7 +912,7 @@ fn attach_via_dialog(state: &mut AppState) {
     // Fallback untuk non-Windows (Linux development)
     #[cfg(not(windows))]
     {
-        state.chat.pick_dir = state.workspace();
+        state.chat.pick_dir = state.session_workspace();
         state.modal = crate::gui::state::Modal::PickFile;
     }
 }

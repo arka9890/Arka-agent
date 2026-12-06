@@ -190,11 +190,21 @@ pub fn answer_question(id: &str, choice: i32) {
 ///   filesystem Ubuntu).
 /// * Windows: path absolut dipakai apa adanya, path relatif dari workspace.
 pub fn host_path(raw: &str) -> Result<PathBuf, String> {
+    host_path_in(None, raw)
+}
+
+/// [`host_path`] dengan akar workspace eksplisit.
+///
+/// Path relatif (Windows) dan alias `/root/storage` (Android) dipetakan ke
+/// [root] kalau diberikan. Tanpa ini, pratinjau dari sesi ber-workspace sendiri
+/// menunjuk folder global dan berkasnya "tidak ada".
+pub fn host_path_in(root: Option<&std::path::Path>, raw: &str) -> Result<PathBuf, String> {
     let p = paths::get()?;
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("Path kosong".to_string());
     }
+    let base = root.map(|r| r.to_path_buf()).unwrap_or_else(|| p.workspace.clone());
     match p.platform {
         Platform::Android => {
             let guest = if raw.starts_with('/') {
@@ -203,7 +213,7 @@ pub fn host_path(raw: &str) -> Result<PathBuf, String> {
                 format!("/root/storage/{raw}")
             };
             if let Some(rest) = guest.strip_prefix("/root/storage/") {
-                Ok(p.workspace.join(rest))
+                Ok(base.join(rest))
             } else if let Some(rest) = guest.strip_prefix("/root/") {
                 Ok(p.rootfs_dir
                     .clone()
@@ -219,7 +229,7 @@ pub fn host_path(raw: &str) -> Result<PathBuf, String> {
             Ok(if path.is_absolute() {
                 path
             } else {
-                p.workspace.join(raw)
+                base.join(raw)
             })
         }
     }
@@ -230,7 +240,12 @@ pub fn host_path(raw: &str) -> Result<PathBuf, String> {
 /// Mengembalikan `None` kalau file tidak ada / tidak bisa dipetakan, supaya
 /// kartu tetap tampil tanpa pratinjau yang rusak.
 pub fn file_preview(raw: &str) -> Option<Value> {
-    let host = host_path(raw).ok()?;
+    file_preview_in(None, raw)
+}
+
+/// [`file_preview`] dengan akar workspace sesi.
+pub fn file_preview_in(root: Option<&std::path::Path>, raw: &str) -> Option<Value> {
+    let host = host_path_in(root, raw).ok()?;
     if !host.is_file() {
         return None;
     }

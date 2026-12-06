@@ -27,11 +27,13 @@ use crate::preview::Content;
 /// membuka berkas di workspace sesi memakai akar yang salah — berkas masuk ke
 /// workspace global, dan "Buka" menunjuk path yang tidak ada.
 pub fn files_root(state: &AppState) -> std::path::PathBuf {
+    // Default mengikuti sesi yang sedang dibuka (seperti Android). Menu
+    // "Workspace sesi" tetap bisa menunjuk folder sesi lain sementara waktu.
     state
         .files_ui
         .session_root
         .clone()
-        .unwrap_or_else(|| state.workspace())
+        .unwrap_or_else(|| state.session_workspace())
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
@@ -442,7 +444,7 @@ fn begin_import(state: &mut AppState) {
     let start = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(|_| state.workspace());
+        .unwrap_or_else(|_| files_root(state));
     state.files_ui.picker_dir = Some(start);
 }
 

@@ -44,6 +44,18 @@ pub trait Runner: Send + 'static {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ExecOutcome, String>;
+    /// Seperti [`Runner::exec`], tapi di folder kerja tertentu (workspace
+    /// sesi). Default: abaikan `cwd` supaya peniru tes tidak perlu berubah.
+    fn exec_in(
+        &self,
+        cmd: &str,
+        cwd: Option<&std::path::Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ExecOutcome, String> {
+        let _ = cwd;
+        self.exec(cmd, cancel, on_chunk)
+    }
     fn info(&self) -> Result<Vec<(String, String)>, String>;
     fn diagnostic(&self) -> Result<String, String>;
 }
@@ -58,6 +70,16 @@ impl Runner for crate::pwsh::PwshShell {
         // Wajib disebut lengkap: `self.exec(...)` akan memanggil method `Runner`
         // ini sendiri dan berputar tanpa henti.
         Shell::exec(self, cmd, cancel, on_chunk)
+    }
+
+    fn exec_in(
+        &self,
+        cmd: &str,
+        cwd: Option<&std::path::Path>,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ExecOutcome, String> {
+        Shell::exec_in(self, cmd, cwd, cancel, on_chunk)
     }
 
     fn info(&self) -> Result<Vec<(String, String)>, String> {
@@ -240,8 +262,20 @@ impl Job {
     }
 }
 
-/// Jalankan [kind] di thread baru.
+/// Jalankan [kind] di thread baru (folder kerja default shell).
 pub fn start(kind: TaskKind, cmd: String, runner: impl Runner, ctx: Context) -> Job {
+    start_in(kind, cmd, None, runner, ctx)
+}
+
+/// [`start`] dengan folder kerja eksplisit (workspace sesi untuk perintah
+/// yang diketik pengguna, sama seperti terminal Android).
+pub fn start_in(
+    kind: TaskKind,
+    cmd: String,
+    cwd: Option<PathBuf>,
+    runner: impl Runner,
+    ctx: Context,
+) -> Job {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
@@ -252,7 +286,7 @@ pub fn start(kind: TaskKind, cmd: String, runner: impl Runner, ctx: Context) -> 
         let ctx2 = ctx.clone();
         let result = match kind {
             TaskKind::Run => runner
-                .exec(&cmd2, &cancel2, &mut |chunk| {
+                .exec_in(&cmd2, cwd.as_deref(), &cancel2, &mut |chunk| {
                     // Potongan output dikirim secepat proses menghasilkannya →
                     // `git clone` terlihat bergerak, bukan menunggu selesai.
                     let _ = tx2.send(JobEvent::Chunk(chunk.to_string()));
@@ -304,6 +338,12 @@ pub struct StatsJob {
 }
 
 impl StatsJob {
+    /// `true` setelah hasil diambil (atau thread berhenti). Pemanggil memakai
+    /// ini untuk melepas job supaya sesi lain bisa dihitung.
+    pub fn done(&self) -> bool {
+        self.done
+    }
+
     pub fn poll(&mut self) -> Option<WsStats> {
         if self.done {
             return None;
