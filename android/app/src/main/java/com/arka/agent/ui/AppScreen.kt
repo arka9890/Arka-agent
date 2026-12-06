@@ -2,6 +2,9 @@ package com.arka.agent.ui
 
 import android.app.Activity
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -173,11 +177,29 @@ private fun ClayTabBar(current: Tab, onSelect: (Tab) -> Unit) {
         Tab.entries.forEach { entry ->
             val active = entry == current
             val label = tr(entry.label, entry.labelEn, entry.labelJa)
+            // Transisi singkat saat tab aktif berpindah: warna kapsul, warna
+            // ikon/teks, dan skala ikon. Skala hanya lewat graphicsLayer,
+            // jadi ukuran layout tab tidak berubah (tidak ada jitter).
+            val tabBackground by animateColorAsState(
+                targetValue = if (active) clay.accentSoft else clay.surface,
+                animationSpec = tween(durationMillis = 180),
+                label = "tab-background",
+            )
+            val contentColor by animateColorAsState(
+                targetValue = if (active) clay.accent else clay.muted,
+                animationSpec = tween(durationMillis = 180),
+                label = "tab-content",
+            )
+            val iconScale by animateFloatAsState(
+                targetValue = if (active) 1.08f else 1f,
+                animationSpec = tween(durationMillis = 180),
+                label = "tab-icon-scale",
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(if (active) clay.accentSoft else clay.surface)
+                    .background(tabBackground)
                     // Tanpa modifier ini item tab hanya dekorasi: tidak ada
                     // klik/ripple sehingga navbar terasa mati.
                     .selectable(
@@ -192,14 +214,19 @@ private fun ClayTabBar(current: Tab, onSelect: (Tab) -> Unit) {
                     Icon(
                         imageVector = entry.icon,
                         contentDescription = label,
-                        tint = if (active) clay.accent else clay.muted,
-                        modifier = Modifier.height(22.dp),
+                        tint = contentColor,
+                        modifier = Modifier
+                            .height(22.dp)
+                            .graphicsLayer {
+                                scaleX = iconScale
+                                scaleY = iconScale
+                            },
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (active) clay.accent else clay.muted,
+                        color = contentColor,
                     )
                 }
             }

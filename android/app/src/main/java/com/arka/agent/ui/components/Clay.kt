@@ -1,19 +1,27 @@
 package com.arka.agent.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.arka.agent.ui.theme.clay
@@ -68,8 +76,27 @@ fun ClayPill(
     val shape = RoundedCornerShape(50)
     val background = color.copy(alpha = 0.16f)
     val border = BorderStroke(1.dp, color.copy(alpha = 0.35f))
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    // Efek tekan halus: pill mengecil sedikit saat ditahan. Hanya
+    // graphicsLayer yang berubah, jadi bounds/padding tetap dan tidak jitter.
+    val pressScale by animateFloatAsState(
+        targetValue = if (onClick != null && pressed) 0.96f else 1f,
+        animationSpec = tween(durationMillis = 120),
+        label = "pill-press-scale",
+    )
     val clickModifier = if (onClick != null) {
-        modifier.clip(shape).clickable(onClick = onClick)
+        modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .clip(shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
     } else {
         modifier
     }

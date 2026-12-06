@@ -1,6 +1,7 @@
 package com.arka.agent.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -94,6 +95,13 @@ fun ActivityPanel(
         )
         else -> tr("Selesai", "Done", "完了")
     }
+    // Warna status ikut berubah halus saat langkah terakhir selesai
+    // (running → done), bukan langsung lompat.
+    val statusColor by animateColorAsState(
+        targetValue = if (aktif > 0) clay.accent else clay.muted,
+        animationSpec = tween(durationMillis = 220),
+        label = "activity-status-color",
+    )
 
     Column(
         modifier
@@ -122,7 +130,7 @@ fun ActivityPanel(
             Text(
                 ringkas,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (aktif > 0) clay.accent else clay.muted,
+                color = statusColor,
                 maxLines = 1,
             )
             Spacer(Modifier.width(Space.xs))
@@ -145,8 +153,10 @@ fun ActivityPanel(
 
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            enter = expandVertically(animationSpec = tween(180)) +
+                fadeIn(animationSpec = tween(180)),
+            exit = shrinkVertically(animationSpec = tween(150)) +
+                fadeOut(animationSpec = tween(150)),
         ) {
             Column(Modifier.padding(top = 6.dp)) {
                 val tersembunyi = (steps.size - MAX_VISIBLE).coerceAtLeast(0)
@@ -210,6 +220,13 @@ private fun MoreStepsRow(tersembunyi: Int, showAll: Boolean, onClick: () -> Unit
 @Composable
 private fun StepRow(step: ChatEngine.ToolStep) {
     var open by remember(step.label, step.isRunning) { mutableStateOf(false) }
+    // Warna label ikut status langkah: terang saat berjalan, redup saat
+    // selesai. Animasi singkat supaya transisinya terbaca, bukan lompatan.
+    val labelColor by animateColorAsState(
+        targetValue = if (step.isRunning) clay.onSurface else clay.muted,
+        animationSpec = tween(durationMillis = 220),
+        label = "step-label-color",
+    )
 
     Column(
         Modifier
@@ -249,7 +266,7 @@ private fun StepRow(step: ChatEngine.ToolStep) {
             Text(
                 step.label,
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                color = if (step.isRunning) clay.onSurface else clay.muted,
+                color = labelColor,
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
@@ -259,7 +276,13 @@ private fun StepRow(step: ChatEngine.ToolStep) {
                 color = clay.muted,
             )
         }
-        if (open && step.output.isNotBlank()) {
+        AnimatedVisibility(
+            visible = open && step.output.isNotBlank(),
+            enter = expandVertically(animationSpec = tween(180)) +
+                fadeIn(animationSpec = tween(180)),
+            exit = shrinkVertically(animationSpec = tween(150)) +
+                fadeOut(animationSpec = tween(150)),
+        ) {
             Box(
                 Modifier
                     .fillMaxWidth()

@@ -12,7 +12,7 @@ use eframe::egui::{
     Shadow, Stroke, Ui, Vec2,
 };
 
-use super::theme::{fs, scale_of, ClayColors, SP_SM, SP_XS};
+use super::theme::{self, fs, scale_of, ClayColors, SP_SM, SP_XS};
 
 /// Bayangan clay: gelap di bawah (jatuh) + terang di atas (pantulan).
 fn clay_shadow(c: &ClayColors, elevation: u8) -> Shadow {

@@ -638,36 +638,13 @@ private fun MessageList(
             verticalArrangement = Arrangement.spacedBy(Space.sm),
         ) {
             itemsIndexed(messages, key = { _, m -> m.id }) { index, m ->
-                MessageBubble(
-                    message = m,
-                    highlighted = index == highlightedIndex,
-                    resolveFile = resolveFile,
-                    onOpenFile = onOpenFile,
-                    onCopy = onCopy,
-                    onDownload = onDownload,
-                    onReply = onReply,
-                    onFetchReplyMessage = onFetchReplyMessage,
-                    onJumpToReply = onJumpToReply,
-                )
-            }
-            // Bubble jawaban muncul sejak turn dimulai dan tumbuh selama
-            // token mengalir — bukan satu bubble utuh setelah turn selesai.
-            // Di dalamnya: panel aktivitas (dilipat) di atas, teks jawaban di
-            // bawah. `busy` dipakai untuk penanda "masih berjalan" saja, tidak
-            // lagi menentukan apakah bubble ada.
-            if (liveIndex >= 0) {
-                item(key = "streaming") {
+                // animateItem (LazyItemScope, Compose 1.7): pesan baru
+                // fade-in dan posisi pesan lama bergeser halus saat daftar
+                // berubah. Key stabil di atas yang membuat animasinya benar.
+                Box(Modifier.animateItem()) {
                     MessageBubble(
-                        message = Message(
-                            id = "streaming",
-                            sessionId = "",
-                            role = "assistant",
-                            content = streaming,
-                        ),
-                        streaming = true,
-                        steps = activity,
-                        stepsRunning = busy,
-                        status = if (busy) agentStatus else "",
+                        message = m,
+                        highlighted = index == highlightedIndex,
                         resolveFile = resolveFile,
                         onOpenFile = onOpenFile,
                         onCopy = onCopy,
@@ -676,6 +653,38 @@ private fun MessageList(
                         onFetchReplyMessage = onFetchReplyMessage,
                         onJumpToReply = onJumpToReply,
                     )
+                }
+            }
+            // Bubble jawaban muncul sejak turn dimulai dan tumbuh selama
+            // token mengalir — bukan satu bubble utuh setelah turn selesai.
+            // Di dalamnya: panel aktivitas (dilipat) di atas, teks jawaban di
+            // bawah. `busy` dipakai untuk penanda "masih berjalan" saja, tidak
+            // lagi menentukan apakah bubble ada.
+            if (liveIndex >= 0) {
+                item(key = "streaming") {
+                    // Bubble live ikut animasi masuk/keluar yang sama; isinya
+                    // tumbuh per token tanpa animasi layout tambahan.
+                    Box(Modifier.animateItem()) {
+                        MessageBubble(
+                            message = Message(
+                                id = "streaming",
+                                sessionId = "",
+                                role = "assistant",
+                                content = streaming,
+                            ),
+                            streaming = true,
+                            steps = activity,
+                            stepsRunning = busy,
+                            status = if (busy) agentStatus else "",
+                            resolveFile = resolveFile,
+                            onOpenFile = onOpenFile,
+                            onCopy = onCopy,
+                            onDownload = onDownload,
+                            onReply = onReply,
+                            onFetchReplyMessage = onFetchReplyMessage,
+                            onJumpToReply = onJumpToReply,
+                        )
+                    }
                 }
             }
             if (messages.isEmpty() && liveIndex < 0) {

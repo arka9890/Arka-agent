@@ -1,5 +1,10 @@
 package com.arka.agent.ui.screens
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -562,7 +567,23 @@ fun MarkdownText(
             }
         }
         if (showCursor) {
-            Text("▍", color = clay.accent, style = MaterialTheme.typography.bodyMedium)
+            // Kursor berkedip: hanya alpha yang dianimasikan (bukan layout),
+            // jadi tiap frame tidak memicu re-layout bubble streaming.
+            val cursorTransition = rememberInfiniteTransition(label = "typing-cursor")
+            val cursorAlpha by cursorTransition.animateFloat(
+                initialValue = 0.2f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 600),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "typing-cursor-alpha",
+            )
+            Text(
+                "▍",
+                color = clay.accent.copy(alpha = cursorAlpha),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }
