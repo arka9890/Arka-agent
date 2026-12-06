@@ -101,3 +101,9 @@ default-features = false
 # Sama seperti muda: `common-controls-v6` hanya dipakai rfd untuk MessageDialog
 # (TaskDialogIndirect). Aplikasi hanya memakai FileDialog, jadi fitur ini
 # sengaja dimatikan agar tidak mengimpor simbol comctl32 v6.
+
+# M9 (packaging): `winres` menyuntikkan ikon, metadata versi, dan manifest ke
+# arka-agent.exe. Hanya dipakai saat build untuk target Windows; di Linux/CI
+# linux tidak ikut terkompilasi sehingga tidak mengganggu pengembangan UI.
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
