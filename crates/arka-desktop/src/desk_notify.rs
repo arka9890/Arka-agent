@@ -43,6 +43,8 @@ pub enum Registered {
     /// Registry menolak; toast tetap dikirim dengan AUMID PowerShell.
     Failed(String),
     /// Platform ini tidak punya toast (dipakai saat mengembangkan di Linux).
+    /// Hanya dibuat pada build non-Windows dan di test.
+    #[allow(dead_code)]
     Unsupported,
 }
 

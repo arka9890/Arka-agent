@@ -15,14 +15,6 @@ use super::theme::{self, fs, ClayColors};
 use super::widgets;
 use arka_core::ui;
 
-/// Terapkan keputusan ke kartu **paling depan** (yang digambar paling atas),
-/// lalu buang dari antrean. Kartu sesi lain tetap menunggu jawabannya.
-pub fn apply_approval(state: &mut AppState, approved: bool) {
-    apply_approval_choice(state, if approved { 1 } else { 0 });
-}
-
-/// Terapkan jawaban kartu dengan tingkat izin: `0` tolak, `1` sekali,
-/// `2` untuk sesi ini.
 pub fn apply_approval_choice(state: &mut AppState, choice: i32) {
     if state.chat.approvals.is_empty() {
         return;
@@ -298,6 +290,11 @@ use super::markdown;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Setujui kartu persetujuan paling depan (test-only).
+    fn apply_approval(state: &mut AppState, approved: bool) {
+        apply_approval_choice(state, if approved { 1 } else { 0 });
+    }
     use crate::gui::i18n::Lang;
     use crate::gui::state::{ChatState, Persisted, SessionRow};
     use arka_core::paths::AppPaths;

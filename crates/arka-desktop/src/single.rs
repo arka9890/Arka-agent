@@ -26,7 +26,10 @@ pub enum Instance {
     Primary,
     /// Instance lain sudah berjalan; jangan lanjutkan `run_native`.
     Secondary,
-    /// Platform tanpa named mutex (Linux/CI): selalu izinkan.
+    /// Platform tanpa named mutex (Linux/CI): selalu izinkan. Hanya
+    /// dibuat pada build non-Windows dan di test, jadi bungkam dead-code
+    /// pada build Windows.
+    #[allow(dead_code)]
     Unsupported,
 }
 
@@ -126,7 +129,9 @@ pub fn claim() -> Instance {
             return Instance::Secondary;
         }
         // Handle dileak dengan sengaja (lihat komentar fungsi).
-        std::mem::forget(h);
+        // Raw pointer adalah Copy, jadi mem::forget tidak melakukan apa-apa —
+        // cukup dibiarkan hidup tanpa dipakai.
+        let _ = h;
         Instance::Primary
     }
     #[cfg(not(windows))]

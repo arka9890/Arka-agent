@@ -66,7 +66,6 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             state.persist_active_model();
         }
         Action::SetProvider(pid) => {
-            let old_provider_id = state.chat.provider_id.clone();
             state.chat.provider_id = pid;
             
             // Jangan selalu kosongkan model saat ganti provider

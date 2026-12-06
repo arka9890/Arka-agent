@@ -73,6 +73,8 @@ pub fn end() {
 }
 
 /// Jumlah stream yang masih berjalan (dipakai test & diagnostik).
+/// Pada build Windows tidak ada pemanggil non-test, jadi bungkam dead-code.
+#[allow(dead_code)]
 pub fn active() -> usize {
     ACTIVE.load(Ordering::SeqCst)
 }

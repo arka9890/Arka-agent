@@ -75,6 +75,9 @@ pub fn bytes_to_gb(bytes: u64) -> u64 {
 ///
 /// Format: `size resident shared text lib data dt` dalam **halaman**. Baris
 /// rusak / kekurangan kolom menghasilkan `None`, bukan angka 0.
+/// Pada build Windows fungsi ini tidak dipanggil sama sekali (hanya di
+/// Linux/CI dan test), jadi bungkam dead-code.
+#[allow(dead_code)]
 pub fn parse_statm(text: &str, page_size: u64) -> Option<u64> {
     let resident_pages = text
         .split_whitespace()

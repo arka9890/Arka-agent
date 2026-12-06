@@ -698,7 +698,10 @@ pub enum Modal {
     None,
     About,
     ConfirmDelete(String),
-    /// Pemilih berkas lampiran (di dalam aplikasi).
+    /// Pemilih berkas lampiran (di dalam aplikasi). Hanya dipakai pada
+    /// jalur non-Windows (pengembangan Linux); di Windows pemilih memakai
+    /// dialog OS, jadi variant ini tidak pernah dibuat.
+    #[allow(dead_code)]
     PickFile,
     /// Pilih workspace untuk sesi baru: buat folder baru, atau pakai folder
     /// sesi yang sudah ada.

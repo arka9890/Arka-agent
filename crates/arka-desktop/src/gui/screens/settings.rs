@@ -17,7 +17,7 @@
 use eframe::egui::{self, RichText, Ui};
 
 use crate::gui::i18n::{tr, Lang};
-use crate::gui::prefs::{NumError, NumSpec, Prefs};
+use crate::gui::prefs::{NumError, NumSpec};
 use crate::gui::state::{AppState, Modal};
 use crate::gui::theme::{self, fs, ClayColors, FontScale, ThemeMode};
 use crate::gui::widgets;
