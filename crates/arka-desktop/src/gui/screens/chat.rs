@@ -502,8 +502,8 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             for m in &msgs {
                 bubble::show(ui, colors, m, &mut reply_to);
             }
-            if let Some(id) = reply_to {
-                state.chat.reply_target = Some(id);
+            if reply_to.is_some() {
+                state.chat.reply_target = reply_to;
             }
 
             if running(state) {
@@ -528,7 +528,7 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
             .messages
             .iter()
             .find(|m| m.id == target)
-            .and_then(|m| arka_core::agent::reply_excerpt(&m.content));
+            .map(|m| arka_core::agent::reply_excerpt(&m.content));
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("↩ {}", excerpt.unwrap_or_else(|| target.clone())))
@@ -813,7 +813,7 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
                 .messages
                 .iter()
                 .find(|m| &m.id == target)
-                .and_then(|m| arka_core::agent::reply_excerpt(&m.content));
+                .map(|m| arka_core::agent::reply_excerpt(&m.content));
         }
         state.chat.messages.push(view);
     }

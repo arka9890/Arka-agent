@@ -173,7 +173,13 @@ fn markdown_body(ui: &mut Ui, colors: &ClayColors, text: &str) {
     }
 }
 
-fn footer(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_accent: bool, on_reply: &mut bool) {
+fn footer(
+    ui: &mut Ui,
+    colors: &ClayColors,
+    m: &MsgView,
+    on_accent: bool,
+    on_reply: &mut Option<String>,
+) {
     ui.add_space(theme::SP_XS);
     let dim = if on_accent {
         Color32::WHITE.gamma_multiply(0.75)
@@ -212,7 +218,7 @@ fn footer(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_accent: bool, on_rep
                     .frame(false),
             );
             if reply.on_hover_text("Balas pesan ini").clicked() {
-                *on_reply = true;
+                *on_reply = Some(m.id.clone());
             }
         });
     });
@@ -233,7 +239,12 @@ fn quote(ui: &mut Ui, colors: &ClayColors, text: &str, on_accent: bool) {
 }
 
 /// Satu pesan lengkap.
-pub fn show(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_reply: &mut bool) {
+pub fn show(
+    ui: &mut Ui,
+    colors: &ClayColors,
+    m: &MsgView,
+    on_reply: &mut Option<String>,
+) {
     let max_w = (ui.available_width() * BUBBLE_RATIO).max(160.0);
     let quoted = m.quote.as_deref().unwrap_or("");
 

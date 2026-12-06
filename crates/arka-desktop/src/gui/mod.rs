@@ -431,7 +431,7 @@ impl ArkaGui {
             }
             Msg::ToolStart { session, label } => {
                 if active.as_deref() == Some(session.as_str()) {
-                    self.state.chat.activity = label;
+                    self.state.chat.activity = label.clone();
                 }
                 self.state
                     .chat
