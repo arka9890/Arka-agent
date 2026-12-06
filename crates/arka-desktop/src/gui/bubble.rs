@@ -238,6 +238,22 @@ fn quote(ui: &mut Ui, colors: &ClayColors, text: &str, on_accent: bool) {
     ui.add_space(theme::SP_XS);
 }
 
+/// Opasitas masuk untuk pesan yang baru dibuat (0..1).
+///
+/// Pesan lama langsung 1.0; hanya pesan berumur < [FADE_MS] yang dianimasikan,
+/// jadi membuka riwayat lama tidak memicu animasi apa pun.
+fn appear_alpha(created_at: i64) -> f32 {
+    const FADE_MS: f32 = 200.0;
+    if created_at <= 0 {
+        return 1.0;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(created_at);
+    ((now - created_at) as f32 / FADE_MS).clamp(0.0, 1.0)
+}
+
 /// Satu pesan lengkap.
 pub fn show(
     ui: &mut Ui,
@@ -247,36 +263,44 @@ pub fn show(
 ) {
     let max_w = (ui.available_width() * BUBBLE_RATIO).max(160.0);
     let quoted = m.quote.as_deref().unwrap_or("");
-
-    if m.is_user() {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            ui.set_max_width(max_w);
-            widgets::clay_panel(ui, colors, colors.user_bubble, 18, 12, |ui| {
-                ui.set_max_width((max_w - 24.0).max(80.0));
-                if !quoted.is_empty() {
-                    quote(ui, colors, quoted, true);
-                }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&m.content)
-                            .size(fs(ui, 15.0))
-                            .color(Color32::WHITE),
-                    )
-                    .wrap(),
-                );
-                footer(ui, colors, m, true, on_reply);
-            });
-        });
-    } else {
-        widgets::clay_panel(ui, colors, colors.ai_bubble, 18, 14, |ui| {
-            ui.set_max_width((ui.available_width() - 4.0).max(120.0));
-            if !quoted.is_empty() {
-                quote(ui, colors, quoted, false);
-            }
-            markdown_body(ui, colors, &m.content);
-            footer(ui, colors, m, false, on_reply);
-        });
+    let alpha = appear_alpha(m.created_at);
+    if alpha < 1.0 {
+        // Animasinya berjalan beberapa frame; minta repaint sampai selesai.
+        ui.ctx().request_repaint();
     }
+
+    ui.scope(|ui| {
+        ui.multiply_opacity(alpha);
+        if m.is_user() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                ui.set_max_width(max_w);
+                widgets::clay_panel(ui, colors, colors.user_bubble, 18, 12, |ui| {
+                    ui.set_max_width((max_w - 24.0).max(80.0));
+                    if !quoted.is_empty() {
+                        quote(ui, colors, quoted, true);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&m.content)
+                                .size(fs(ui, 15.0))
+                                .color(Color32::WHITE),
+                        )
+                        .wrap(),
+                    );
+                    footer(ui, colors, m, true, on_reply);
+                });
+            });
+        } else {
+            widgets::clay_panel(ui, colors, colors.ai_bubble, 18, 14, |ui| {
+                ui.set_max_width((ui.available_width() - 4.0).max(120.0));
+                if !quoted.is_empty() {
+                    quote(ui, colors, quoted, false);
+                }
+                markdown_body(ui, colors, &m.content);
+                footer(ui, colors, m, false, on_reply);
+            });
+        }
+    });
 
     ui.add_space(theme::SP_SM);
 }
@@ -289,11 +313,14 @@ pub fn streaming(ui: &mut Ui, colors: &ClayColors, text: &str) {
             typing(ui, colors);
         } else {
             markdown_body(ui, colors, text);
+            // Kursor berkedip halus (alpha), bukan blok statis.
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let pulse = (t * 3.2).sin() * 0.5 + 0.5;
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("\u{258C}")
                         .size(fs(ui, 15.0))
-                        .color(colors.accent),
+                        .color(theme::with_alpha(colors.accent, 0.30 + 0.70 * pulse)),
                 );
             });
         }
@@ -306,8 +333,7 @@ pub fn streaming(ui: &mut Ui, colors: &ClayColors, text: &str) {
 /// Animasi memakai waktu `Context` sehingga tidak butuh timer sendiri; pemanggil
 /// cukup meminta repaint selagi menunggu (`request_repaint_after`).
 pub fn typing(ui: &mut Ui, colors: &ClayColors) {
-    let t = ui.ctx().input(|i| i.time);
-    let phase = (t * 2.4) as i32;
+    let t = ui.ctx().input(|i| i.time) as f32;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("AI sedang berpikir")
@@ -315,21 +341,18 @@ pub fn typing(ui: &mut Ui, colors: &ClayColors) {
                 .color(colors.muted),
         );
         for i in 0..3 {
-            let on = phase % 3 == i;
-            let r = if on { 3.4 } else { 2.2 } * theme::scale_of(ui.ctx());
+            // Gelombang sinus bertahap: ukuran dan alpha berubah mulus,
+            // tidak melompat seperti fase diskret sebelumnya.
+            let phase = ((t * 3.2) - i as f32 * 0.5).sin() * 0.5 + 0.5;
+            let r = (2.2 + 1.3 * phase) * theme::scale_of(ui.ctx());
             let (rect, _) = ui.allocate_exact_size(
                 egui::Vec2::splat(8.0 * theme::scale_of(ui.ctx())),
                 egui::Sense::hover(),
             );
-            let center = rect.center();
             ui.painter().circle_filled(
-                center,
+                rect.center(),
                 r,
-                if on {
-                    colors.accent
-                } else {
-                    colors.muted.gamma_multiply(0.5)
-                },
+                theme::with_alpha(colors.accent, 0.35 + 0.65 * phase),
             );
         }
     });

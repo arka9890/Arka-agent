@@ -691,6 +691,27 @@ impl ArkaGui {
                             if resp.clicked() {
                                 select = Some(row.id.clone());
                             }
+                            // Penanda sesi aktif: garis aksen yang tumbuh
+                            // halus, bukan blok warna yang berubah seketika.
+                            let t = theme::anim(
+                                ui.ctx(),
+                                egui::Id::new(("sesi-aktif", &row.id)),
+                                active,
+                                theme::MOTION_BASE,
+                            );
+                            if t > 0.02 {
+                                let r = resp.rect;
+                                let h = (r.height() - 16.0) * t;
+                                let bar = egui::Rect::from_min_size(
+                                    egui::pos2(r.left() + 2.0, r.center().y - h / 2.0),
+                                    egui::vec2(3.0, h),
+                                );
+                                ui.painter().rect_filled(
+                                    bar,
+                                    egui::CornerRadius::same(2),
+                                    theme::with_alpha(colors.accent, t),
+                                );
+                            }
                             let resp = resp.on_hover_text(&row.subtitle);
 
                             // Klik kanan: ubah judul / ringkas konteks / hapus.
@@ -786,19 +807,36 @@ impl ArkaGui {
 
                     for tab in state::Tab::ALL {
                         let active = self.state.tab == tab;
+                        // Warna dan garis bawah dianimasikan saat tab aktif
+                        // berpindah; tata letak tidak berubah.
+                        let t = theme::anim(
+                            ui.ctx(),
+                            egui::Id::new(("tab", tab)),
+                            active,
+                            theme::MOTION_BASE,
+                        );
                         let text = format!("{} {}", tab.glyph(), tab.label(self.state.lang));
                         let btn = egui::Button::new(
                             RichText::new(text)
                                 .size(theme::fs(ui, 14.0))
-                                .color(if active { colors.accent } else { colors.muted }),
+                                .color(theme::lerp_color(colors.muted, colors.accent, t)),
                         )
-                        .fill(if active {
-                            colors.accent_soft
-                        } else {
-                            colors.surface
-                        });
+                        .fill(theme::lerp_color(colors.surface, colors.accent_soft, t));
 
-                        if ui.add(btn).clicked() {
+                        let resp = ui.add(btn);
+                        if t > 0.02 {
+                            let r = resp.rect;
+                            let w = r.width() * t;
+                            let y = r.bottom() - 2.0;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.center().x - w / 2.0, y),
+                                    egui::pos2(r.center().x + w / 2.0, y),
+                                ],
+                                egui::Stroke::new(2.0, theme::with_alpha(colors.accent, t)),
+                            );
+                        }
+                        if resp.clicked() {
                             self.state.tab = tab;
                         }
                     }

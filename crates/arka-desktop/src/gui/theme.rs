@@ -23,6 +23,40 @@ pub const SP_MD: f32 = 12.0;
 pub const SP_LG: f32 = 16.0;
 pub const SP_XL: f32 = 24.0;
 
+/// Durasi animasi UI (detik). Pendek supaya terasa responsif, bukan lambat.
+pub const MOTION_FAST: f32 = 0.10;
+pub const MOTION_BASE: f32 = 0.18;
+
+/// Interpolasi dua warna (RGBA) untuk animasi hover/aktif.
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+/// Nilai animasi 0..1 untuk [id]: `false` → 0, `true` → 1 selama [dur] detik.
+/// egui otomatis meminta repaint selama animasi berjalan.
+pub fn anim(ctx: &Context, id: egui::Id, target: bool, dur: f32) -> f32 {
+    if ctx.style().animation_time <= 0.0 {
+        return if target { 1.0 } else { 0.0 };
+    }
+    ctx.animate_bool_with_time(id, target, dur)
+}
+
+/// Ubah opasitas warna tanpa menyentuh komponen RGB.
+pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha.clamp(0.0, 1.0) * 255.0) as u8)
+}
+
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(
         ((hex >> 16) & 0xFF) as u8,

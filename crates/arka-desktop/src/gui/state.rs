@@ -23,7 +23,7 @@ use super::term_job::{ExitLine, Job, JobState, StatsJob, TaskKind, WsStats};
 use super::theme::{FontScale, ThemeMode};
 use crate::sysinfo::SysInfo;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tab {
     #[default]
     Chat,

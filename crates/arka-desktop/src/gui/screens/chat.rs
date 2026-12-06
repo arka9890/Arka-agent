@@ -153,11 +153,14 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
 
         if running(state) {
             ui.add_space(theme::SP_SM);
+            // Denyut halus supaya jelas agent masih hidup, bukan macet.
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let pulse = 0.6 + 0.4 * ((t * 2.5).sin() * 0.5 + 0.5);
             widgets::clay_pill(
                 ui,
                 colors,
                 &state.tr("menjawab…", "answering…", "応答中…"),
-                colors.accent,
+                theme::with_alpha(colors.accent, pulse),
             );
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(120));

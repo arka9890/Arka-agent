@@ -101,20 +101,31 @@ pub fn clay_pill_button(ui: &mut Ui, _colors: &ClayColors, text: &str, color: Co
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let bg = if response.hovered() {
-            color.gamma_multiply(0.28)
-        } else {
-            color.gamma_multiply(0.16)
-        };
+        // Hover/press dianimasikan (bukan berubah seketika) dan hanya
+        // mengubah lukisan, tidak menggeser tata letak.
+        let hover = theme::anim(
+            ui.ctx(),
+            response.id.with("hover"),
+            response.hovered(),
+            theme::MOTION_FAST,
+        );
+        let press = theme::anim(
+            ui.ctx(),
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+            theme::MOTION_FAST,
+        );
+        let bg = color.gamma_multiply(0.16 + 0.12 * hover - 0.04 * press);
+        let r = rect.shrink(press * 1.5 * scale_of(ui.ctx()));
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(50), bg);
+        p.rect_filled(r, CornerRadius::same(50), bg);
         p.rect_stroke(
-            rect,
+            r,
             CornerRadius::same(50),
-            Stroke::new(1.0_f32, color.gamma_multiply(0.35)),
+            Stroke::new(1.0_f32, color.gamma_multiply(0.35 + 0.2 * hover)),
             egui::StrokeKind::Inside,
         );
-        p.galley(rect.center() - g.size() / 2.0, g, color);
+        p.galley(r.center() - g.size() / 2.0, g, color);
     }
 
     if response.hovered() {
@@ -139,23 +150,34 @@ pub fn clay_button(ui: &mut Ui, colors: &ClayColors, text: &str, enabled: bool) 
     let (rect, response) = ui.allocate_exact_size(size, sense);
 
     if ui.is_rect_visible(rect) {
+        let hover = theme::anim(
+            ui.ctx(),
+            response.id.with("hover"),
+            enabled && response.hovered(),
+            theme::MOTION_FAST,
+        );
+        let press = theme::anim(
+            ui.ctx(),
+            response.id.with("press"),
+            enabled && response.is_pointer_button_down_on(),
+            theme::MOTION_FAST,
+        );
         let base = if enabled { colors.accent } else { colors.muted };
         let fill = if !enabled {
             base.gamma_multiply(0.45)
-        } else if response.hovered() {
-            base.gamma_multiply(1.12)
         } else {
-            base
+            base.gamma_multiply(1.0 + 0.10 * hover - 0.06 * press)
         };
+        let r = rect.shrink(press * 1.5 * scale_of(ui.ctx()));
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(14), fill);
+        p.rect_filled(r, CornerRadius::same(14), fill);
         p.rect_stroke(
-            rect,
+            r,
             CornerRadius::same(14),
             hairline(colors),
             egui::StrokeKind::Inside,
         );
-        p.galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
+        p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
     }
 
     if enabled && response.hovered() {
