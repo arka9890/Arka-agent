@@ -1204,7 +1204,12 @@ impl AppState {
         if self.term.stats_job.is_some() {
             return;
         }
-        if self.term.ws.is_some() && self.term.stats_path.as_deref() == Some(ws.as_path()) {
+        // `stats_path` kosong = statistik disuntik pemanggil lain (tes);
+        // anggap milik workspace saat ini, jangan dihapus.
+        if self.term.ws.is_some()
+            && (self.term.stats_path.is_none()
+                || self.term.stats_path.as_deref() == Some(ws.as_path()))
+        {
             return;
         }
         self.term.stats_path = Some(ws.clone());
