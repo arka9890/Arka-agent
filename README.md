@@ -6,6 +6,27 @@
 
 ---
 
+## ⬇️ Download
+Build terbaru tersedia di **[GitHub Releases](https://github.com/arka9890/Arka-agent/releases)**:
+
+| Platform | File |
+|---|---|
+| Android (arm64-v8a, 7.0+) | `arka-agent-android-arm64.apk` |
+| Windows (10/11, x64) | `arka-agent-windows-x64.exe` |
+
+APK adalah build debug bertanda tangan keystore CI. Exe adalah build release; selama belum ada sertifikat code-signing, Windows SmartScreen bisa menampilkan peringatan "Unknown publisher" (More info → Run anyway).
+
+Rilis baru dibuat otomatis dengan push tag: `git tag v0.1.1 && git push origin v0.1.1`.
+
+### Code signing exe (opsional)
+Tanpa sertifikat, exe tetap berjalan tetapi tidak dipercaya SmartScreen. Untuk menandatanganinya, tambahkan dua secret di GitHub (Settings → Secrets and variables → Actions):
+- `WINDOWS_SIGN_PFX` — isi file `.pfx` dalam base64 (`base64 -w0 cert.pfx`)
+- `WINDOWS_SIGN_PASSWORD` — password `.pfx`
+
+CI akan menandatangani exe dengan Authenticode + timestamp sebelum diunggah. Sertifikat code-signing harus diperoleh sendiri (mis. dari CA komersial atau sertifikat internal organisasi); sertifikat self-signed hanya menghilangkan peringatan di mesin yang mempercayainya.
+
+---
+
 ## 📌 Tentang
 Arka Agent adalah asisten AI di perangkat Android yang menjalankan **workspace Ubuntu 24.04** asli via **proot**.
 Fitur utama:
