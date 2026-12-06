@@ -20,9 +20,9 @@ use events::JniEvents;
 use jni_util as ju;
 use serde_json::json;
 
-use jni::objects::{JByteArray, JClass, JObject, JString};
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
-use jni::JNIEnv;
+use jni::{JavaVM, JNIEnv};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,107 @@ fn cancel_token(source: &'static AtomicBool) -> std::sync::Arc<AtomicBool> {
         }
     });
     token
+}
+
+// ------------------------------------------------- enkripsi API key
+//
+// Master key ada di Android Keystore, jadi enkripsi/dekripsi tetap di Kotlin
+// (`ApiKeyEncryption`). Rust memanggilnya lewat `SecretStore`, supaya semua
+// jalur (chat, tes koneksi, refresh model, daftar provider) otomatis memakai
+// kunci yang sudah didekripsi tanpa perubahan di core.
+
+static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+static SECRET_OBJ: OnceLock<GlobalRef> = OnceLock::new();
+
+struct JniSecretStore;
+
+/// Panggil `ApiKeyEncryption.<method>(value)` di Kotlin.
+///
+/// Thread yang sudah menempel ke JVM (mis. thread Kotlin saat init) dipakai
+/// langsung; thread Rust baru di-attach lalu dilepas lagi. Tanpa pemisahan
+/// ini, `AttachGuard` bisa melepas thread utama aplikasi dari JVM.
+fn call_secret(method: &str, value: &str) -> Result<String, String> {
+    let vm = JAVA_VM.get().ok_or("JNI belum siap")?;
+    let obj = SECRET_OBJ.get().ok_or("JNI belum siap")?;
+    match vm.get_env() {
+        Ok(mut env) => call_secret_env(&mut env, obj, method, value),
+        Err(_) => {
+            let mut guard = vm
+                .attach_current_thread()
+                .map_err(|e| format!("Gagal attach ke JVM: {e}"))?;
+            call_secret_env(&mut guard, obj, method, value)
+        }
+    }
+}
+
+fn call_secret_env(
+    env: &mut JNIEnv,
+    obj: &GlobalRef,
+    method: &str,
+    value: &str,
+) -> Result<String, String> {
+    let input = env
+        .new_string(value)
+        .map_err(|e| format!("Gagal membuat string JNI: {e}"))?;
+    let result = match env.call_method(
+        obj.as_obj(),
+        method,
+        "(Ljava/lang/String;)Ljava/lang/String;",
+        &[JValue::Object(&input)],
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            // Exception Kotlin harus dibersihkan, kalau tidak semua panggilan
+            // JNI berikutnya ikut gagal.
+            let _ = env.exception_clear();
+            return Err(format!("{method} gagal: {e}"));
+        }
+    };
+    let obj = result
+        .l()
+        .map_err(|_| format!("{method} tidak mengembalikan String"))?;
+    let s = JString::from(obj);
+    env.get_string(&s)
+        .map(|v| v.into())
+        .map_err(|e| format!("Gagal membaca hasil {method}: {e}"))
+}
+
+impl arka_core::secret::SecretStore for JniSecretStore {
+    fn protect(&self, plain: &str) -> Result<String, String> {
+        // Kotlin mengembalikan nilai apa adanya kalau sudah berprefix.
+        call_secret("encrypt", plain)
+    }
+
+    fn unprotect(&self, stored: &str) -> Result<String, String> {
+        call_secret("decrypt", stored)
+    }
+
+    fn owns(&self, stored: &str) -> bool {
+        stored.starts_with("enc:v1:")
+    }
+}
+
+/// Simpan VM + objek Kotlin sekali, lalu daftarkan store.
+fn init_secret_store(env: &mut JNIEnv) -> Result<(), String> {
+    let vm = env.get_java_vm().map_err(|e| e.to_string())?;
+    let _ = JAVA_VM.set(vm);
+    let class = env
+        .find_class("com/arka/agent/core/ApiKeyEncryption")
+        .map_err(|e| format!("ApiKeyEncryption tidak ditemukan: {e}"))?;
+    let instance = env
+        .get_static_field(
+            &class,
+            "INSTANCE",
+            "Lcom/arka/agent/core/ApiKeyEncryption;",
+        )
+        .map_err(|e| format!("INSTANCE tidak ditemukan: {e}"))?;
+    let obj = instance
+        .l()
+        .map_err(|_| "INSTANCE bukan objek".to_string())?;
+    let global = env.new_global_ref(obj).map_err(|e| e.to_string())?;
+    let _ = SECRET_OBJ.set(global);
+    arka_core::secret::init(Box::new(JniSecretStore));
+    Ok(())
 }
 
 fn tail_str(s: &str, n: usize) -> String {
@@ -109,9 +210,13 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_nativeInit<'local>(
     let result = (|| -> Result<(), String> {
         paths::init(paths::AppPaths::android(files.clone().into(), libs.into()))?;
         db::init(&format!("{files}/arka.db"))?;
+        // Enkripsi API key ada di Kotlin (Keystore); Rust memanggilnya lewat
+        // JNI. Harus sebelum provider dibaca/ditulis.
+        init_secret_store(&mut env)?;
         provider::seed_if_empty()?;
-        // Enkripsi API key tetap di Kotlin (Keystore) → store Noop di Rust.
-        arka_core::secret::init(Box::new(arka_core::secret::NoopSecretStore));
+        // Enkripsi plaintext lama sekali; kegagalan (mis. Keystore rusak)
+        // tidak boleh membuat aplikasi gagal start.
+        let _ = provider::migrate_plaintext_keys();
         // Satu-satunya implementasi Shell di platform ini.
         shell::init(Box::new(proot_manager::ProotShell));
         proot_manager::check_executable()

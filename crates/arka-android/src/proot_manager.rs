@@ -612,6 +612,45 @@ fn trim_capture(buf: &mut String, truncated: &mut bool) {
 /// milik thread pemanggil (tidak dipindah), jadi aman.
 static TOOL_LOCK: Mutex<()> = Mutex::new(());
 
+/// Bunuh seluruh process group proot. Anak guest (bash/apt/dpkg) mewarisi
+/// pipe stdout/stderr; kalau hanya proot yang mati, reader thread tidak pernah
+/// melihat EOF dan `TOOL_LOCK` tidak dilepas selamanya.
+fn kill_group(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+/// Tunggu child dengan pengaman: `wait()` bisa menggantung kalau proses
+/// masih hidup tapi pipe-nya sudah tertutup. Setelah [batas] matikan group
+/// supaya tidak ada thread yang terjebak memegang `TOOL_LOCK`.
+fn wait_child_guarded(
+    child: &mut std::process::Child,
+    batas: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let mulai = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if mulai.elapsed() >= batas {
+                    kill_group(child);
+                    let _ = child.wait();
+                    return Err("Proses proot tidak keluar; dihentikan paksa".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                kill_group(child);
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
 /// Apakah sesi desktop memakai VirGL. Dibaca `proot_argv` supaya semua
 /// perintah di dalam Ubuntu melihat socket/encode yang sama.
 static GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -705,18 +744,8 @@ pub fn run_capture_in(
         drop(tx);
 
         // Bunuh SELURUH process group (bukan hanya proot): anak guest seperti
-        // bash/apt/dpkg mewarisi pipe stdout/stderr. Kalau hanya proot yang mati,
-        // anak tetap hidup → pipe tidak pernah tertutup → reader.join()
-        // menggantung → TOOL_LOCK tidak pernah dilepas → semua perintah berikutnya
-        // diam tanpa output (gejala "terminal ngebug").
-        fn kill_group(child: &mut std::process::Child) {
-            let pid = child.id() as i32;
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            let _ = child.kill();
-        }
-
+        // bash/apt/dpkg mewarisi pipe stdout/stderr. Fungsinya dipindah ke
+        // modul supaya pemanggilan di jalur wait juga memakai aturan yang sama.
         let mut collected = String::new();
         let mut truncated_head = false;
         let mut timed_out = false;
@@ -743,14 +772,21 @@ pub fn run_capture_in(
                         kill_group(&mut child);
                         break;
                     }
+                    // proot sudah keluar tetapi ada anak yatim yang masih
+                    // memegang pipe: tanpa ini loop menunggu selamanya dan
+                    // TOOL_LOCK tidak pernah dilepas.
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        kill_group(&mut child);
+                        break;
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        // Reap child dulu: setelah SIGKILL ke group, semua penulis pipe ikut
-        // mati sehingga reader cepat selesai. `wait()` menutup fd pipe milik
-        // child sehingga `join()` tidak menggantung.
-        let status = child.wait();
+        // Reader di-join SEBELUM child di-reap. Kalau `wait()` gagal/diagantung,
+        // pipe masih terbuka dan reader bisa mengunci `TOOL_LOCK` selamanya.
+        // Loop di atas sudah mematikan group saat timeout/cancel, jadi join
+        // tidak boleh menggantung; wait dipagari pengaman juga.
         for r in readers {
             let _ = r.join();
         }
@@ -760,6 +796,7 @@ pub fn run_capture_in(
             on_chunk(&chunk);
             trim_capture(&mut collected, &mut truncated_head);
         }
+        let status = wait_child_guarded(&mut child, Duration::from_secs(10));
         if truncated_head {
             let mut head = format!(
                 "(output awal dipotong; hanya {} KB terakhir yang disimpan)\n",

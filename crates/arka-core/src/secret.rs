@@ -1,7 +1,8 @@
 //! Enkripsi API key — abstraksi per platform.
 //!
-//! Android: enkripsi dilakukan Kotlin (`ApiKeyEncryption.kt` + Keystore), jadi
-//! Rust mendaftarkan [`NoopSecretStore`] dan nilai lewat apa adanya.
+//! Android: master key ada di Android Keystore, jadi enkripsi/dekripsi tetap
+//! di Kotlin (`ApiKeyEncryption.kt`); crate JNI mendaftarkan store yang
+//! memanggilnya lewat JNI (prefix `enc:v1:`).
 //! Windows: crate desktop mendaftarkan `DpapiSecretStore` (M5), dan nilai
 //! disimpan dengan prefix [`DPAPI_PREFIX`] supaya bisa dibedakan dari data
 //! plaintext versi lama.

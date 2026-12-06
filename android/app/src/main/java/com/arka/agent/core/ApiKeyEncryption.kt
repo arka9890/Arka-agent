@@ -27,27 +27,43 @@ object ApiKeyEncryption {
 
     private val secureRandom = java.security.SecureRandom()
 
-    @Volatile private var _cipher: Cipher? = null
-    private fun getCipher(): Cipher = _cipher ?: Cipher.getInstance(AES_GCM_NOPADDING).also { _cipher = it }
+    // Cipher TIDAK di-cache: instance Cipher menyimpan state (mode, IV) dan
+    // bukan thread-safe. Enkripsi dipanggil dari thread IO Rust yang bisa
+    // berbeda-beda, jadi satu instance bersama bisa gagal acak.
+    private fun getCipher(): Cipher = Cipher.getInstance(AES_GCM_NOPADDING)
 
     /**
      * Mendapatkan/menghasilkan master key di Android Keystore.
+     *
+     * StrongBox hanya dipakai kalau perangkat benar-benar mendukungnya:
+     * `setIsStrongBoxBacked(true)` melempar exception di banyak perangkat,
+     * dan dulu itu membuat semua operasi API key gagal.
      */
     private fun getMasterKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         if (!keyStore.containsAlias(KEY_ALIAS)) {
-            KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-                .apply {
-                    init(KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                        .setKeySize(256)
-                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .setUserAuthenticationRequired(false)
-                        .setIsStrongBoxBacked(true)
-                        .build())
-                }.generateKey()
+            try {
+                generateKey(strongBox = true)
+            } catch (_: Exception) {
+                generateKey(strongBox = false)
+            }
         }
         return keyStore.getKey(KEY_ALIAS, null) as SecretKey
+    }
+
+    private fun generateKey(strongBox: Boolean) {
+        val builder = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setKeySize(256)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setUserAuthenticationRequired(false)
+        if (strongBox) builder.setIsStrongBoxBacked(true)
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            .apply { init(builder.build()) }
+            .generateKey()
     }
 
     /**

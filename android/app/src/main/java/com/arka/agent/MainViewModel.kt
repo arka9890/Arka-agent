@@ -342,8 +342,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Jawab kartu persetujuan skill (Izinkan / Tolak). */
     fun resolveApproval(id: String, approved: Boolean) = viewModelScope.launch {
-        _approval.value = null
+        // Kartu baru ditutup setelah jawaban benar-benar terkirim: kalau
+        // dipanggil gagal, pengguna masih bisa mencoba lagi alih-alih
+        // menunggu native timeout 5 menit tanpa kartu.
         runCatching { repo.resolveApproval(id, approved) }
+            .onSuccess { _approval.value = null }
             .onFailure { notify(it.message ?: "Gagal menjawab persetujuan") }
     }
 
@@ -352,15 +355,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * 0 tolak, 1 izinkan sekali, 2 izinkan untuk sesi ini.
      */
     fun resolveApprovalChoice(id: String, choice: Int) = viewModelScope.launch {
-        _approval.value = null
         runCatching { repo.resolveApprovalChoice(id, choice) }
+            .onSuccess { _approval.value = null }
             .onFailure { notify(it.message ?: "Gagal menjawab persetujuan") }
     }
 
     /** Jawab kartu pertanyaan pilihan ganda. Kartu lain tetap menunggu. */
     fun answerQuestion(id: String, choice: Int) = viewModelScope.launch {
-        _questions.value = _questions.value.filterNot { it.id == id }
         runCatching { repo.answerQuestion(id, choice) }
+            .onSuccess { _questions.value = _questions.value.filterNot { it.id == id } }
             .onFailure { notify(it.message ?: "Gagal menjawab pertanyaan") }
     }
 

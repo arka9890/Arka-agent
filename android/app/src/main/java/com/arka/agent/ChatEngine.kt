@@ -42,7 +42,7 @@ object ChatEngine {
      * Dipanggil dari UI: sesi ini sedang tampil, jadi jawabannya tidak perlu
      * dinotifikasikan. Mengosongkan berarti pengguna meninggalkan tab Chat.
      */
-    fun setVisible(sessionId: String?) {
+    fun setVisible(sessionId: String?) = synchronized(stateLock) {
         visible.clear()
         if (sessionId != null) visible.add(sessionId)
     }
@@ -92,12 +92,15 @@ object ChatEngine {
         app = application
     }
 
-    fun isRunning(sessionId: String): Boolean = jobs[sessionId]?.isActive == true
+    fun isRunning(sessionId: String): Boolean =
+        synchronized(stateLock) { jobs[sessionId]?.isActive == true }
 
     /** True kalau jawaban sesi ini tidak sedang dilihat pengguna. */
-    fun isHidden(sessionId: String): Boolean = sessionId !in visible
+    fun isHidden(sessionId: String): Boolean =
+        synchronized(stateLock) { sessionId !in visible }
 
-    fun buffered(sessionId: String): String = buffers[sessionId]?.toString().orEmpty()
+    fun buffered(sessionId: String): String =
+        synchronized(stateLock) { buffers[sessionId]?.toString().orEmpty() }
 
     /**
      * Daftarkan job baru. [background] = apakah foreground service boleh
@@ -106,8 +109,10 @@ object ChatEngine {
     fun begin(sessionId: String, job: Job, background: Boolean) {
         // Job bisa selesai lebih dulu kalau gagal sebelum suspension pertama.
         if (!job.isActive) return
-        jobs[sessionId] = job
-        buffers[sessionId] = StringBuilder()
+        synchronized(stateLock) {
+            jobs[sessionId] = job
+            buffers[sessionId] = StringBuilder()
+        }
         clearActivity(sessionId)
         publish()
         if (background) ArkaChatService.start(app)
@@ -115,13 +120,19 @@ object ChatEngine {
 
     /** Tambahkan potongan jawaban dari native. */
     fun onDelta(sessionId: String, delta: String) {
-        buffers.getOrPut(sessionId) { StringBuilder() }.append(delta)
+        // Callback native datang dari thread IO, bisa bersamaan dengan sesi
+        // lain: map harus selalu diakses di bawah lock yang sama.
+        synchronized(stateLock) {
+            buffers.getOrPut(sessionId) { StringBuilder() }.append(delta)
+        }
         publish()
     }
 
     /** Reset buffer untuk sesi (dipanggil setelah pesan assistant disimpan). */
     fun clearBuffer(sessionId: String) {
-        buffers[sessionId] = StringBuilder()
+        synchronized(stateLock) {
+            buffers[sessionId] = StringBuilder()
+        }
         publish()
     }
 
@@ -229,12 +240,14 @@ object ChatEngine {
      * kalau pengguna menekan Stop lalu langsung mengirim lagi).
      */
     fun finish(sessionId: String, job: Job? = null) {
-        if (job != null) {
-            val current = jobs[sessionId]
-            if (current != null && current !== job) return
+        synchronized(stateLock) {
+            if (job != null) {
+                val current = jobs[sessionId]
+                if (current != null && current !== job) return
+            }
+            jobs.remove(sessionId)
+            buffers.remove(sessionId)
         }
-        jobs.remove(sessionId)
-        buffers.remove(sessionId)
         publish()
         _finished.tryEmit(sessionId)
         if (_running.value.isEmpty()) ArkaChatService.stop(app)
@@ -245,7 +258,7 @@ object ChatEngine {
      * (lewat `repo.cancelChat`) supaya thread JNI ikut berhenti.
      */
     fun cancelJob(sessionId: String) {
-        val job = jobs.remove(sessionId)
+        val job = synchronized(stateLock) { jobs.remove(sessionId) }
         job?.cancel()
         finish(sessionId, job)
     }
@@ -261,7 +274,11 @@ object ChatEngine {
      * cukup diambil saat dibutuhkan lewat [buffered].
      */
     private fun publish() {
-        val active = jobs.filterValues { it.isActive }.keys
+        // Salin di bawah lock: `filterValues` mengembalikan view yang menunjuk
+        // map asli, dan map itu diubah thread lain.
+        val active = synchronized(stateLock) {
+            jobs.filterValues { it.isActive }.keys.toSet()
+        }
         // Set baru hanya kalau isinya berubah: StateFlow sudah membandingkan
         // nilai, tapi Set hasil `filterValues` selalu objek baru.
         if (active != _running.value) _running.value = active
