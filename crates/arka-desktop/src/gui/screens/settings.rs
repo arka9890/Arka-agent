@@ -44,14 +44,23 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     ui.add_space(theme::SP_MD);
 
     state.ensure_sysinfo(ui.ctx());
-    tampilan(ui, state, lang, colors);
-    pemberitahuan(ui, state, lang, colors);
-    agent(ui, state, lang, colors);
-    workspace(ui, state, lang, colors);
-    lingkungan(ui, state, lang, colors);
-    tentang(ui, state, lang, colors);
 
-    ui.add_space(theme::SP_XL);
+    // Isi tab dibungkus ScrollArea vertikal supaya bagian bawah (tombol
+    // Simpan, Workspace, Lingkungan, Tentang) tetap bisa dijangkau di
+    // jendela yang pendek. Tanpa ini tab Setelan terpotong dan tidak bisa
+    // digulir — sama seperti tab Chat/Provider/File/Terminal.
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            tampilan(ui, state, lang, colors);
+            pemberitahuan(ui, state, lang, colors);
+            agent(ui, state, lang, colors);
+            workspace(ui, state, lang, colors);
+            lingkungan(ui, state, lang, colors);
+            tentang(ui, state, lang, colors);
+
+            ui.add_space(theme::SP_XL);
+        });
 }
 
 // ── Tampilan ──────────────────────────────────────────────────────────────
