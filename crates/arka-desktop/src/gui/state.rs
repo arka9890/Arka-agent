@@ -1859,11 +1859,18 @@ impl AppState {
                     return;
                 }
                 self.refresh_providers();
+                // Provider aktif tanpa model: pakai hasil pertama supaya
+                // pengguna tinggal memilihnya di dropdown chat.
+                if self.chat.provider_id == pid && self.chat.model.trim().is_empty() {
+                    if let Some(first) = models.first() {
+                        self.chat.model = first.clone();
+                        self.persist_active_model();
+                    }
+                }
                 self.notify(format!(
-                    "{} {} {}",
+                    "{} {}",
                     models.len(),
                     self.tr("model tersedia.", "models available.", "モデルが利用できます。"),
-                    ""
                 ));
             }
             // Provider tanpa `/models` menjawab 404: itu bukan kegagalan

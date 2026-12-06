@@ -22,7 +22,8 @@ enum Action {
     Send,
     Stop,
     NewSession,
-    SetModel(String),
+    /// Pilih model sekaligus provider pemiliknya (satu dropdown).
+    SetProviderModel(String, String),
     /// Ganti provider aktif; model ikut diselaraskan dengan milik provider itu.
     SetProvider(String),
     /// Buka dialog "ketik nama model".
@@ -61,8 +62,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         }
         Action::NewSession => state.request_new_session(),
         Action::AttachViaDialog => attach_via_dialog(state),
-        Action::SetModel(m) => {
+        Action::SetProviderModel(pid, m) => {
+            state.chat.provider_id = pid;
             state.chat.model = m.trim().to_string();
+            // Pilihan sudah dipakai: kosongkan pencarian supaya dropdown
+            // berikutnya menampilkan daftar penuh.
+            state.chat.model_query.clear();
             state.persist_active_model();
         }
         Action::SetProvider(pid) => {
@@ -169,104 +174,18 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
             {
                 *action = Action::NewSession;
             }
-            // Provider dipilih di header, bukan hanya di tab Provider: tanpa
-            // ini pengguna terkunci pada provider default yang kuncinya belum
-            // diisi, dan dropdown model tampak kosong tanpa sebab yang jelas.
-            provider_picker(ui, state, colors, action);
+            // Satu dropdown saja: model dikelompokkan per provider, jadi
+            // memilih model sekaligus memilih provider-nya.
             model_picker(ui, state, colors, action);
         });
     });
 }
 
-/// Dropdown provider aktif. Daftarnya state yang sama dengan tab Provider, jadi
-/// provider yang baru ditambahkan langsung terlihat di sini.
+/// Dropdown model gabungan: provider dan model dalam satu pilihan.
 ///
-/// Penanda "kunci belum diisi" penting: kalau pengguna memilih provider tanpa
-/// API key, chat akan menolak dengan pesan yang menyebut tab Provider — lebih
-/// baik sebabnya terlihat sebelum pesan dikirim.
-fn provider_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
-    let active = state
-        .chat
-        .providers
-        .iter()
-        .find(|p| p.id == state.chat.provider_id)
-        .cloned();
-
-    let label = match &active {
-        Some(p) if p.has_key => p.name.clone(),
-        // Tanpa kunci: beri tanda seru supaya bedanya terlihat, bukan warna
-        // saja (buta warna).
-        Some(p) => format!("{} \u{26A0}", p.name),
-        None => state.tr("provider", "provider", "プロバイダー"),
-    };
-    let hint = match &active {
-        Some(p) if p.has_key => state.tr(
-            "Provider aktif.",
-            "Active provider.",
-            "使用中のプロバイダーです。",
-        ),
-        Some(p) => format!(
-            "{} (API key {})",
-            p.name,
-            state.tr(
-                "belum diisi — isi di tab Provider",
-                "missing — fill it in the Provider tab",
-                "未入力 — プロバイダータブで入力",
-            )
-        ),
-        None => state.tr(
-            "Pilih provider untuk chat.",
-            "Choose a provider to chat.",
-            "チャットするプロバイダーを選んでください。",
-        ),
-    };
-    let name_color = if active.as_ref().is_some_and(|p| p.has_key) {
-        colors.accent
-    } else {
-        colors.danger
-    };
-
-    // Daftar provider disalin dulu: closure meminjam `state` immutable,
-    // sedangkan `action` mutable — menyalin menghindori pinjam ganda.
-    let rows = state.chat.providers.clone();
-    let current_pid = state.chat.provider_id.clone();
-
-    let resp = egui::ComboBox::from_id_salt("provider-picker")
-        .width(150.0 * theme::scale_of(ui.ctx()))
-        .selected_text(RichText::new(label).size(fs(ui, 12.5)).color(name_color))
-        .show_ui(ui, |ui| {
-            if rows.is_empty() {
-                ui.label(
-                    RichText::new(state.tr(
-                        "Belum ada provider. Tambahkan di tab Provider.",
-                        "No providers yet. Add one in the Provider tab.",
-                        "プロバイダーがありません。プロバイダータブで追加してください。",
-                    ))
-                    .size(fs(ui, 12.0))
-                    .color(colors.muted),
-                );
-                return;
-            }
-            let kosong = state.tr("kunci kosong", "no key", "キーなし");
-            for p in &rows {
-                let text = if p.has_key {
-                    RichText::new(p.name.clone()).size(fs(ui, 13.0))
-                } else {
-                    RichText::new(format!("{} \u{26A0} {kosong}", p.name))
-                        .size(fs(ui, 13.0))
-                        .color(colors.danger)
-                };
-                if ui.selectable_label(p.id == current_pid, text).clicked() {
-                    *action = Action::SetProvider(p.id.clone());
-                }
-            }
-        });
-
-    resp.response.on_hover_text(hint);
-}
-
-/// Dropdown model: cari, pilih dari daftar provider, ketik manual, atau ambil
-/// ulang daftar dari server.
+/// Model dikelompokkan per provider, jadi memilih model sekaligus memilih
+/// provider-nya. Nama provider tetap bisa diklik untuk mengaktifkannya tanpa
+/// memilih model (mis. provider yang daftar modelnya belum diambil).
 ///
 /// Kotak isian **tidak** ditaruh di dalam popup: egui menutup popup pada klik
 /// pertama (`CloseOnClick`), sehingga kotak di dalamnya tidak pernah bisa
@@ -277,14 +196,28 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
     } else {
         state.chat.model.clone()
     };
+    // Provider aktif ditampilkan di tooltip, bukan menambah panjang label.
+    let active_name = state
+        .chat
+        .providers
+        .iter()
+        .find(|p| p.id == state.chat.provider_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
 
-    let models = chat_models(state);
+    let rows = state.chat.providers.clone();
+    let cur_pid = state.chat.provider_id.clone();
+    let cur_model = state.chat.model.trim().to_string();
 
-    egui::ComboBox::from_id_salt("model-picker")
-        .width(190.0 * theme::scale_of(ui.ctx()))
+    let resp = egui::ComboBox::from_id_salt("model-picker")
+        .width(230.0 * theme::scale_of(ui.ctx()))
         .selected_text(RichText::new(current).size(fs(ui, 13.0)))
         .show_ui(ui, |ui| {
-            let cari = state.tr("Cari model…", "Search model…", "モデルを検索…");
+            let cari = state.tr(
+                "Cari model atau provider…",
+                "Search model or provider…",
+                "モデルまたはプロバイダーを検索…",
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut state.chat.model_query)
                     .hint_text(cari)
@@ -293,31 +226,90 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
             ui.separator();
 
             let q = state.chat.model_query.to_lowercase();
-            let selected = state.chat.model.clone();
             let mut shown = 0usize;
             egui::ScrollArea::vertical()
                 .id_salt("model-list")
-                .max_height(240.0)
+                .max_height(300.0)
                 .show(ui, |ui| {
-                    for m in &models {
-                        if !q.is_empty() && !m.to_lowercase().contains(&q) {
+                    for p in &rows {
+                        // Model unik per provider: daftar + model utama.
+                        let mut models: Vec<String> = Vec::new();
+                        for m in p.models.iter().chain(std::iter::once(&p.model)) {
+                            let m = m.trim();
+                            if !m.is_empty() && !models.iter().any(|x| x.as_str() == m) {
+                                models.push(m.to_string());
+                            }
+                        }
+                        // Model yang sedang dipakai selalu muncul di provider
+                        // aktif, walau server tidak lagi mencantumkannya.
+                        if p.id == cur_pid
+                            && !cur_model.is_empty()
+                            && !models.iter().any(|x| x.as_str() == cur_model)
+                        {
+                            models.insert(0, cur_model.clone());
+                        }
+                        // Provider yang cocok menampilkan semua modelnya;
+                        // selain itu hanya model yang cocok.
+                        let nama_cocok =
+                            !q.is_empty() && p.name.to_lowercase().contains(&q);
+                        if !q.is_empty() && !nama_cocok {
+                            models.retain(|m| m.to_lowercase().contains(&q));
+                        }
+                        if !q.is_empty() && !nama_cocok && models.is_empty() {
                             continue;
                         }
-                        shown += 1;
-                        if ui
-                            .selectable_label(selected == *m, RichText::new(m).size(fs(ui, 13.0)))
-                            .clicked()
-                        {
-                            *action = Action::SetModel(m.clone());
+
+                        ui.horizontal(|ui| {
+                            let label = if p.has_key {
+                                RichText::new(&p.name).size(fs(ui, 13.0)).strong()
+                            } else {
+                                RichText::new(format!("{} \u{26A0}", p.name))
+                                    .size(fs(ui, 13.0))
+                                    .strong()
+                                    .color(colors.danger)
+                            };
+                            if ui.selectable_label(p.id == cur_pid, label).clicked() {
+                                *action = Action::SetProvider(p.id.clone());
+                            }
+                        });
+                        if models.is_empty() {
+                            ui.label(
+                                RichText::new(state.tr(
+                                    "  belum ada model — ambil dari server",
+                                    "  no models yet — fetch from server",
+                                    "  モデルなし — サーバーから取得",
+                                ))
+                                .size(fs(ui, 11.5))
+                                .color(colors.muted),
+                            );
+                        }
+                        for m in models {
+                            shown += 1;
+                            let selected = p.id == cur_pid && m == cur_model;
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(format!("   {m}")).size(fs(ui, 13.0)),
+                                )
+                                .clicked()
+                            {
+                                *action = Action::SetProviderModel(p.id.clone(), m.clone());
+                            }
                         }
                     }
                 });
             if shown == 0 {
-                let text = if q.is_empty() {
+                let text = if rows.is_empty() {
                     state.tr(
-                        "Provider ini belum punya daftar model. Ambil dari server atau ketik manual.",
-                        "This provider has no models yet. Fetch them or type one manually.",
-                        "このプロバイダーにはモデルがありません。取得するか手動で入力してください。",
+                        "Belum ada provider. Tambahkan di tab Provider.",
+                        "No providers yet. Add one in the Provider tab.",
+                        "プロバイダーがありません。プロバイダータブで追加してください。",
+                    )
+                } else if q.is_empty() {
+                    state.tr(
+                        "Belum ada model. Ambil dari server atau ketik manual.",
+                        "No models yet. Fetch them or type one manually.",
+                        "モデルがありません。取得するか手動で入力してください。",
                     )
                 } else {
                     state.tr(
@@ -362,42 +354,19 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
             });
         });
 
+    let hint = if active_name.is_empty() {
+        state.tr(
+            "Pilih model untuk chat.",
+            "Pick a model to chat.",
+            "チャットするモデルを選んでください。",
+        )
+    } else {
+        format!("provider: {active_name}")
+    };
+    resp.response.on_hover_text(hint);
+
     // Dialog manual digambar di luar popup, jadi bisa diketik.
     manual_model_dialog(ui.ctx(), state, colors, action);
-}
-
-/// Daftar model dari semua provider untuk dropdown model.
-///
-/// Ini mengambil semua model dari semua provider yang ada, bukan hanya provider aktif,
-/// sehingga dropdown selalu memiliki pilihan bahkan jika provider aktif tidak memiliki model.
-fn chat_models(state: &AppState) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
-    
-    // Ambil semua model dari semua provider
-    for p in &state.chat.providers {
-        // Tambahkan semua model dari daftar models
-        for m in &p.models {
-            let trimmed = m.trim().to_string();
-            if !trimmed.is_empty() && !v.contains(&trimmed) {
-                v.push(trimmed);
-            }
-        }
-        
-        // Tambahkan model utama jika ada
-        let model_trimmed = p.model.trim().to_string();
-        if !model_trimmed.is_empty() && !v.contains(&model_trimmed) {
-            v.push(model_trimmed);
-        }
-    }
-    
-    // Model yang sedang dipakai selalu muncul, walaupun tidak tersimpan di
-    // daftar provider — kalau tidak, pilihannya sendiri hilang dari dropdown.
-    let cur = state.chat.model.trim().to_string();
-    if !cur.is_empty() && !v.contains(&cur) {
-        v.push(cur);
-    }
-    v.sort();
-    v
 }
 
 /// Dialog "ketik nama model". Enter memakai, Esc membatalkan.
