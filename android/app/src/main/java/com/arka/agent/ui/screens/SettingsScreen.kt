@@ -51,6 +51,7 @@ import com.arka.agent.ui.components.ClayPill
 import com.arka.agent.ui.theme.Space
 import com.arka.agent.ui.theme.clay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** Tab Settings: tema, bahasa, font, workspace, statistik, tentang. */
@@ -75,12 +76,16 @@ fun SettingsScreen(vm: MainViewModel) {
     var showTimeoutDialog by remember { mutableStateOf(false) }
     var timeoutDraft by remember { mutableStateOf("900") }
 
-    // Dimuat ulang setelah rootfs selesai dipasang supaya angka ukuran tidak
-    // tertinggal di 0 B.
+    // Statistik dimuat ulang berkala supaya angka selalu real-time, bukan
+    // hanya sekali saat layar dibuka. Loop berhenti otomatis begitu
+    // SettingsScreen keluar dari layar (LaunchedEffect dibatalkan).
     LaunchedEffect(distro.installed, distro.sizeBytes) {
-        stats = withContext(Dispatchers.IO) { readStats(context) }
-        workspaceBytes = withContext(Dispatchers.IO) {
-            runCatching { vm.workspaceSizeNow() }.getOrDefault(0L)
+        while (true) {
+            stats = withContext(Dispatchers.IO) { readStats(context) }
+            workspaceBytes = withContext(Dispatchers.IO) {
+                runCatching { vm.workspaceSizeNow() }.getOrDefault(0L)
+            }
+            delay(2_000)
         }
     }
 
