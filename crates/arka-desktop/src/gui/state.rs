@@ -82,6 +82,10 @@ pub struct MsgView {
     pub content: String,
     pub created_at: i64,
     pub attachments: Vec<String>,
+    /// Id pesan yang dibalas (`reply` ala WhatsApp).
+    pub reply_to: Option<String>,
+    /// Kutipan pesan tujuan, diisi UI setelah seluruh riwayat dimuat.
+    pub quote: Option<String>,
     /// Token yang dipakai provider; 0 = tidak diketahui (sembunyikan).
     pub tokens: i64,
 }
@@ -94,12 +98,35 @@ impl MsgView {
             content: m.content,
             created_at: m.created_at,
             attachments: parse_attachments(&m.attachments),
+            reply_to: m.reply_to,
+            quote: None,
             tokens: m.tokens,
         }
     }
 
     pub fn is_user(&self) -> bool {
         self.role == "user"
+    }
+}
+
+/// Isi kutipan `reply_to` dari pesan yang sudah dimuat.
+///
+/// Kutipan tidak disalin ke database (id saja yang disimpan), jadi teksnya
+/// harus diisi ulang setiap riwayat dibaca. Memakai `reply_excerpt` milik core
+/// supaya yang dilihat pengguna sama dengan yang dikirim ke model.
+pub fn fill_quotes(messages: &mut [MsgView]) {
+    let quotes: Vec<(String, String)> = messages
+        .iter()
+        .map(|m| (m.id.clone(), arka_core::agent::reply_excerpt(&m.content)))
+        .collect();
+    for m in messages.iter_mut() {
+        if m.reply_to.is_none() {
+            continue;
+        }
+        m.quote = quotes
+            .iter()
+            .find(|(id, _)| Some(id) == m.reply_to.as_ref())
+            .map(|(_, text)| text.clone());
     }
 }
 
@@ -183,14 +210,41 @@ pub struct QuestionCard {
     pub files: Vec<serde_json::Value>,
 }
 
+impl ApprovalCard {
+    /// Sesi induk untuk kartu dari sub agent (`induk:subN`).
+    pub fn root_session(&self) -> &str {
+        self.session
+            .split_once(":sub")
+            .map(|(r, _)| r)
+            .unwrap_or(&self.session)
+    }
+
+    pub fn session_title<'a>(&self, sessions: &'a [SessionRow]) -> Option<&'a str> {
+        let root = self.root_session();
+        sessions
+            .iter()
+            .find(|s| s.id == root || s.id == self.session)
+            .map(|s| s.title.as_str())
+            .filter(|t| !t.trim().is_empty())
+    }
+}
+
 impl QuestionCard {
     /// Judul sesi asal kartu, kalau masih ada di daftar sesi.
     pub fn session_title<'a>(&self, sessions: &'a [SessionRow]) -> Option<&'a str> {
+        // Sub agent tidak punya baris sesi sendiri; id-nya `induk:subN`.
+        // Tampilkan judul induk supaya kartu tidak terlihat dari sesi lain.
+        let root = self.session.split_once(":sub").map(|(r, _)| r).unwrap_or(&self.session);
         sessions
             .iter()
-            .find(|s| s.id == self.session)
+            .find(|s| s.id == root || s.id == self.session)
             .map(|s| s.title.as_str())
             .filter(|t| !t.trim().is_empty())
+    }
+
+    /// Sesi induk untuk perbandingan "sedang dibuka".
+    pub fn root_session(&self) -> &str {
+        self.session.split_once(":sub").map(|(r, _)| r).unwrap_or(&self.session)
     }
 }
 
@@ -199,6 +253,8 @@ pub struct ChatState {
     pub messages: Vec<MsgView>,
     /// Jawaban yang sedang mengalir (buffer per sesi aktif).
     pub streaming: String,
+    /// Langkah/progres terakhir dari agent (termasuk sub agent).
+    pub activity: String,
     pub providers: Vec<ProviderRow>,
     pub provider_id: String,
     pub model: String,
@@ -227,6 +283,8 @@ pub struct ChatState {
     /// Kartu `ask_user` yang menunggu, urut kedatangan (alasan sama).
     pub questions: Vec<QuestionCard>,
     pub attachments: Vec<Attachment>,
+    /// Pesan yang sedang dibalas oleh draft saat ini (fitur reply).
+    pub reply_target: Option<String>,
     pub engine: Engine,
     /// Log perintah agent, ditampilkan di tab Terminal.
     pub terminal_log: String,
@@ -244,6 +302,7 @@ impl Default for ChatState {
         Self {
             messages: Vec::new(),
             streaming: String::new(),
+            activity: String::new(),
             providers: Vec::new(),
             provider_id: String::new(),
             model: String::new(),
@@ -254,6 +313,7 @@ impl Default for ChatState {
             approvals: Vec::new(),
             questions: Vec::new(),
             attachments: Vec::new(),
+            reply_target: None,
             engine: Engine::new(),
             terminal_log: String::new(),
             rename: None,
@@ -610,6 +670,9 @@ pub struct AppState {
     /// memanggilnya dari `draw` membekukan jendela selama proses itu hidup.
     /// Pola di sini sama dengan pekerjaan lain: thread + saluran + `poll`.
     pub shell_probe_rx: Option<std::sync::mpsc::Receiver<Result<Detected, String>>>,
+    /// Ringkasan konteks manual (padanan "Ringkas konteks" di Android).
+    pub compact_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pub compact_running: bool,
 }
 
 /// Status mesin yang diambil sekali lewat PowerShell (bukan tiap frame).
@@ -737,6 +800,8 @@ impl AppState {
             sysinfo: SysInfo::default(),
             sysinfo_rx: None,
             shell_probe_rx: None,
+            compact_rx: None,
+            compact_running: false,
         }
     }
 
@@ -794,6 +859,95 @@ impl AppState {
 
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some(text.into());
+    }
+
+    /// Ringkas riwayat sesi aktif lewat provider (padanan Android).
+    ///
+    /// `compact_now` memanggil provider AI, jadi harus di thread latar supaya
+    /// jendela tidak beku saat menunggu jawaban.
+    pub fn compact_current(&mut self, ctx: &eframe::egui::Context) {
+        if self.compact_running {
+            return;
+        }
+        let Some(sid) = self.active_session.clone() else {
+            self.notify(self.tr("Buat sesi baru dulu.", "Create a session first.", "先にセッションを。"));
+            return;
+        };
+        let Ok(s) = arka_core::session::get(&sid) else {
+            self.notify("Sesi tidak ditemukan.");
+            return;
+        };
+        let p = s
+            .provider_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .and_then(|id| arka_core::provider::get(id).ok())
+            .or_else(|| arka_core::provider::default_provider().ok().flatten());
+        let Some(p) = p else {
+            self.notify(self.tr(
+                "Belum ada provider AI. Tambahkan di tab Provider.",
+                "No AI provider yet. Add one in the Provider tab.",
+                "AI プロバイダーがありません。",
+            ));
+            return;
+        };
+        let model = s
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| p.model.clone());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.compact_rx = Some(rx);
+        self.compact_running = true;
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = arka_core::memory::compact_now(&p, &model, &sid);
+            let _ = tx.send(result);
+            ctx2.request_repaint();
+        });
+        self.notify(self.tr("Meringkas konteks…", "Summarizing context…", "コンテキストを要約中…"));
+    }
+
+    /// Ambil hasil ringkasan konteks (dipanggil sekali per frame).
+    pub fn poll_compact(&mut self) {
+        let Some(rx) = &self.compact_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(summary)) => {
+                self.compact_rx = None;
+                self.compact_running = false;
+                if let Some(id) = self.active_session.clone() {
+                    self.chat.messages = match arka_core::session::messages(&id) {
+                        Ok(v) => {
+                            let mut msgs: Vec<MsgView> =
+                                v.into_iter().map(MsgView::from_core).collect();
+                            fill_quotes(&mut msgs);
+                            msgs
+                        }
+                        Err(e) => {
+                            self.db_error = Some(e);
+                            Vec::new()
+                        }
+                    };
+                }
+                let short: String = summary.chars().take(160).collect();
+                let label = self.tr("Konteks diringkas", "Context summarized", "要約しました");
+                self.notify(format!("{label}: {short}"));
+            }
+            Ok(Err(e)) => {
+                self.compact_rx = None;
+                self.compact_running = false;
+                self.notify(e);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.compact_rx = None;
+                self.compact_running = false;
+                self.notify("Ringkasan berhenti tanpa hasil.");
+            }
+        }
     }
 
     /// Deteksi PowerShell sekali saja (mahal: menjalankan proses).
@@ -1194,12 +1348,17 @@ impl AppState {
         self.chat.streaming.clear();
         self.chat.unread.remove(&id);
         self.chat.messages = match arka_core::session::messages(&id) {
-            Ok(v) => v.into_iter().map(MsgView::from_core).collect(),
+            Ok(v) => {
+                let mut msgs: Vec<MsgView> = v.into_iter().map(MsgView::from_core).collect();
+                fill_quotes(&mut msgs);
+                msgs
+            }
             Err(e) => {
                 self.db_error = Some(e);
                 Vec::new()
             }
         };
+        self.chat.reply_target = None;
         // Provider & model sesi ini. Sesi lama bisa punya provider yang sudah
         // dihapus atau tidak punya model sama sekali; keduanya dulu membuat
         // header menampilkan pilihan sesi sebelumnya, sehingga pesan dikirim
@@ -1268,7 +1427,11 @@ impl AppState {
             return;
         };
         match arka_core::session::messages(&id) {
-            Ok(v) => self.chat.messages = v.into_iter().map(MsgView::from_core).collect(),
+            Ok(v) => {
+                let mut msgs: Vec<MsgView> = v.into_iter().map(MsgView::from_core).collect();
+                fill_quotes(&mut msgs);
+                self.chat.messages = msgs;
+            }
             Err(e) => self.db_error = Some(e),
         }
     }

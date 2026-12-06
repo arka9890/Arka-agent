@@ -60,8 +60,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors) {
     if let Some(card) = state.chat.approvals.first().cloned() {
         approval_window(ctx, state, colors, &card);
     }
-    if let Some(card) = state.chat.questions.first().cloned() {
-        question_window(ctx, state, colors, &card);
+    // Kedua jendela memakai anchor tengah yang sama. Tampilkan satu per satu
+    // supaya tombolnya tidak saling menutupi; antrean core tetap menunggu.
+    if state.chat.approvals.is_empty() {
+        if let Some(card) = state.chat.questions.first().cloned() {
+            question_window(ctx, state, colors, &card);
+        }
     }
 }
 
@@ -71,6 +75,18 @@ fn approval_window(
     colors: &ClayColors,
     card: &ApprovalCard,
 ) {
+    // Sub agent memakai id `induk:subN`; tampilkan judul sesi induk supaya
+    // kartu tidak terlihat berasal dari sesi lain.
+    let session_label = card
+        .session_title(&state.sessions)
+        .map(str::to_string)
+        .or_else(|| {
+            let id = card.session.trim();
+            (!id.is_empty()).then(|| id.chars().skip(id.chars().count().saturating_sub(6)).collect())
+        });
+    let other_session = !card.session.trim().is_empty()
+        && state.active_session.as_deref() != Some(card.root_session());
+
     let mut answer: Option<i32> = None;
     egui::Window::new(state.tr("Izin diperlukan", "Permission needed", "許可が必要です"))
         .collapsible(false)
@@ -78,6 +94,25 @@ fn approval_window(
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.set_max_width(460.0 * theme::scale_of(ctx));
+            if let Some(label) = &session_label {
+                ui.horizontal(|ui| {
+                    let text = state.tr(
+                        &format!("Sesi: {label}"),
+                        &format!("Session: {label}"),
+                        &format!("セッション: {label}"),
+                    );
+                    widgets::clay_pill(ui, colors, &text, colors.accent);
+                    if other_session {
+                        let warn = state.tr(
+                            "Bukan sesi aktif",
+                            "Not the open session",
+                            "表示中のセッションではありません",
+                        );
+                        widgets::clay_pill(ui, colors, &warn, colors.muted);
+                    }
+                });
+                ui.add_space(theme::SP_XS);
+            }
             ui.label(RichText::new(&card.action).size(fs(ui, 16.0)).strong());
             ui.add_space(theme::SP_XS);
             ui.label(
@@ -145,7 +180,7 @@ fn question_window(
             (!id.is_empty()).then(|| id.chars().skip(id.chars().count().saturating_sub(6)).collect())
         });
     let other_session = !card.session.trim().is_empty()
-        && state.active_session.as_deref() != Some(card.session.as_str());
+        && state.active_session.as_deref() != Some(card.root_session());
 
     let mut chosen: Option<usize> = None;
     let mut close = false;

@@ -389,6 +389,7 @@ impl ArkaGui {
         for m in self.state.chat.engine.drain() {
             self.handle(m, ctx);
         }
+        self.state.poll_compact();
     }
 
     fn handle(&mut self, m: Msg, ctx: &egui::Context) {
@@ -402,11 +403,14 @@ impl ArkaGui {
             Msg::Done { session, text } => {
                 if active.as_deref() == Some(session.as_str()) {
                     self.state.chat.streaming = text;
+                    self.state.chat.activity.clear();
                 }
             }
             Msg::Error { session, message } => {
-                self.state.chat.streaming.clear();
+                // Error sesi lain tidak boleh mengosongkan jawaban sesi aktif.
                 if active.as_deref() == Some(session.as_str()) {
+                    self.state.chat.streaming.clear();
+                    self.state.chat.activity.clear();
                     self.state.notify(message);
                 }
             }
@@ -424,6 +428,36 @@ impl ArkaGui {
                 // pembacaan ulang terjadi saat tab File dibuka.
                 self.state.files.invalidate();
                 let _ = session;
+            }
+            Msg::ToolStart { session, label } => {
+                if active.as_deref() == Some(session.as_str()) {
+                    self.state.chat.activity = label;
+                }
+                self.state
+                    .chat
+                    .terminal_log
+                    .push_str(&format!("\n→ [{label}] berjalan…\n"));
+            }
+            Msg::Progress {
+                session,
+                percent,
+                label,
+            } => {
+                if active.as_deref() == Some(session.as_str()) {
+                    self.state.chat.activity = format!("{percent}% — {label}");
+                }
+            }
+            Msg::Output { session, text } => {
+                let _ = session;
+                // Output langsung (juga dari sub agent) ikut ke log terminal.
+                // Potong supaya perintah yang mencetak banyak baris tidak
+                // membuat log tumbuh tanpa batas di memori UI.
+                let mut chunk = text;
+                let extra = chunk.chars().count().saturating_sub(4_000);
+                if extra > 0 {
+                    chunk = chunk.chars().skip(extra).collect();
+                }
+                self.state.chat.terminal_log.push_str(&chunk);
             }
             Msg::Approval {
                 session,
@@ -460,6 +494,7 @@ impl ArkaGui {
             }
             Msg::Finished { session } => {
                 crate::keepawake::end();
+                self.state.chat.activity.clear();
                 // Muat ulang dari database: kebenaran ada di sana, bukan di
                 // buffer streaming.
                 if active.as_deref() == Some(session.as_str()) {
@@ -508,6 +543,7 @@ impl ArkaGui {
         let mut delete: Option<String> = None;
         let mut start_rename: Option<(String, String)> = None;
         let mut commit_rename: Option<(String, String)> = None;
+        let mut compact: Option<String> = None;
 
         egui::SidePanel::left("sidebar")
             .exact_width(SIDEBAR_W)
@@ -639,13 +675,24 @@ impl ArkaGui {
                             }
                             let resp = resp.on_hover_text(&row.subtitle);
 
-                            // Klik kanan: ubah judul / hapus.
+                            // Klik kanan: ubah judul / ringkas konteks / hapus.
                             resp.context_menu(|ui| {
                                 if ui
                                     .button(self.state.tr("Ubah judul", "Rename", "名前を変更"))
                                     .clicked()
                                 {
                                     start_rename = Some((row.id.clone(), row.title.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(self.state.tr(
+                                        "Ringkas konteks",
+                                        "Summarize context",
+                                        "コンテキストを要約",
+                                    ))
+                                    .clicked()
+                                {
+                                    compact = Some(row.id.clone());
                                     ui.close();
                                 }
                                 if ui
@@ -699,6 +746,12 @@ impl ArkaGui {
         }
         if let Some(id) = delete {
             self.state.modal = Modal::ConfirmDelete(id);
+        }
+        if let Some(id) = compact {
+            if self.state.active_session.as_deref() != Some(id.as_str()) {
+                self.state.open_session(id);
+            }
+            self.state.compact_current(ctx);
         }
     }
 

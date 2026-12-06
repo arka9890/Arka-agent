@@ -173,7 +173,7 @@ fn markdown_body(ui: &mut Ui, colors: &ClayColors, text: &str) {
     }
 }
 
-fn footer(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_accent: bool) {
+fn footer(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_accent: bool, on_reply: &mut bool) {
     ui.add_space(theme::SP_XS);
     let dim = if on_accent {
         Color32::WHITE.gamma_multiply(0.75)
@@ -207,19 +207,44 @@ fn footer(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_accent: bool) {
             if resp.on_hover_text("Salin").clicked() {
                 ui.ctx().copy_text(m.content.clone());
             }
+            let reply = ui.add(
+                egui::Button::new(RichText::new("↩").size(fs(ui, 12.0)).color(dim))
+                    .frame(false),
+            );
+            if reply.on_hover_text("Balas pesan ini").clicked() {
+                *on_reply = true;
+            }
         });
     });
 }
 
+/// Kutipan reply, ditampilkan di atas isi bubble.
+fn quote(ui: &mut Ui, colors: &ClayColors, text: &str, on_accent: bool) {
+    let color = if on_accent {
+        Color32::WHITE.gamma_multiply(0.85)
+    } else {
+        colors.muted
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("↩").size(fs(ui, 11.0)).color(color));
+        ui.label(RichText::new(text).size(fs(ui, 11.0)).color(color).italics());
+    });
+    ui.add_space(theme::SP_XS);
+}
+
 /// Satu pesan lengkap.
-pub fn show(ui: &mut Ui, colors: &ClayColors, m: &MsgView) {
+pub fn show(ui: &mut Ui, colors: &ClayColors, m: &MsgView, on_reply: &mut bool) {
     let max_w = (ui.available_width() * BUBBLE_RATIO).max(160.0);
+    let quoted = m.quote.as_deref().unwrap_or("");
 
     if m.is_user() {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             ui.set_max_width(max_w);
             widgets::clay_panel(ui, colors, colors.user_bubble, 18, 12, |ui| {
                 ui.set_max_width((max_w - 24.0).max(80.0));
+                if !quoted.is_empty() {
+                    quote(ui, colors, quoted, true);
+                }
                 ui.add(
                     egui::Label::new(
                         RichText::new(&m.content)
@@ -228,14 +253,17 @@ pub fn show(ui: &mut Ui, colors: &ClayColors, m: &MsgView) {
                     )
                     .wrap(),
                 );
-                footer(ui, colors, m, true);
+                footer(ui, colors, m, true, on_reply);
             });
         });
     } else {
         widgets::clay_panel(ui, colors, colors.ai_bubble, 18, 14, |ui| {
             ui.set_max_width((ui.available_width() - 4.0).max(120.0));
+            if !quoted.is_empty() {
+                quote(ui, colors, quoted, false);
+            }
             markdown_body(ui, colors, &m.content);
-            footer(ui, colors, m, false);
+            footer(ui, colors, m, false, on_reply);
         });
     }
 

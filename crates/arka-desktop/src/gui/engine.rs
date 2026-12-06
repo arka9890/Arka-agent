@@ -40,6 +40,23 @@ pub enum Msg {
         label: String,
         display: String,
     },
+    /// Tool mulai berjalan. Android memakai ini untuk panel aktivitas;
+    /// desktop memakainya untuk baris "sedang berjalan" di log terminal.
+    ToolStart {
+        session: String,
+        label: String,
+    },
+    /// Progres agent (termasuk "Sub agent: …").
+    Progress {
+        session: String,
+        percent: i32,
+        label: String,
+    },
+    /// Output langsung dari perintah/sub agent.
+    Output {
+        session: String,
+        text: String,
+    },
     Approval {
         /// Sesi asal permintaan (tool memblok thread sesi ini).
         session: String,
@@ -103,6 +120,12 @@ impl Events for ChanEvents {
             message: message.to_string(),
         });
     }
+    fn tool_start(&self, label: &str) {
+        self.send(Msg::ToolStart {
+            session: self.session.clone(),
+            label: label.to_string(),
+        });
+    }
     fn tool(&self, label: &str, display: &str) {
         self.send(Msg::Tool {
             session: self.session.clone(),
@@ -139,8 +162,19 @@ impl Events for ChanEvents {
             files: files.to_vec(),
         });
     }
-    fn progress(&self, _percent: i32, _label: &str) {}
-    fn output(&self, _text: &str) {}
+    fn progress(&self, percent: i32, label: &str) {
+        self.send(Msg::Progress {
+            session: self.session.clone(),
+            percent,
+            label: label.to_string(),
+        });
+    }
+    fn output(&self, text: &str) {
+        self.send(Msg::Output {
+            session: self.session.clone(),
+            text: text.to_string(),
+        });
+    }
 }
 
 /// Pemilik thread-thread chat.

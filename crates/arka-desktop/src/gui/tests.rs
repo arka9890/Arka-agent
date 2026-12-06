@@ -489,6 +489,8 @@ fn pesan(id: &str, role: &str, content: &str) -> MsgView {
         content: content.into(),
         created_at: 0,
         attachments: Vec::new(),
+        reply_to: None,
+        quote: None,
         tokens: 0,
     }
 }

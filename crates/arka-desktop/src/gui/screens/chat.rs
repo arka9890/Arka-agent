@@ -498,8 +498,12 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
 
             // Salinan ringan supaya `state` tidak dipinjam dua kali di closure.
             let msgs = state.chat.messages.clone();
+            let mut reply_to: Option<String> = None;
             for m in &msgs {
-                bubble::show(ui, colors, m);
+                bubble::show(ui, colors, m, &mut reply_to);
+            }
+            if let Some(id) = reply_to {
+                state.chat.reply_target = Some(id);
             }
 
             if running(state) {
@@ -516,6 +520,82 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
 }
 
 fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
+    // Pill "membalas pesan …", sama seperti kutipan di Android. Klik silang
+    // membatalkan reply sebelum pesan dikirim.
+    if let Some(target) = state.chat.reply_target.clone() {
+        let excerpt = state
+            .chat
+            .messages
+            .iter()
+            .find(|m| m.id == target)
+            .and_then(|m| arka_core::agent::reply_excerpt(&m.content));
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("↩ {}", excerpt.unwrap_or_else(|| target.clone())))
+                    .size(fs(ui, 11.0))
+                    .color(colors.accent),
+            );
+            if ui.small_button("×").clicked() {
+                state.chat.reply_target = None;
+            }
+        });
+    }
+
+    // Saran skill: sama seperti Android, ketik `/` di kotak pesan untuk
+    // menyisipkan nama skill yang terpasang tanpa harus mengingatnya.
+    let skill_query = state
+        .draft
+        .split_whitespace()
+        .next_back()
+        .filter(|w| w.starts_with('/'))
+        .map(|w| w[1..].to_lowercase());
+    if let Some(q) = skill_query {
+        let mut picked: Option<String> = None;
+        let mut matches: Vec<String> = arka_core::skill::list_names()
+            .into_iter()
+            .filter(|n| n.to_lowercase().contains(&q))
+            .take(12)
+            .collect();
+        matches.sort();
+        if !matches.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Skill:").size(fs(ui, 11.0)).color(colors.muted));
+                for name in &matches {
+                    if widgets::clay_pill_button(ui, colors, name, colors.accent).clicked() {
+                        picked = Some(name.clone());
+                    }
+                }
+            });
+        }
+        if let Some(name) = picked {
+            let mut words: Vec<String> = state
+                .draft
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            if let Some(last) = words.last_mut() {
+                if last.starts_with('/') {
+                    *last = format!("/{name}");
+                }
+            }
+            state.draft = format!("{} ", words.join(" "));
+            state.chat.focus_input = true;
+        }
+    }
+
+    // Langkah agent/sub agent yang sedang berjalan. Android menampilkannya
+    // di panel aktivitas; desktop cukup satu baris ringkas di atas input.
+    if running(state) && !state.chat.activity.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new(&state.chat.activity)
+                    .size(fs(ui, 11.0))
+                    .color(colors.muted),
+            );
+        });
+    }
+
     // Lampiran yang menempel.
     if !state.chat.attachments.is_empty() {
         let mut remove: Option<usize> = None;
@@ -701,23 +781,41 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
 
     let body = state.draft.trim().to_string();
     let attachments = std::mem::take(&mut state.chat.attachments);
+    let reply_target = state.chat.reply_target.take();
     if body.is_empty() && attachments.is_empty() {
+        state.chat.reply_target = reply_target;
         return;
     }
 
     let att_json =
         serde_json::Value::Array(attachments.iter().map(Attachment::to_json).collect()).to_string();
 
-    let user_msg = match arka_core::session::add_message(&sid, "user", &body, &att_json) {
+    let user_msg = match arka_core::session::add_message_reply(
+        &sid,
+        "user",
+        &body,
+        &att_json,
+        reply_target.as_deref(),
+    ) {
         Ok(m) => m,
         Err(e) => {
             state.chat.attachments = attachments;
+            state.chat.reply_target = reply_target;
             state.notify(e);
             return;
         }
     };
     if state.active_session.as_deref() == Some(sid.as_str()) {
-        state.chat.messages.push(MsgView::from_core(user_msg));
+        let mut view = MsgView::from_core(user_msg);
+        if let Some(target) = &reply_target {
+            view.quote = state
+                .chat
+                .messages
+                .iter()
+                .find(|m| &m.id == target)
+                .and_then(|m| arka_core::agent::reply_excerpt(&m.content));
+        }
+        state.chat.messages.push(view);
     }
     state.draft.clear();
     let _ = arka_core::session::autotitle(&sid, &body);
@@ -759,6 +857,7 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
     let _ = arka_core::session::set_model(&sid, &provider_id, &model);
 
     state.chat.streaming.clear();
+    state.chat.activity.clear();
     state.chat.unread.remove(&sid);
 
     // Workspace sesi ini, bukan workspace global: dua sesi bisa berjalan

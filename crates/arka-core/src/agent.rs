@@ -215,7 +215,7 @@ fn apply_reply_quotes(msgs: &mut [ChatMsg]) {
             continue;
         }
         let siapa = if role == "user" { "pengguna" } else { "asisten" };
-        let cuplikan = quote_excerpt(content);
+        let cuplikan = reply_excerpt(content);
         m.content = format!("> Kutipan pesan {siapa}:
 > {cuplikan}
 
@@ -224,7 +224,10 @@ fn apply_reply_quotes(msgs: &mut [ChatMsg]) {
 }
 
 /// Satu baris ringkas untuk kutipan reply.
-fn quote_excerpt(text: &str) -> String {
+///
+/// Dipakai agent saat membangun konteks dan dipakai UI desktop untuk
+/// menampilkan kutipan yang sama persis dengan yang dibaca model.
+pub fn reply_excerpt(text: &str) -> String {
     let satu_baris: String = text
         .lines()
         .map(|l| l.trim())
@@ -259,11 +262,22 @@ struct RunOpts {
     depth: u32,
     /// Simpan jawaban ke DB. Sub agent tidak boleh membuat pesan di sesi induk.
     persist: bool,
+    /// Sesi yang dipakai untuk izin shell. Sub agent memakai sesi induk:
+    /// kalau tidak, "izinkan untuk sesi ini" hilang begitu sub agent selesai.
+    permission_session: Option<String>,
+    /// Deadline induk. Sub agent tidak boleh memperpanjang batas waktu chat.
+    deadline: Option<Instant>,
 }
 
 impl Default for RunOpts {
     fn default() -> Self {
-        Self { shared_cancel: None, depth: 0, persist: true }
+        Self {
+            shared_cancel: None,
+            depth: 0,
+            persist: true,
+            permission_session: None,
+            deadline: None,
+        }
     }
 }
 
@@ -289,6 +303,10 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         flag: cancel.clone(),
     };
     let depth = opts.depth;
+    let permission_session = opts
+        .permission_session
+        .clone()
+        .unwrap_or_else(|| session_id.clone());
 
     let (p, mut msgs) = match prepare(&req, &session_id) {
         Ok(v) => v,
@@ -363,7 +381,9 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     // Deadline total: tanpa ini satu balasan bisa berjalan berjam-jam dan
     // terasa seperti freeze (apalagi kalau model/combo lambat).
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(settings::chat_timeout_secs());
+    let deadline = opts
+        .deadline
+        .unwrap_or_else(|| started + Duration::from_secs(settings::chat_timeout_secs()));
     ev.progress(0, &format!("Menyiapkan jawaban (konteks ±{budget} token)…"));
 
     loop {
@@ -468,9 +488,9 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         rounds += 1;
 
         // Sub agent dijalankan lebih dulu dan paralel, maksimal empat per
-        // sesi per putaran. Event mereka dikumpulkan dulu, lalu disalurkan ke
-        // UI dari thread utama (JNIEnv/state UI tidak boleh dipakai lintas
-        // thread). Tool biasa tetap berjalan berurutan seperti sebelumnya.
+        // sesi per putaran. Event mereka dikirim lewat channel dan
+        // **disalurkan ke UI dari thread utama** (JNIEnv/state UI tidak boleh
+        // dipakai lintas thread). Tool biasa tetap berjalan berurutan.
         let (chan_events, chan_rx) = ChannelEvents::new();
         let mut sub_results: HashMap<usize, (String, String, String)> = HashMap::new();
         let sub_indices: Vec<usize> = calls
@@ -501,8 +521,10 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     let p2 = p.clone();
                     let model2 = model.clone();
                     let session2 = session_id.clone();
+                    let perm2 = permission_session.clone();
                     let depth2 = depth;
                     let out_chars = tool_output_chars;
+                    let deadline2 = deadline;
                     // Sub agent mewarisi workspace induk. Tanpa ini ia
                     // memakai workspace global dan bisa mengubah folder lain.
                     let ws2 = tool_root.clone();
@@ -521,17 +543,40 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                                 "Tugas sub agent kosong.".to_string()
                             } else {
                                 run_subagent(
-                                    &session2, &p2, &model2, &task, depth2, &cancel2, &cev,
-                                    out_chars, &ws2,
+                                    &session2, &perm2, &p2, &model2, &task, depth2, &cancel2,
+                                    &cev, out_chars, &ws2, deadline2,
                                 )
                             };
                             (label, msg.clone(), msg)
                         }),
                     ));
                 }
+
+                // Penting: kartu persetujuan/pertanyaan dari sub agent harus
+                // sampai ke UI **selagi** thread-nya menunggu jawaban. Kalau
+                // `drain` ditunda sampai semua thread selesai, kartu baru
+                // muncul setelah 5 menit timeout dan jawabannya terlambat.
+                // Thread-thread sub agent memakai `ChannelEvents`, jadi aman
+                // dibaca dari sini; `ev` tetap dipanggil di thread utama.
+                while !handles.iter().all(|(_, h)| h.is_finished()) {
+                    drain(&chan_rx, ev);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drain(&chan_rx, ev);
+
                 for (idx, handle) in handles {
-                    if let Ok(result) = handle.join() {
-                        sub_results.insert(idx, result);
+                    let label = format!("subagent #{idx}");
+                    match handle.join() {
+                        Ok(result) => {
+                            sub_results.insert(idx, result);
+                        }
+                        Err(_) => {
+                            // Thread panic tidak boleh berubah menjadi pesan
+                            // generik "tidak berjalan" tanpa sebab.
+                            let msg = format!("Sub agent panic saat menjalankan {label}.");
+                            ev.tool(&label, &msg);
+                            sub_results.insert(idx, (label, msg.clone(), msg));
+                        }
                     }
                 }
             });
@@ -575,7 +620,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
             let tool_ctx = tools::Ctx {
                 root: &tool_root,
                 alias: tools_alias(),
-                session: &session_id,
+                session: &permission_session,
             };
 
             let (tool_label, display, output) = match call.name.as_str() {
@@ -764,9 +809,13 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                         // kosong yang sama sampai habis batas putaran.
                         let msg = "(model mengirim perintah kosong; tool dilewati)".to_string();
                         ("(perintah kosong)".to_string(), msg.clone(), msg)
-                    } else if let Err(denied) =
-                        ensure_shell_allowed(ev, &cancel, &session_id, &command, &tool_root)
-                    {
+                    } else if let Err(denied) = ensure_shell_allowed(
+                        ev,
+                        &cancel,
+                        &permission_session,
+                        &command,
+                        &tool_root,
+                    ) {
                         // Ditolak: jangan jalankan apa pun, tapi tetap kirim
                         // hasil tool supaya model tahu dan bisa menyesuaikan,
                         // bukan mengulang perintah yang sama terus.
@@ -988,6 +1037,12 @@ impl Events for SubEvents<'_> {
         self.inner
             .output(&format!("(sub agent) {message}\n"));
     }
+    fn tool_start(&self, label: &str) {
+        // Harus memakai awalan yang sama dengan `tool` di bawah supaya UI
+        // (Android ActivityPanel / desktop activity log) bisa mencocokkan
+        // awal dan akhir satu langkah tanpa jadi baris "selesai" seketika.
+        self.inner.tool_start(&format!("sub:{label}"));
+    }
     fn tool(&self, label: &str, display: &str) {
         self.tools.borrow_mut().push(label.to_string());
         self.inner.tool(&format!("sub:{label}"), display);
@@ -1029,6 +1084,7 @@ impl Events for SubEvents<'_> {
 /// pada chat utama langsung menghentikan sub agent-nya juga.
 fn run_subagent(
     parent_session: &str,
+    permission_session: &str,
     p: &AiProvider,
     model: &str,
     task: &str,
@@ -1037,6 +1093,7 @@ fn run_subagent(
     ev: &dyn Events,
     output_chars: usize,
     workspace: &std::path::Path,
+    deadline: Instant,
 ) -> String {
     if depth + 1 > MAX_SUBAGENT_DEPTH {
         return format!(
@@ -1091,6 +1148,12 @@ Kalau tugas di luar kemampuanmu, katakan terus terang.",
             shared_cancel: Some(cancel.clone()),
             depth: depth + 1,
             persist: false,
+            // Izin shell dan kartu persetujuan memakai sesi induk (bukan
+            // `"parent:subN"` yang langsung mati saat sub agent selesai).
+            permission_session: Some(permission_session.to_string()),
+            // Batas waktu tidak direset tiap sub agent, kalau tidak chat
+            // bisa berjalan jauh lebih lama dari setelan pengguna.
+            deadline: Some(deadline),
         },
     ) {
         Ok(_) => tail_chars(sub_ev.report(), output_chars),
