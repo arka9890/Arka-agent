@@ -412,6 +412,7 @@ impl ArkaGui {
 
     fn handle(&mut self, m: Msg, ctx: &egui::Context) {
         let active = self.state.active_session.clone();
+        let now = ctx.input(|i| i.time);
         match m {
             Msg::Delta { session, text } => {
                 if active.as_deref() == Some(session.as_str()) {
@@ -425,6 +426,7 @@ impl ArkaGui {
                 }
             }
             Msg::Error { session, message } => {
+                self.state.chat.finish_all_steps(&session, now);
                 // Error sesi lain tidak boleh mengosongkan jawaban sesi aktif.
                 if active.as_deref() == Some(session.as_str()) {
                     self.state.chat.streaming.clear();
@@ -437,6 +439,10 @@ impl ArkaGui {
                 label,
                 display,
             } => {
+                // Panel aktivitas: baris yang sama berubah jadi selesai.
+                self.state
+                    .chat
+                    .finish_step(&session, &label, &display, now);
                 // Terminal dipakai bersama semua sesi → beri label sesi.
                 self.state
                     .chat
@@ -445,12 +451,12 @@ impl ArkaGui {
                 // Agent mungkin menulis/menghapus berkas: tanda usang saja,
                 // pembacaan ulang terjadi saat tab File dibuka.
                 self.state.files.invalidate();
-                let _ = session;
             }
             Msg::ToolStart { session, label } => {
                 if active.as_deref() == Some(session.as_str()) {
                     self.state.chat.activity = label.clone();
                 }
+                self.state.chat.push_step(&session, &label, now);
                 self.state
                     .chat
                     .terminal_log
@@ -466,8 +472,9 @@ impl ArkaGui {
                 }
             }
             Msg::Output { session, text } => {
-                let _ = session;
-                // Output langsung (juga dari sub agent) ikut ke log terminal.
+                // Output langsung (juga dari sub agent) masuk ke langkah yang
+                // sedang berjalan, lalu ke log terminal.
+                self.state.chat.append_step_output(&session, &text);
                 // Potong supaya perintah yang mencetak banyak baris tidak
                 // membuat log tumbuh tanpa batas di memori UI.
                 let mut chunk = text;
@@ -512,6 +519,7 @@ impl ArkaGui {
             }
             Msg::Finished { session } => {
                 crate::keepawake::end();
+                self.state.chat.finish_all_steps(&session, now);
                 self.state.chat.activity.clear();
                 // Muat ulang dari database: kebenaran ada di sana, bukan di
                 // buffer streaming.

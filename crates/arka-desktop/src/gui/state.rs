@@ -4,6 +4,7 @@
 //! chat, provider, setelan) milik `arka_core`; M4 menyambungkannya lewat
 //! `AppState::refresh_sessions` / `open_session` / `send`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use arka_core::file::FileInfo;
@@ -248,6 +249,49 @@ impl QuestionCard {
     }
 }
 
+/// Satu langkah agent yang ditampilkan di panel aktivitas.
+///
+/// Padanan `ChatEngine.ToolStep` di Android. Semua waktu dalam detik jam
+/// egui (`ctx.input(|i| i.time)`), bukan jam dinding, supaya durasi tetap
+/// benar walau jam sistem diubah.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityStep {
+    pub label: String,
+    pub running: bool,
+    /// Output tool (sudah dipotong). Kosong = tidak ada yang bisa dibuka.
+    pub output: String,
+    pub started: f64,
+    pub ended: Option<f64>,
+}
+
+impl ActivityStep {
+    pub fn duration(&self, now: f64) -> f64 {
+        (self.ended.unwrap_or(now) - self.started).max(0.0)
+    }
+}
+
+/// Format durasi ringkas: `0,4s`, `12s`, `1m 39s`.
+pub fn fmt_duration(secs: f64) -> String {
+    let s = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    if s < 1.0 {
+        format!("{:.1}s", s).replace('.', ",")
+    } else if s < 60.0 {
+        format!("{}s", s.round() as i64)
+    } else {
+        let m = (s / 60.0).floor() as i64;
+        let rest = (s - m as f64 * 60.0).round() as i64;
+        if rest >= 60 {
+            format!("{}m", m + 1)
+        } else {
+            format!("{m}m {rest}s")
+        }
+    }
+}
+
+/// Batas langkah per sesi dan output per langkah (sama seperti Android).
+const MAX_STEPS: usize = 40;
+const MAX_STEP_OUTPUT: usize = 6_000;
+
 /// Semua state tab Chat.
 pub struct ChatState {
     pub messages: Vec<MsgView>,
@@ -255,6 +299,12 @@ pub struct ChatState {
     pub streaming: String,
     /// Langkah/progres terakhir dari agent (termasuk sub agent).
     pub activity: String,
+    /// Langkah agent per sesi, untuk panel aktivitas.
+    pub steps: HashMap<String, Vec<ActivityStep>>,
+    /// Panel aktivitas dibuka (default) atau dilipat.
+    pub steps_open: bool,
+    /// Langkah yang outputnya dibuka: `"<sesi>#<indeks>"`.
+    pub open_steps: HashSet<String>,
     pub providers: Vec<ProviderRow>,
     pub provider_id: String,
     pub model: String,
@@ -303,6 +353,9 @@ impl Default for ChatState {
             messages: Vec::new(),
             streaming: String::new(),
             activity: String::new(),
+            steps: HashMap::new(),
+            steps_open: true,
+            open_steps: HashSet::new(),
             providers: Vec::new(),
             provider_id: String::new(),
             model: String::new(),
@@ -322,6 +375,90 @@ impl Default for ChatState {
             pick_dir: PathBuf::new(),
         }
     }
+}
+
+impl ChatState {
+    /// Langkah baru mulai berjalan (event `tool_start`).
+    pub fn push_step(&mut self, session: &str, label: &str, now: f64) {
+        let list = self.steps.entry(session.to_string()).or_default();
+        list.push(ActivityStep {
+            label: label.to_string(),
+            running: true,
+            output: String::new(),
+            started: now,
+            ended: None,
+        });
+        // Panel tidak perlu riwayat tak terbatas; buang yang paling lama.
+        if list.len() > MAX_STEPS {
+            let drop = list.len() - MAX_STEPS;
+            list.drain(..drop);
+        }
+    }
+
+    /// Langkah selesai (event `tool`). Label dicocokkan dulu supaya baris yang
+    /// sama berubah status, bukan menambah baris baru.
+    pub fn finish_step(&mut self, session: &str, label: &str, output: &str, now: f64) {
+        let list = self.steps.entry(session.to_string()).or_default();
+        let idx = list
+            .iter()
+            .rposition(|s| s.running && s.label == label)
+            .or_else(|| list.iter().rposition(|s| s.running));
+        match idx {
+            Some(i) => {
+                list[i].running = false;
+                list[i].ended = Some(now);
+                list[i].output = tail_chars(output, MAX_STEP_OUTPUT);
+            }
+            None => list.push(ActivityStep {
+                label: label.to_string(),
+                running: false,
+                output: tail_chars(output, MAX_STEP_OUTPUT),
+                started: now,
+                ended: Some(now),
+            }),
+        }
+    }
+
+    /// Output live ditambahkan ke langkah yang sedang berjalan.
+    pub fn append_step_output(&mut self, session: &str, chunk: &str) {
+        let Some(list) = self.steps.get_mut(session) else {
+            return;
+        };
+        let Some(step) = list.iter_mut().rev().find(|s| s.running) else {
+            return;
+        };
+        step.output.push_str(chunk);
+        if step.output.len() > MAX_STEP_OUTPUT * 2 {
+            step.output = tail_chars(&step.output, MAX_STEP_OUTPUT);
+        }
+    }
+
+    /// Tandai semua langkah sesi selesai (dipakai saat chat berakhir/error).
+    pub fn finish_all_steps(&mut self, session: &str, now: f64) {
+        let Some(list) = self.steps.get_mut(session) else {
+            return;
+        };
+        for s in list.iter_mut().filter(|s| s.running) {
+            s.running = false;
+            s.ended = Some(now);
+        }
+    }
+
+    pub fn steps_of(&self, session: &str) -> &[ActivityStep] {
+        self.steps
+            .get(session)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let skip = count - max;
+    format!("…\n{}", text.chars().skip(skip).collect::<String>())
 }
 
 /// Satu baris daftar provider di tab Provider — beda dari [`ProviderRow`] yang
@@ -1885,5 +2022,59 @@ impl AppState {
             )),
             Ok(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durasi_diformat_ringkas() {
+        assert_eq!(fmt_duration(0.42), "0,4s");
+        assert_eq!(fmt_duration(12.0), "12s");
+        assert_eq!(fmt_duration(99.0), "1m 39s");
+        assert_eq!(fmt_duration(60.0), "1m 0s");
+        assert_eq!(fmt_duration(-3.0), "0,0s");
+    }
+
+    #[test]
+    fn langkah_berjalan_lalu_selesai_dengan_output() {
+        let mut c = ChatState::default();
+        c.push_step("s", "run_command ls", 10.0);
+        assert!(c.steps_of("s")[0].running);
+        c.append_step_output("s", "a.txt\n");
+        c.finish_step("s", "run_command ls", "a.txt", 10.5);
+        let step = &c.steps_of("s")[0];
+        assert!(!step.running);
+        assert_eq!(step.output, "a.txt");
+        assert_eq!(step.duration(99.0), 0.5);
+    }
+
+    #[test]
+    fn langkah_tanpa_awal_tetap_tampil_selesai() {
+        let mut c = ChatState::default();
+        c.finish_step("s", "sub:x", "hasil", 5.0);
+        assert_eq!(c.steps_of("s").len(), 1);
+        assert!(!c.steps_of("s")[0].running);
+    }
+
+    #[test]
+    fn langkah_dibatasi_per_sesi() {
+        let mut c = ChatState::default();
+        for i in 0..(MAX_STEPS + 10) {
+            c.push_step("s", &format!("t{i}"), i as f64);
+        }
+        assert_eq!(c.steps_of("s").len(), MAX_STEPS);
+    }
+
+    #[test]
+    fn selesai_semua_menutup_langkah_berjalan() {
+        let mut c = ChatState::default();
+        c.push_step("s", "a", 1.0);
+        c.push_step("s", "b", 2.0);
+        c.finish_all_steps("s", 4.0);
+        assert!(c.steps_of("s").iter().all(|s| !s.running));
+        assert_eq!(c.steps_of("s")[1].duration(9.0), 2.0);
     }
 }

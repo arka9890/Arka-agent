@@ -11,7 +11,7 @@ use eframe::egui::{self, RichText, Ui};
 use arka_core::agent::ChatRequest;
 
 use crate::gui::bubble;
-use crate::gui::state::{AppState, Attachment, MsgView};
+use crate::gui::state::{fmt_duration, AppState, Attachment, MsgView};
 use crate::gui::theme::{self, fs, ClayColors};
 use crate::gui::widgets;
 
@@ -491,6 +491,174 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     }
 }
 
+/// Satu baris ringkas untuk label langkah yang panjang.
+fn one_line(text: &str, max: usize) -> String {
+    let joined: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.chars().count() <= max {
+        joined
+    } else {
+        let mut s: String = joined.chars().take(max).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Panel aktivitas agent: daftar langkah, status, durasi, dan output yang bisa
+/// dibuka. Padanan `ActivityPanel.kt` di Android.
+fn activity_panel(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
+    let Some(sid) = state.active_session.clone() else {
+        return;
+    };
+    let steps = state.chat.steps_of(&sid).to_vec();
+    if steps.is_empty() {
+        return;
+    }
+    let now = ui.ctx().input(|i| i.time);
+    let running = steps.iter().any(|s| s.running);
+    if running {
+        // Durasi langkah berjalan harus tetap bertambah walau tidak ada
+        // event baru dari agent.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    let total = match (steps.first(), steps.last()) {
+        (Some(first), Some(last)) => last.ended.unwrap_or(now) - first.started,
+        _ => 0.0,
+    };
+    let open = state.chat.steps_open;
+    let mut toggle_panel = false;
+    let mut toggle_step: Option<usize> = None;
+
+    widgets::clay_card(ui, colors, Some(colors.surface_raised), |ui| {
+        ui.horizontal(|ui| {
+            if running {
+                ui.spinner();
+            } else {
+                ui.label(RichText::new("\u{2713}").size(fs(ui, 13.0)).color(colors.success));
+            }
+            let title = if running {
+                state.tr("Mengerjakan…", "Working…", "作業中…")
+            } else {
+                state.tr("Selesai", "Done", "完了")
+            };
+            ui.label(
+                RichText::new(title)
+                    .size(fs(ui, 13.0))
+                    .strong()
+                    .color(if running { colors.accent } else { colors.on_surface }),
+            );
+            widgets::clay_pill(
+                ui,
+                colors,
+                &format!(
+                    "{} {} \u{00B7} {}",
+                    steps.len(),
+                    state.tr("langkah", "steps", "ステップ"),
+                    fmt_duration(total)
+                ),
+                colors.muted,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let arrow = if open { "\u{2303}" } else { "\u{2304}" };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(arrow).size(fs(ui, 13.0)))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    toggle_panel = true;
+                }
+            });
+        });
+
+        if !open {
+            return;
+        }
+        ui.add_space(theme::SP_XS);
+        egui::ScrollArea::vertical()
+            .id_salt("activity-steps")
+            .max_height(220.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, s) in steps.iter().enumerate() {
+                    let key = format!("{sid}#{i}");
+                    let dibuka = state.chat.open_steps.contains(&key);
+                    let bisa_dibuka = !s.output.trim().is_empty();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if s.running { "\u{25D0}" } else { "\u{2713}" })
+                                .size(fs(ui, 12.0))
+                                .color(if s.running { colors.accent } else { colors.success }),
+                        );
+                        let text = RichText::new(one_line(&s.label, 70))
+                            .size(fs(ui, 12.0))
+                            .monospace()
+                            .color(if s.running {
+                                colors.on_surface
+                            } else {
+                                colors.muted
+                            });
+                        if ui
+                            .add(egui::Button::new(text).frame(false))
+                            .clicked()
+                            && bisa_dibuka
+                        {
+                            toggle_step = Some(i);
+                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(fmt_duration(s.duration(now)))
+                                        .size(fs(ui, 11.0))
+                                        .color(colors.muted),
+                                );
+                                if bisa_dibuka {
+                                    let arrow = if dibuka { "\u{2303}" } else { "\u{2304}" };
+                                    ui.label(
+                                        RichText::new(arrow)
+                                            .size(fs(ui, 10.0))
+                                            .color(colors.muted),
+                                    );
+                                }
+                            },
+                        );
+                    });
+                    if dibuka && bisa_dibuka {
+                        egui::Frame::new()
+                            .fill(colors.background)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&s.output)
+                                        .size(fs(ui, 11.0))
+                                        .monospace()
+                                        .color(colors.muted),
+                                );
+                            });
+                    }
+                    ui.add_space(theme::SP_XS);
+                }
+            });
+    });
+
+    if toggle_panel {
+        state.chat.steps_open = !open;
+    }
+    if let Some(i) = toggle_step {
+        let key = format!("{sid}#{i}");
+        if !state.chat.open_steps.remove(&key) {
+            state.chat.open_steps.insert(key);
+        }
+    }
+    ui.add_space(theme::SP_XS);
+}
+
 fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
     // Pill "membalas pesan …", sama seperti kutipan di Android. Klik silang
     // membatalkan reply sebelum pesan dikirim.
@@ -555,18 +723,7 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
         }
     }
 
-    // Langkah agent/sub agent yang sedang berjalan. Android menampilkannya
-    // di panel aktivitas; desktop cukup satu baris ringkas di atas input.
-    if running(state) && !state.chat.activity.is_empty() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(
-                RichText::new(&state.chat.activity)
-                    .size(fs(ui, 11.0))
-                    .color(colors.muted),
-            );
-        });
-    }
+    activity_panel(ui, state, colors);
 
     // Lampiran yang menempel.
     if !state.chat.attachments.is_empty() {
@@ -830,6 +987,13 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
 
     state.chat.streaming.clear();
     state.chat.activity.clear();
+    // Panel aktivitas mulai dari nol untuk turn baru; langkah lama tidak
+    // boleh tercampur dengan yang sedang berjalan.
+    state.chat.steps.remove(&sid);
+    state
+        .chat
+        .open_steps
+        .retain(|k| !k.starts_with(&format!("{sid}#")));
     state.chat.unread.remove(&sid);
 
     // Workspace sesi ini, bukan workspace global: dua sesi bisa berjalan
