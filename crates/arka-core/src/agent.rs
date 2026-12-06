@@ -1332,11 +1332,11 @@ mod tests {
 
     #[test]
     fn quote_excerpt_meratakan_baris_dan_membatasi_panjang() {
-        let pendek = quote_excerpt("a\nb\n\nc");
+        let pendek = reply_excerpt("a\nb\n\nc");
         assert_eq!(pendek, "a b c");
 
         let panjang = "x".repeat(500);
-        let hasil = quote_excerpt(&panjang);
+        let hasil = reply_excerpt(&panjang);
         assert!(hasil.ends_with('…'));
         assert!(hasil.chars().count() <= 201);
     }
