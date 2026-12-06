@@ -13,6 +13,8 @@ name: Desktop (Windows)
 on:
   push:
     branches: [main]
+    # Tag v* juga membangun exe, lalu job `release` mengunggahnya.
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -420,3 +422,36 @@ jobs:
             echo "### Biner"
             ls -lh target/release/arka-agent.exe 2>/dev/null || echo "(tidak ada)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Hanya untuk tag v*: pasang exe ke release yang sama dengan APK Android.
+  release:
+    name: unggah exe ke release
+    needs: desktop-windows
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Ambil exe
+        uses: actions/download-artifact@v4
+        with:
+          name: arka-agent-windows-x64
+          path: dist
+
+      - name: Pasang ke release tag ini
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mv dist/arka-agent.exe dist/arka-agent-windows-x64.exe
+          # Balapan dengan workflow Android: kalau release sudah dibuat di
+          # sana, cukup unggah ke release yang ada.
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --title "Arka Agent $TAG" --generate-notes || true
+          fi
+          for i in 1 2 3 4 5; do
+            gh release upload "$TAG" dist/arka-agent-windows-x64.exe --repo "$REPO" --clobber && break
+            sleep 3
+          done

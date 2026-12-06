@@ -14,6 +14,8 @@ name: Build & Test
 on:
   push:
     branches: [main]
+    # Tag v* juga membangun APK, lalu job `release` mengunggahnya ke release.
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -210,3 +212,37 @@ jobs:
         run: |
           echo "### Hasil build" >> "$GITHUB_STEP_SUMMARY"
           ls -lh android/app/build/outputs/apk/debug/ >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+
+  # Hanya untuk tag v*: pasang APK ke release supaya pengguna bisa mengunduh
+  # tanpa masuk ke halaman Actions (artifact Actions kedaluwarsa 14 hari).
+  release:
+    name: unggah APK ke release
+    needs: apk
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Ambil APK
+        uses: actions/download-artifact@v4
+        with:
+          name: arka-agent-debug
+          path: dist
+
+      - name: Pasang ke release tag ini
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mv dist/app-debug.apk dist/arka-agent-android-arm64.apk
+          # Dua workflow (Android & Desktop) bisa membuat release yang sama
+          # bersamaan: yang kalah balapan dianggap sukses kalau release sudah ada.
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --title "Arka Agent $TAG" --generate-notes || true
+          fi
+          for i in 1 2 3 4 5; do
+            gh release upload "$TAG" dist/arka-agent-android-arm64.apk --repo "$REPO" --clobber && break
+            sleep 3
+          done
