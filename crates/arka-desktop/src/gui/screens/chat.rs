@@ -46,10 +46,18 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     header(ui, state, colors, &mut action);
     ui.add_space(theme::SP_MD);
 
-    messages(ui, state, colors);
+    // Komposer digambar sebagai panel bawah yang ruangnya dihitung egui.
+    // Sebelumnya panel aktivitas ditambahkan ke alur vertikal biasa sementara
+    // daftar pesan memakai tinggi tetap, sehingga kotak chat terdorong keluar
+    // layar saat panel aktivitas terbuka.
+    egui::TopBottomPanel::bottom("chat-composer")
+        .frame(egui::Frame::new())
+        .show_inside(ui, |ui| {
+            ui.add_space(theme::SP_SM);
+            input_bar(ui, state, colors, &mut action);
+        });
 
-    ui.add_space(theme::SP_SM);
-    input_bar(ui, state, colors, &mut action);
+    messages(ui, state, colors);
 
     match action {
         Action::None => {}
@@ -454,8 +462,8 @@ fn manual_model_dialog(
 }
 
 fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
-    let footer_h = 120.0 * theme::scale_of(ui.ctx());
-    let avail = (ui.available_height() - footer_h).max(140.0);
+    // Komposer sudah menempati panel bawah, jadi sisa ruang ini milik pesan.
+    let avail = ui.available_height().max(0.0);
     let stick = state.chat.auto_scroll;
 
     egui::ScrollArea::vertical()
@@ -579,9 +587,13 @@ fn activity_panel(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             return;
         }
         ui.add_space(theme::SP_XS);
+        // Batasi juga terhadap tinggi jendela: di layar kecil panel tidak
+        // boleh memakan seluruh komposer.
+        let cap = (ui.ctx().screen_rect().height() * 0.22)
+            .clamp(80.0, 220.0 * theme::scale_of(ui.ctx()));
         egui::ScrollArea::vertical()
             .id_salt("activity-steps")
-            .max_height(220.0)
+            .max_height(cap)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for (i, s) in steps.iter().enumerate() {

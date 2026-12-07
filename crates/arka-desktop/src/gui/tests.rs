@@ -1198,3 +1198,22 @@ fn jendela_disembunyikan_ke_tray_hanya_bila_diminta() {
         "tray Show harus memunculkan jendela"
     );
 }
+
+/// Panel aktivitas yang terbuka tidak boleh mendorong kotak chat keluar layar.
+#[test]
+fn panel_aktivitas_tidak_menutupi_kotak_chat() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().tab = Tab::Chat;
+    h.state_mut().active_session = Some("uji".into());
+    h.state_mut().chat.push_step("uji", "run_command ls", 1.0);
+    h.state_mut().chat.steps_open = true;
+
+    let shapes = h.frame();
+    let kirim = find_text(&shapes, "Kirim");
+    assert!(
+        kirim.max.y <= h.screen.max.y,
+        "tombol Kirim keluar layar: {kirim:?} vs layar {:?}",
+        h.screen
+    );
+    find_text(&shapes, "Mengerjakan…");
+}
