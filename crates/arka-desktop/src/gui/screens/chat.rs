@@ -46,18 +46,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     header(ui, state, colors, &mut action);
     ui.add_space(theme::SP_MD);
 
-    // Komposer digambar sebagai panel bawah yang ruangnya dihitung egui.
-    // Sebelumnya panel aktivitas ditambahkan ke alur vertikal biasa sementara
-    // daftar pesan memakai tinggi tetap, sehingga kotak chat terdorong keluar
-    // layar saat panel aktivitas terbuka.
-    egui::TopBottomPanel::bottom("chat-composer")
-        .frame(egui::Frame::new())
-        .show_inside(ui, |ui| {
-            ui.add_space(theme::SP_SM);
-            input_bar(ui, state, colors, &mut action);
-        });
-
     messages(ui, state, colors);
+
+    ui.add_space(theme::SP_SM);
+    input_bar(ui, state, colors, &mut action);
 
     match action {
         Action::None => {}
@@ -461,9 +453,49 @@ fn manual_model_dialog(
     }
 }
 
+/// Perkiraan tinggi komposer di bawah daftar pesan (logical px, sebelum
+/// skala teks): input + baris bantu + panel aktivitas + lampiran/reply.
+///
+/// Daftar pesan dan komposer berbagi satu kolom vertikal, jadi ruang ini harus
+/// disisihkan. Tanpa itu panel aktivitas yang terbuka mendorong kotak chat
+/// keluar layar (tombol Kirim tidak tergambar).
+fn composer_extra_height(ui: &Ui, state: &AppState) -> f32 {
+    let scale = theme::scale_of(ui.ctx());
+    let mut extra = 8.0;
+    if state.chat.reply_target.is_some() {
+        extra += 22.0;
+    }
+    if !state.chat.attachments.is_empty() {
+        extra += 34.0;
+    }
+    // Saran skill muncul saat kata terakhir diawali '/'.
+    if state
+        .draft
+        .split_whitespace()
+        .next_back()
+        .is_some_and(|w| w.starts_with('/'))
+    {
+        extra += 34.0;
+    }
+    if let Some(sid) = state.active_session.as_deref() {
+        if !state.chat.steps_of(sid).is_empty() {
+            extra += 56.0;
+            if state.chat.steps_open {
+                // Sama dengan batas ScrollArea di `activity_panel`, tapi
+                // dikembalikan dalam satuan logical (dikali skala nanti).
+                extra += 8.0
+                    + (ui.ctx().screen_rect().height() * 0.22 / scale.max(0.01))
+                        .clamp(80.0, 220.0);
+            }
+        }
+    }
+    extra
+}
+
 fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
-    // Komposer sudah menempati panel bawah, jadi sisa ruang ini milik pesan.
-    let avail = ui.available_height().max(0.0);
+    // 120 = input card + baris checkbox + jarak; sisanya milik komposer.
+    let footer_h = (120.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
+    let avail = (ui.available_height() - footer_h).max(80.0);
     let stick = state.chat.auto_scroll;
 
     egui::ScrollArea::vertical()
