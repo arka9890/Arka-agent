@@ -76,6 +76,17 @@ pub fn format_memory_kb(kb: u64) -> String {
 mod tests {
     use super::*;
 
+    /// Cache RAM adalah static global, sedangkan test berjalan paralel.
+    /// Tanpa lock, test lain yang memanggil `refresh_ram_cache()` di antara
+    /// dua pembacaan bisa membuat nilai berubah dan test gagal acak.
+    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn cache_lock() -> std::sync::MutexGuard<'static, ()> {
+        CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     #[test]
     fn format_memory_conversions() {
         assert_eq!(format_memory_kb(512), "512 KB");
@@ -86,6 +97,7 @@ mod tests {
 
     #[test]
     fn cache_mengembalikan_nilai_yang_sama_dalam_rentang() {
+        let _guard = cache_lock();
         refresh_ram_cache();
         let first = current_process_memory_kb();
         // Panggilan kedua dalam rentang cache harus sama persis.
@@ -95,6 +107,7 @@ mod tests {
 
     #[test]
     fn refresh_menandai_cache_kedaluwarsa() {
+        let _guard = cache_lock();
         refresh_ram_cache();
         // Setelah refresh, timestamp direset ke 0 → pembacaan berikutnya
         // melakukan pembacaan OS ulang (tidak panic, angkanya valid).
