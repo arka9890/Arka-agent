@@ -262,6 +262,7 @@ private fun ProviderDialog(vm: MainViewModel, initial: Provider, onDismiss: () -
     var testResult by remember { mutableStateOf<String?>(null) }
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
     var refreshingModels by remember { mutableStateOf(false) }
+    var modelQuery by remember { mutableStateOf("") }
     // Boleh pilih banyak model: yang pertama/paling atas jadi model utama,
     // sisanya tersedia di dropdown chat sebagai alternatif.
     var selectedModels by remember {
@@ -281,6 +282,10 @@ private fun ProviderDialog(vm: MainViewModel, initial: Provider, onDismiss: () -
     val allModels = (models + selectedModels.toList() + listOfNotNull(model.takeIf { it.isNotBlank() }))
         .distinct()
         .sorted()
+    // Filter lokal: pengguna tidak perlu lagi menggulir ratusan model.
+    val q = modelQuery.trim()
+    val filteredModels = if (q.isBlank()) allModels
+    else allModels.filter { it.contains(q, ignoreCase = true) }
 
     val draft = initial.copy(
         name = name,
@@ -364,6 +369,24 @@ private fun ProviderDialog(vm: MainViewModel, initial: Provider, onDismiss: () -
                     Text(it, style = MaterialTheme.typography.labelSmall, color = clay.muted)
                 }
                 Spacer(Modifier.height(Space.sm))
+                OutlinedTextField(
+                    value = modelQuery,
+                    onValueChange = { modelQuery = it },
+                    label = { Text(tr("Cari model…", "Search models…", "モデルを検索…")) },
+                    placeholder = {
+                        Text(
+                            tr(
+                                "${filteredModels.size} dari ${allModels.size} model",
+                                "$filteredModels.size of ${allModels.size} models",
+                                "${allModels.size}件中${filteredModels.size}件",
+                            )
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                )
+                Spacer(Modifier.height(Space.xs))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         tr(
@@ -401,7 +424,7 @@ private fun ProviderDialog(vm: MainViewModel, initial: Provider, onDismiss: () -
                 // Daftar model bisa sangat panjang: pakai LazyColumn supaya
                 // bisa digulir, bukan `take(6)` yang menyembunyikan sisanya.
                 LazyColumn(Modifier.heightIn(max = 180.dp)) {
-                    items(allModels, key = { it }) { m ->
+                    items(filteredModels, key = { it }) { m ->
                         FilterChip(
                             selected = m in selectedModels,
                             onClick = {

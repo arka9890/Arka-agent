@@ -504,6 +504,8 @@ pub struct ProviderForm {
     pub test_result: Option<String>,
     /// Daftar model dari server (hasil "Cek dari server" atau saat dibuka).
     pub available: Vec<String>,
+    /// Teks pencarian lokal untuk memfilter daftar model di form.
+    pub model_query: String,
     /// Kesalahan validasi di dalam form (nama/URL kosong).
     pub error: Option<String>,
 }
@@ -524,6 +526,7 @@ impl Default for ProviderForm {
             reveal_key: false,
             test_result: None,
             available: Vec::new(),
+            model_query: String::new(),
             error: None,
         }
     }

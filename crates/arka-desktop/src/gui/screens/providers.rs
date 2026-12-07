@@ -589,6 +589,20 @@ fn form_ui(
             ui.label(RichText::new(r).size(fs(ui, 12.0)).color(colors.muted));
         }
 
+        // Kotak cari: memfilter daftar model secara lokal, jadi pengguna
+        // tidak perlu menggulir ratusan model.
+        field(
+            ui,
+            colors,
+            state
+                .tr("Cari model…", "Search models…", "モデルを検索…")
+                .as_str(),
+            &mut form.model_query,
+            false,
+            None,
+        );
+        ui.add_space(theme::SP_XS);
+
         widgets::section(
             ui,
             colors,
@@ -599,7 +613,12 @@ fn form_ui(
             ),
         );
 
-        let models = form.all_models();
+        let q = form.model_query.trim().to_lowercase();
+        let models = form
+            .all_models()
+            .into_iter()
+            .filter(|m| q.is_empty() || m.to_lowercase().contains(&q))
+            .collect::<Vec<_>>();
         egui::ScrollArea::vertical()
             .id_salt("model-chips")
             .max_height(160.0)
