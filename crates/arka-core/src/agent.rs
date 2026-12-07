@@ -16,7 +16,7 @@ use crate::sandbox;
 use crate::shell;
 use crate::tools;
 use crate::ui;
-use crate::{memory, paths, prompt, provider, session, settings, skill};
+use crate::{mcp, memory, paths, prompt, provider, session, settings, skill};
 
 use serde_json::json;
 use std::cell::RefCell;
@@ -378,6 +378,17 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     let tool_root = req.root();
     let _ = std::fs::create_dir_all(&tool_root);
 
+    // Tool MCP hanya untuk chat utama. Sub agent tidak boleh menyalakan
+    // server MCP baru (bisa jadi puluhan proses) dan sudah punya tool sendiri.
+    let mut mcp_hub = if depth == 0 {
+        mcp::Hub::start_enabled()
+    } else {
+        mcp::Hub::empty()
+    };
+    for e in &mcp_hub.errors {
+        ev.output(&format!("MCP: {e}\n"));
+    }
+
     // Deadline total: tanpa ini satu balasan bisa berjalan berjam-jam dan
     // terasa seperti freeze (apalagi kalau model/combo lambat).
     let started = Instant::now();
@@ -410,7 +421,14 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         // Output tool dari putaran sebelumnya bisa membengkakkan konteks di
         // tengah tugas. Pangkas output paling lama, bukan pesan terbaru.
         memory::fit_tool_outputs(&mut msgs, effective_budget);
-        let mut stream = match ai::ChatStream::open(&p, &model, &msgs, platform) {
+        let mcp_tools = mcp_hub.schemas_for(p.kind == "anthropic");
+        let mut stream = match ai::ChatStream::open_with_tools(
+            &p,
+            &model,
+            &msgs,
+            platform,
+            &mcp_tools,
+        ) {
             Ok(s) => s,
             Err(e)
                 if settings::auto_summary()
@@ -622,6 +640,9 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                 alias: tools_alias(),
                 session: &permission_session,
             };
+            // Dicek sebelum match: guard `match` tidak boleh meminjam
+            // `mcp_hub` sambil arm-nya memanggil `mcp_hub.call`.
+            let is_mcp_tool = mcp_hub.is_tool(&call.name);
 
             let (tool_label, display, output) = match call.name.as_str() {
                 // ── Tool berkas terstruktur ──────────────────────────────
@@ -801,6 +822,31 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                             .to_string();
                         ("subagent".to_string(), msg.clone(), msg)
                     }),
+                // ── Tool MCP ────────────────────────────────────────────
+                //
+                // Server MCP bisa mengubah aplikasi lain (mis. rustudio:
+                // edit place, jalankan Luau), jadi diperlakukan seperti
+                // shell: minta izin dulu, dengan opsi "sesi ini".
+                _ if is_mcp_tool => {
+                    let label = call.name.clone();
+                    let detail = tail_chars(args.to_string(), 800);
+                    let msg = match ui::ask_approval_scoped(
+                        ev,
+                        "Jalankan tool MCP",
+                        &label,
+                        &detail,
+                        true,
+                        &cancel,
+                    ) {
+                        Ok(a) if a.allowed() => match mcp_hub.call(&label, &args) {
+                            Ok(out) => out,
+                            Err(e) => format!("Gagal menjalankan tool MCP: {e}"),
+                        },
+                        Ok(_) => "Ditolak pengguna.".to_string(),
+                        Err(e) => format!("Gagal meminta persetujuan: {e}"),
+                    };
+                    (label.clone(), msg.clone(), msg)
+                }
                 _ => {
                     let command = arg("command");
                     if command.trim().is_empty() {

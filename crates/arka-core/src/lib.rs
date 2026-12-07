@@ -13,6 +13,7 @@ pub mod ai;
 pub mod db;
 pub mod events;
 pub mod file;
+pub mod mcp;
 pub mod memory;
 pub mod paths;
 pub mod prompt;

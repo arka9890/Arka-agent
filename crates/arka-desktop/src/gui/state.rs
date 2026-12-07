@@ -810,6 +810,10 @@ pub struct AppState {
     /// Ringkasan konteks manual (padanan "Ringkas konteks" di Android).
     pub compact_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pub compact_running: bool,
+    /// Draf konfigurasi server MCP (JSON) di tab Setelan.
+    pub mcp_draft: String,
+    /// Hasil simpan/validasi MCP terakhir.
+    pub mcp_status: Option<String>,
 }
 
 /// Status mesin yang diambil sekali lewat PowerShell (bukan tiap frame).
@@ -942,6 +946,8 @@ impl AppState {
             shell_probe_rx: None,
             compact_rx: None,
             compact_running: false,
+            mcp_draft: arka_core::mcp::servers_json_pretty(),
+            mcp_status: None,
         }
     }
 

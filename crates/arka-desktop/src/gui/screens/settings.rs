@@ -55,12 +55,100 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             tampilan(ui, state, lang, colors);
             pemberitahuan(ui, state, lang, colors);
             agent(ui, state, lang, colors);
+            mcp(ui, state, lang, colors);
             workspace(ui, state, lang, colors);
             lingkungan(ui, state, lang, colors);
             tentang(ui, state, lang, colors);
 
             ui.add_space(theme::SP_XL);
         });
+}
+
+// ── MCP ───────────────────────────────────────────────────────────────────
+
+/// Server MCP yang dijalankan saat chat dimulai (tool-nya ikut ditawarkan ke
+/// model). Disimpan di tabel `settings` sebagai JSON, sama dengan Android.
+fn mcp(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
+    widgets::section(ui, colors, "MCP");
+    widgets::clay_card(ui, colors, None, |ui| {
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Server MCP dijalankan saat chat dimulai dan tool-nya ikut tersedia untuk model. Format: JSON array berisi name, command, args, env, enabled.",
+                "MCP servers are started when a chat begins and their tools are offered to the model. Format: a JSON array of name, command, args, env, enabled.",
+                "MCP サーバーはチャット開始時に起動され、そのツールがモデルに提供されます。形式: name, command, args, env, enabled の JSON 配列。",
+            ))
+            .size(fs(ui, 12.0))
+            .color(colors.muted),
+        );
+        ui.add_space(theme::SP_XS);
+
+        let mut text = state.mcp_draft.clone();
+        let resp = ui.add(
+            egui::TextEdit::multiline(&mut text)
+                .code_editor()
+                .desired_rows(8)
+                .desired_width(f32::INFINITY)
+                .hint_text(r#"[{"name":"rustudio","command":"rustudio","args":["mcp"],"enabled":true}]"#),
+        );
+        if resp.changed() {
+            state.mcp_draft = text;
+        }
+
+        ui.add_space(theme::SP_XS);
+        ui.horizontal(|ui| {
+            if widgets::clay_button(
+                ui,
+                colors,
+                &tr(lang, "Simpan MCP", "Save MCP", "MCPを保存"),
+                true,
+            )
+            .clicked()
+            {
+                match serde_json::from_str::<Vec<arka_core::mcp::ServerConfig>>(&state.mcp_draft) {
+                    Ok(list) => match arka_core::mcp::save_servers(&list) {
+                        Ok(()) => {
+                            state.mcp_draft = arka_core::mcp::servers_json_pretty();
+                            state.mcp_status = Some(tr(
+                                lang,
+                                "Tersimpan. Berlaku untuk chat berikutnya.",
+                                "Saved. Applies to the next chat.",
+                                "保存しました。次のチャットから適用されます。",
+                            ).to_string());
+                        }
+                        Err(e) => state.mcp_status = Some(e),
+                    },
+                    Err(e) => state.mcp_status = Some(format!("JSON tidak valid: {e}")),
+                }
+            }
+            if widgets::clay_pill_button(
+                ui,
+                colors,
+                &tr(lang, "Contoh rustudio", "rustudio example", "rustudio の例"),
+                colors.accent,
+            )
+            .clicked()
+            {
+                let contoh = vec![arka_core::mcp::ServerConfig {
+                    id: String::new(),
+                    name: "rustudio".into(),
+                    command: "rustudio".into(),
+                    args: vec!["mcp".into()],
+                    env: Vec::new(),
+                    enabled: true,
+                }];
+                state.mcp_draft = serde_json::to_string_pretty(&contoh).unwrap_or_default();
+            }
+        });
+        if let Some(status) = &state.mcp_status {
+            ui.add_space(theme::SP_XS);
+            ui.label(
+                RichText::new(status)
+                    .size(fs(ui, 12.0))
+                    .color(colors.accent),
+            );
+        }
+    });
 }
 
 // ── Tampilan ──────────────────────────────────────────────────────────────

@@ -151,6 +151,7 @@ fn request_body(
     with_tools: bool,
     include_usage: bool,
     platform: Platform,
+    extra_tools: &[Value],
 ) -> Value {
     // Gabungkan SEMUA pesan system. Dulu hanya yang pertama yang dikirim,
     // jadi kartu memori/pengingat yang ditambahkan di ujung riwayat diam-diam
@@ -182,6 +183,12 @@ fn request_body(
         });
         if with_tools {
             v["tools"] = crate::prompt::anthropic_tools_schema(platform);
+            // Tool MCP (kalau ada server aktif) memakai bentuk yang sama.
+            if !extra_tools.is_empty() {
+                if let Some(arr) = v["tools"].as_array_mut() {
+                    arr.extend_from_slice(extra_tools);
+                }
+            }
         }
         v
     } else {
@@ -205,6 +212,11 @@ fn request_body(
         if with_tools {
             v["tools"] = crate::prompt::tools_schema(platform);
             v["tool_choice"] = json!("auto");
+            if !extra_tools.is_empty() {
+                if let Some(arr) = v["tools"].as_array_mut() {
+                    arr.extend_from_slice(extra_tools);
+                }
+            }
         }
         v
     }
@@ -232,7 +244,19 @@ impl ChatStream {
         messages: &[ChatMsg],
         platform: Platform,
     ) -> Result<Self, String> {
-        Self::open_inner(provider, model, messages, true, platform)
+        Self::open_with_tools(provider, model, messages, platform, &[])
+    }
+
+    /// Seperti [open], plus tool tambahan dari luar (mis. server MCP).
+    /// `extra_tools` sudah dalam bentuk protokol provider yang aktif.
+    pub fn open_with_tools(
+        provider: &Provider,
+        model: &str,
+        messages: &[ChatMsg],
+        platform: Platform,
+        extra_tools: &[Value],
+    ) -> Result<Self, String> {
+        Self::open_inner(provider, model, messages, true, platform, extra_tools)
     }
 
     /// Seperti [open], tetapi tanpa tool schema. Dipakai untuk peringkasan
@@ -242,7 +266,7 @@ impl ChatStream {
         model: &str,
         messages: &[ChatMsg],
     ) -> Result<Self, String> {
-        Self::open_inner(provider, model, messages, false, Platform::Android)
+        Self::open_inner(provider, model, messages, false, Platform::Android, &[])
     }
 
     fn open_inner(
@@ -251,6 +275,7 @@ impl ChatStream {
         messages: &[ChatMsg],
         allow_tools: bool,
         platform: Platform,
+        extra_tools: &[Value],
     ) -> Result<Self, String> {
         if provider.api_key.trim().is_empty() {
             return Err(format!(
@@ -284,6 +309,8 @@ impl ChatStream {
                 with_tools,
                 include_usage,
                 platform,
+                // Tool MCP hanya dikirim saat provider memang menerima tool.
+                if with_tools { extra_tools } else { &[] },
             );
             let resp = auth_headers(client()?.post(&url).json(&body), provider)
                 .send()
@@ -919,11 +946,34 @@ mod tests {
             ChatMsg::plain("system", "aturan penting"),
             ChatMsg::plain("user", "halo"),
         ];
-        let body = request_body(false, "m", &msgs, false, false, Platform::Android);
+        let body = request_body(false, "m", &msgs, false, false, Platform::Android, &[]);
         let arr = body["messages"].as_array().unwrap();
         assert_eq!(arr[0]["role"], "system");
         assert_eq!(arr[0]["content"], "aturan penting");
         assert_eq!(arr[1]["role"], "user");
+    }
+
+    #[test]
+    fn body_menambahkan_tool_luar() {
+        let msgs = vec![ChatMsg::plain("user", "halo")];
+        let extra = vec![json!({
+            "type": "function",
+            "function": {"name": "mcp__x__y", "parameters": {"type": "object"}}
+        })];
+        let body = request_body(false, "m", &msgs, true, false, Platform::Android, &extra);
+        assert!(body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "mcp__x__y"));
+
+        let extra = vec![json!({"name": "mcp__x__y", "input_schema": {"type": "object"}})];
+        let body = request_body(true, "m", &msgs, true, false, Platform::Android, &extra);
+        assert!(body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "mcp__x__y"));
     }
 
     #[test]
@@ -933,7 +983,7 @@ mod tests {
             ChatMsg::plain("user", "halo"),
             ChatMsg::plain("system", "kartu memori: workspace /data/arka"),
         ];
-        let body = request_body(false, "m", &msgs, false, false, Platform::Android);
+        let body = request_body(false, "m", &msgs, false, false, Platform::Android, &[]);
         let sys = body["messages"][0]["content"].as_str().unwrap();
         assert!(sys.contains("aturan dasar"));
         assert!(sys.contains("kartu memori: workspace /data/arka"));
@@ -946,7 +996,7 @@ mod tests {
             ChatMsg::plain("system", "aturan"),
             ChatMsg::plain("user", "halo"),
         ];
-        let body = request_body(true, "m", &msgs, false, false, Platform::Android);
+        let body = request_body(true, "m", &msgs, false, false, Platform::Android, &[]);
         assert_eq!(body["system"], "aturan");
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     }
