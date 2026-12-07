@@ -329,11 +329,22 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     // dan model kecil tidak kena error konteks.
     let budget = effective_context_budget(&p, &model);
 
+    // Root workspace untuk tool berkas sesi ini. Dihitung sekali di awal
+    // (bukan dibaca ulang tiap tool) supaya perubahan setelan global di
+    // tengah jalan tidak membuat satu sesi berpindah folder di tengah tugas.
+    // Dipakai juga oleh kartu memori agar path yang dilihat model sama
+    // dengan path yang dipakai tool.
+    let tool_root = req.root();
+
     // Kartu memori dibangun dari riwayat LENGKAP, sebelum `memory::prepare`
     // membuang/meringkas pesan. Berisi path workspace + skill persis (juga
     // dipakai walau pengguna mengganti system prompt) dan ringkasan tetap
     // berisi tujuan/keputusan/path yang tidak ikut terkompresi.
-    let memory_card = memory::context_section(&msgs, budget);
+    let memory_card = memory::context_section_for(
+        &msgs,
+        budget,
+        &paths::agent_workspace_display_at(&tool_root),
+    );
     match msgs.iter().position(|m| m.role == "system") {
         // Sub agent sudah punya instruksi khusus di system prompt-nya;
         // kartu ditambahkan supaya ia tetap tahu workspace & skill yang sama.
@@ -372,10 +383,6 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     let mut context_retries = 0usize;
     let platform = platform();
 
-    // Root workspace untuk tool berkas sesi ini. Dibuat sekali di awal
-    // (bukan dibaca ulang tiap tool) supaya perubahan setelan global di
-    // tengah jalan tidak membuat satu sesi berpindah folder di tengah tugas.
-    let tool_root = req.root();
     let _ = std::fs::create_dir_all(&tool_root);
 
     // Tool MCP hanya untuk chat utama. Sub agent tidak boleh menyalakan

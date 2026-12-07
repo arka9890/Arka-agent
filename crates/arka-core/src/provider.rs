@@ -70,7 +70,7 @@ const SEEDS: &[(&str, &str, &str, &str)] = &[
 ];
 
 pub fn seed_if_empty() -> Result<(), String> {
-    db::with(|c| {
+    let seeded = db::with(|c| {
         let count: i64 = c
             .query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -94,7 +94,41 @@ pub fn seed_if_empty() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         }
         Ok(())
-    })
+    });
+    seeded?;
+    // Di luar `db::with` di atas: seed ini membaca & menulis tabel yang sama,
+    // dan lock database tidak boleh dipinjam dua kali.
+    seed_opencode_once()
+}
+
+/// Tambahkan provider OpenCode sekali saja.
+///
+/// Flag di tabel `settings` membuat provider yang dihapus pengguna tidak
+/// muncul lagi setiap start. Base URL-nya endpoint OpenAI-compatible resmi
+/// (`https://opencode.ai/inference/openai/v1`); API key dibuat di
+/// <https://opencode.ai/console>.
+pub fn seed_opencode_once() -> Result<(), String> {
+    if crate::settings::get("opencode_seeded").is_some() {
+        return Ok(());
+    }
+    let sudah = list()?
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case("opencode"));
+    if !sudah {
+        save(Provider {
+            id: String::new(),
+            name: "OpenCode".into(),
+            kind: "openai".into(),
+            base_url: "https://opencode.ai/inference/openai/v1".into(),
+            api_key: String::new(),
+            model: "subq-savant-1.4-free".into(),
+            models: Vec::new(),
+            is_default: false,
+            created_at: 0,
+            key_unreadable: false,
+        })?;
+    }
+    crate::settings::set("opencode_seeded", "1")
 }
 
 fn row_to_provider(r: &rusqlite::Row) -> rusqlite::Result<Provider> {

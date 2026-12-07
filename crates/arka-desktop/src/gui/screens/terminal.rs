@@ -62,18 +62,21 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Urutan mengikuti alur kerja: ketik → lihat output → log agent,
+            // lalu info shell/contoh di bawah (bukan menumpuk di atas kotak
+            // perintah seperti sebelumnya).
             header(ui, state, colors);
-            ui.add_space(theme::SP_MD);
+            ui.add_space(theme::SP_LG);
+            command_box(ui, state, colors);
+            ui.add_space(theme::SP_LG);
+            output_panel(ui, state, colors);
+            ui.add_space(theme::SP_LG);
+            agent_log(ui, state, colors);
+            ui.add_space(theme::SP_LG);
             status_card(ui, state, colors);
             diagnostic_card(ui, state, colors);
-            ui.add_space(theme::SP_MD);
+            ui.add_space(theme::SP_LG);
             hints(ui, state, colors);
-            ui.add_space(theme::SP_MD);
-            command_box(ui, state, colors);
-            ui.add_space(theme::SP_MD);
-            output_panel(ui, state, colors);
-            ui.add_space(theme::SP_MD);
-            agent_log(ui, state, colors);
         });
 }
 
@@ -300,12 +303,15 @@ fn hints(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     );
     let mut pick: Option<&str> = None;
     widgets::clay_card(ui, colors, Some(colors.surface_raised), |ui| {
-        for h in HINTS {
-            if widgets::clay_pill_button(ui, colors, h, colors.accent).clicked() {
-                pick = Some(h);
+        // Satu baris yang membungkus: daftar pendek tidak perlu satu kartu
+        // per baris yang membuat tab terasa panjang.
+        ui.horizontal_wrapped(|ui| {
+            for h in HINTS {
+                if widgets::clay_pill_button(ui, colors, h, colors.accent).clicked() {
+                    pick = Some(h);
+                }
             }
-            ui.add_space(theme::SP_XS);
-        }
+        });
     });
     if let Some(h) = pick {
         state.term.input = h.to_string();

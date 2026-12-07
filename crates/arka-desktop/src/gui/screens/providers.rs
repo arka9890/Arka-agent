@@ -17,6 +17,27 @@ use crate::gui::state::{AppState, ProviderForm};
 use crate::gui::theme::{self, fs, ClayColors};
 use crate::gui::widgets;
 
+/// Halaman resmi tempat API key dibuat untuk base URL tertentu.
+///
+/// Hanya untuk kenyamanan ("login lewat browser"): tidak ada token yang
+/// ditukar diam-diam, pengguna tetap menyalin key dari halaman itu.
+fn key_page_for(url: &str) -> Option<&'static str> {
+    let u = url.to_lowercase();
+    if u.contains("opencode.ai") {
+        Some("https://opencode.ai/console")
+    } else if u.contains("openai.com") {
+        Some("https://platform.openai.com/api-keys")
+    } else if u.contains("anthropic.com") {
+        Some("https://console.anthropic.com/settings/keys")
+    } else if u.contains("mistral.ai") {
+        Some("https://console.mistral.ai/api-keys")
+    } else if u.contains("googleapis.com") {
+        Some("https://aistudio.google.com/app/apikey")
+    } else {
+        None
+    }
+}
+
 /// Aksi yang dijalankan setelah menggambar selesai (menghindari pinjam ganda).
 enum Action {
     None,
@@ -392,6 +413,26 @@ fn form_ui(
             false,
             None,
         );
+        // Preset mengisi field yang biasanya salah ketik (base URL OpenCode).
+        if form.id.is_empty() {
+            ui.horizontal(|ui| {
+                if widgets::clay_pill_button(
+                    ui,
+                    colors,
+                    "Preset: OpenCode",
+                    colors.accent,
+                )
+                .clicked()
+                {
+                    form.name = "OpenCode".into();
+                    form.kind = "openai".into();
+                    form.base_url = "https://opencode.ai/inference/openai/v1".into();
+                    if form.model.trim().is_empty() {
+                        form.model = "subq-savant-1.4-free".into();
+                    }
+                }
+            });
+        }
         ui.add_space(theme::SP_XS);
 
         ui.horizontal(|ui| {
@@ -441,6 +482,33 @@ fn form_ui(
                 None,
             );
         });
+        // Login lewat browser: buka halaman tempat API key dibuat. Tidak ada
+        // OAuth tersembunyi — pengguna menyalin key dari halaman itu.
+        if let Some(url) = key_page_for(&form.resolved_url()) {
+            ui.horizontal(|ui| {
+                if widgets::clay_pill_button(
+                    ui,
+                    colors,
+                    &state.tr(
+                        "Buka halaman API key",
+                        "Open API key page",
+                        "APIキーのページを開く",
+                    ),
+                    colors.accent,
+                )
+                .clicked()
+                {
+                    if let Err(e) = crate::platform::open_url(url) {
+                        form.error = Some(e);
+                    }
+                }
+                ui.label(
+                    RichText::new(url)
+                        .size(fs(ui, 11.0))
+                        .color(colors.muted),
+                );
+            });
+        }
 
         if form.key_unreadable {
             ui.label(

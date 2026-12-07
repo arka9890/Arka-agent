@@ -184,9 +184,18 @@ pub fn workspace_display() -> String {
 /// yang tidak ada di Ubuntu sementara tab File menampilkan isi workspace yang
 /// sama lewat path host.
 pub fn agent_workspace_display() -> String {
+    agent_workspace_display_at(&workspace_current())
+}
+
+/// Sama seperti [`agent_workspace_display`], untuk workspace sesi tertentu.
+///
+/// Di Android setiap workspace sesi di-bind ke `/root/storage` di dalam proot,
+/// jadi yang dilihat agent selalu path itu. Di platform lain agent melihat
+/// path host apa adanya.
+pub fn agent_workspace_display_at(root: &std::path::Path) -> String {
     match platform() {
         Some(Platform::Android) => "/root/storage".to_string(),
-        _ => workspace_display(),
+        _ => root.to_string_lossy().to_string(),
     }
 }
 

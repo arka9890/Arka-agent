@@ -19,46 +19,57 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("Berkas tidak ditemukan: {}", path.display()));
     }
+    shell_open(path.as_os_str())
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+/// Buka URL di browser bawaan (mis. halaman login/API key provider).
+pub fn open_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("Bukan URL http(s): {url}"));
+    }
+    shell_open(std::ffi::OsStr::new(url))
+}
 
-        fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
-            s.encode_wide().chain(std::iter::once(0)).collect()
-        }
+/// Buka target apa pun dengan handler default OS.
+#[cfg(windows)]
+fn shell_open(target: &std::ffi::OsStr) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        let operation = wide(std::ffi::OsStr::new("open"));
-        let file = wide(path.as_os_str());
-        // ShellExecuteW mengembalikan HINSTANCE; nilai <= 32 adalah kode galat.
-        let rc = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                operation.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        } as isize;
-        if rc <= 32 {
-            return Err(format!(
-                "Tidak ada aplikasi yang bisa membuka berkas ini (kode {rc})"
-            ));
-        }
-        return Ok(());
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("xdg-open tidak tersedia: {e}"))
+    let operation = wide(std::ffi::OsStr::new("open"));
+    let file = wide(target);
+    // ShellExecuteW mengembalikan HINSTANCE; nilai <= 32 adalah kode galat.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if rc <= 32 {
+        return Err(format!(
+            "Tidak ada aplikasi yang bisa membuka target ini (kode {rc})"
+        ));
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn shell_open(target: &std::ffi::OsStr) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("xdg-open tidak tersedia: {e}"))
 }
 
 /// Dialog "Impor berkas" bawaan Windows (multi-pilih).

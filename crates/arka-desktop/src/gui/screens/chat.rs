@@ -46,10 +46,21 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     header(ui, state, colors, &mut action);
     ui.add_space(theme::SP_MD);
 
-    messages(ui, state, colors);
+    // Komposer sebagai panel bawah: ruangnya dihitung egui, jadi kotak chat
+    // tidak bisa lagi "ngambang"/terdorong saat panel aktivitas terbuka.
+    // `min_height` menutup kelemahan panel dua-pass: frame pertama egui belum
+    // tahu tinggi isinya, jadi disediakan perkiraan yang cukup sejak awal.
+    let reserve = (120.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
+    egui::TopBottomPanel::bottom("chat-composer")
+        .frame(egui::Frame::new())
+        .min_height(reserve)
+        .max_height(ui.available_height() * 0.7)
+        .show_inside(ui, |ui| {
+            ui.add_space(theme::SP_SM);
+            input_bar(ui, state, colors, &mut action);
+        });
 
-    ui.add_space(theme::SP_SM);
-    input_bar(ui, state, colors, &mut action);
+    messages(ui, state, colors);
 
     match action {
         Action::None => {}
@@ -493,9 +504,8 @@ fn composer_extra_height(ui: &Ui, state: &AppState) -> f32 {
 }
 
 fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
-    // 120 = input card + baris checkbox + jarak; sisanya milik komposer.
-    let footer_h = (120.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
-    let avail = (ui.available_height() - footer_h).max(80.0);
+    // Komposer sudah mengambil ruangnya sebagai panel bawah.
+    let avail = ui.available_height().max(0.0);
     let stick = state.chat.auto_scroll;
 
     egui::ScrollArea::vertical()

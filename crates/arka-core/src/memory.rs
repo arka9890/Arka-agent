@@ -308,8 +308,16 @@ pub fn context_section_with(
 /// riwayat. Disuntikkan ke system prompt setiap request, jadi tidak ikut
 /// hilang saat pesan lama diringkas.
 pub fn context_section(history: &[ChatMsg], budget: usize) -> String {
+    context_section_for(history, budget, &paths::agent_workspace_display())
+}
+
+/// [`context_section`] dengan workspace sesi yang eksplisit.
+///
+/// Model harus diberi tahu folder tempat tool benar-benar berjalan, bukan
+/// workspace global: dua sesi bisa punya folder berbeda.
+pub fn context_section_for(history: &[ChatMsg], budget: usize, workspace: &str) -> String {
     let platform = paths::platform().unwrap_or(Platform::Android);
-    let workspace = paths::agent_workspace_display();
+    let workspace = workspace.to_string();
     let skills_dir = paths::agent_skills_dir_display();
     let config_dir = paths::agent_config_dir_display();
     let installed: Vec<(String, String)> = skill::list()
