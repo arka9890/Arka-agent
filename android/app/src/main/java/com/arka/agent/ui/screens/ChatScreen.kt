@@ -26,9 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -458,65 +456,71 @@ private fun ChatTopBar(
                     )
                 }
                 DropdownMenu(expanded = showModelMenu, onDismissRequest = { onToggleModels() }) {
-                    // Daftar bisa panjang (OpenRouter ratusan model), jadi
-                    // dibatasi tingginya dan tetap bisa digulir.
-                    Column(
-                        Modifier
-                            .heightIn(max = 320.dp)
-                            .verticalScroll(rememberScrollState()),
+                    // Daftar bisa panjang (OpenRouter ratusan model): pakai
+                    // LazyColumn supaya hanya item yang terlihat di-compose.
+                    // Column biasa + verticalScroll mem-compose seluruh daftar
+                    // sekaligus dan bikin UI freeze/crash.
+                    LazyColumn(
+                        Modifier.heightIn(max = 320.dp),
                     ) {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            OutlinedTextField(
-                                value = modelQuery,
-                                onValueChange = onModelQuery,
-                                placeholder = {
-                                    Text(tr("Cari model…", "Search models…", "モデルを検索…"))
-                                },
-                                singleLine = true,
-                                textStyle = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(onClick = onRefreshModels, enabled = !refreshingModels) {
-                                Icon(
-                                    Icons.Outlined.Refresh,
-                                    tr("Cek model dari server", "Refresh models", "モデルを再取得"),
-                                    tint = clay.accent,
+                        item {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = modelQuery,
+                                    onValueChange = onModelQuery,
+                                    placeholder = {
+                                        Text(tr("Cari model…", "Search models…", "モデルを検索…"))
+                                    },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.weight(1f),
                                 )
+                                IconButton(onClick = onRefreshModels, enabled = !refreshingModels) {
+                                    Icon(
+                                        Icons.Outlined.Refresh,
+                                        tr("Cek model dari server", "Refresh models", "モデルを再取得"),
+                                        tint = clay.accent,
+                                    )
+                                }
                             }
                         }
                         if (models.isEmpty()) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (modelQuery.isBlank()) {
-                                            tr("Belum ada model", "No models yet", "モデルがありません")
-                                        } else {
-                                            tr("Tidak ada model cocok", "No matching models", "一致するモデルがありません")
-                                        },
-                                    )
-                                },
-                                onClick = { onToggleModels() },
-                            )
+                            item {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (modelQuery.isBlank()) {
+                                                tr("Belum ada model", "No models yet", "モデルがありません")
+                                            } else {
+                                                tr("Tidak ada model cocok", "No matching models", "一致するモデルがありません")
+                                            },
+                                        )
+                                    },
+                                    onClick = { onToggleModels() },
+                                )
+                            }
                         }
-                        models.forEach { m ->
+                        items(models) { m ->
                             DropdownMenuItem(
                                 text = { Text(m, maxLines = 1) },
                                 onClick = { onSelectModel(m) },
                             )
                         }
-                        DropdownMenuItem(
-                            text = {
-                                Text(tr(
-                                    "Ketik nama model…", "Type a model name…", "モデル名を入力…",
-                                ))
-                            },
-                            onClick = { onManualModel() },
-                        )
+                        item {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(tr(
+                                        "Ketik nama model…", "Type a model name…", "モデル名を入力…",
+                                    ))
+                                },
+                                onClick = { onManualModel() },
+                            )
+                        }
                     }
                 }
             }
