@@ -398,6 +398,74 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
+            SettingCard(tr("MCP", "MCP", "MCP")) {
+                // Server MCP disimpan sebagai JSON array di tabel settings yang
+                // sama dengan versi Windows (`mcp_servers`), jadi formatnya
+                // persis sama: name, command, args, env, enabled.
+                val saved = settings["mcp_servers"].orEmpty()
+                var mcpText by remember(saved) {
+                    mutableStateOf(saved.ifBlank { "[]" })
+                }
+                var mcpError by remember(saved) { mutableStateOf<String?>(null) }
+                Text(
+                    tr(
+                        "Server MCP dijalankan saat chat dimulai dan tool-nya ikut tersedia untuk model.",
+                        "MCP servers are started when a chat begins and their tools are offered to the model.",
+                        "MCP サーバーはチャット開始時に起動され、そのツールがモデルに提供されます。",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = clay.muted,
+                )
+                Spacer(Modifier.height(Space.sm))
+                OutlinedTextField(
+                    value = mcpText,
+                    onValueChange = {
+                        mcpText = it
+                        mcpError = null
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp),
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    placeholder = {
+                        Text(
+                            """[{"name":"rustudio","command":"rustudio","args":["mcp"],"enabled":true}]"""
+                        )
+                    },
+                )
+                Spacer(Modifier.height(Space.xs))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = {
+                        val err = validateMcpServers(mcpText)
+                        if (err != null) {
+                            mcpError = err
+                        } else {
+                            vm.updateSetting("mcp_servers", mcpText.trim().ifBlank { "[]" })
+                        }
+                    }) { Text(tr("Simpan MCP", "Save MCP", "MCPを保存")) }
+                    TextButton(onClick = {
+                        mcpText = MCP_RUSTUDIO_EXAMPLE
+                        mcpError = null
+                    }) { Text(tr("Contoh rustudio", "rustudio example", "rustudio の例")) }
+                }
+                mcpError?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Text(
+                    tr(
+                        "Berlaku untuk chat berikutnya. Server stdio dijalankan sebagai proses aplikasi (bukan lewat proot).",
+                        "Applies to the next chat. stdio servers run as app processes (not through proot).",
+                        "次のチャットから適用されます。stdio サーバーはアプリのプロセスとして起動します（proot 経由ではありません）。",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = clay.muted,
+                )
+            }
+        }
+
+        item {
             SettingCard(tr("Baterai & latar belakang", "Battery & background", "バッテリーとバックグラウンド")) {
                 // Status di-refresh tiap kali tab dibuka kembali dari dialog
                 // sistem, supaya tombol tidak menampilkan status lama.
@@ -790,6 +858,30 @@ private fun readStats(context: Context): SystemStats {
 }
 
 @Composable
+/** Contoh konfigurasi MCP untuk rustudio (tombol di Setelan). */
+private const val MCP_RUSTUDIO_EXAMPLE =
+    """[{"name":"rustudio","command":"rustudio","args":["mcp"],"enabled":true}]"""
+
+/**
+ * Validasi JSON server MCP sebelum disimpan.
+ *
+ * `null` = sah. Rust juga memvalidasi saat dipakai, tapi pesan di sini
+ * muncul langsung saat tombol ditekan, bukan diam-diam jatuh ke daftar kosong.
+ */
+private fun validateMcpServers(text: String): String? {
+    val raw = text.trim().ifBlank { "[]" }
+    val arr = try {
+        org.json.JSONArray(raw)
+    } catch (e: Exception) {
+        return "JSON tidak valid: ${e.message}"
+    }
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: return "Item ${i + 1} harus berupa objek"
+        if (o.optString("command").isBlank()) return "Item ${i + 1}: command wajib diisi"
+    }
+    return null
+}
+
 private fun SettingCard(title: String, content: @Composable () -> Unit) {
     ClayCard(Modifier.fillMaxWidth()) {
         Text(title, style = MaterialTheme.typography.titleSmall, color = clay.accent)
