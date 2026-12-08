@@ -857,7 +857,6 @@ private fun readStats(context: Context): SystemStats {
     )
 }
 
-@Composable
 /** Contoh konfigurasi MCP untuk rustudio (tombol di Setelan). */
 private const val MCP_RUSTUDIO_EXAMPLE =
     """[{"name":"rustudio","command":"rustudio","args":["mcp"],"enabled":true}]"""
@@ -882,6 +881,7 @@ private fun validateMcpServers(text: String): String? {
     return null
 }
 
+@Composable
 private fun SettingCard(title: String, content: @Composable () -> Unit) {
     ClayCard(Modifier.fillMaxWidth()) {
         Text(title, style = MaterialTheme.typography.titleSmall, color = clay.accent)
