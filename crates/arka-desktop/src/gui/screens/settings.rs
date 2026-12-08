@@ -154,10 +154,8 @@ fn mcp(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
 // ── Tampilan ──────────────────────────────────────────────────────────────
 
 fn tampilan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
-    ui.label(egui::RichText::new("🎨").size(fs(ui, 18.0)));
-        ui.label(egui::RichText::new("🎨 Tampilan").size(fs(ui, 18.0)).strong());
+    ui.label(egui::RichText::new("🎨 Tampilan").size(fs(ui, 18.0)).strong());
     widgets::clay_card(ui, colors, None, |ui| {
-        ui.label(egui::RichText::new("🎨").size(fs(ui, 14.0)));
         ui.horizontal(|ui| { ui.label(egui::RichText::new("🎨").size(fs(ui, 14.0))); label(ui, lang, "Tema", "Theme", "テーマ"); });
         choice_row(
             ui,
@@ -177,7 +175,6 @@ fn tampilan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) 
         );
 
         ui.add_space(theme::SP_MD);
-        ui.label(egui::RichText::new("🔤").size(fs(ui, 14.0)));
         ui.horizontal(|ui| { ui.label(egui::RichText::new("🔤").size(fs(ui, 14.0))); label(ui, lang, "Ukuran teks", "Text size", "文字サイズ"); });
         choice_row(
             ui,
@@ -200,7 +197,6 @@ fn tampilan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) 
         );
 
         ui.add_space(theme::SP_MD);
-        ui.label(egui::RichText::new("🌐").size(fs(ui, 14.0)));
         ui.horizontal(|ui| { ui.label(egui::RichText::new("🌐").size(fs(ui, 14.0))); label(ui, lang, "Bahasa", "Language", "言語"); });
         choice_row(
             ui,
@@ -316,6 +312,7 @@ fn pemberitahuan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayCol
             "Muncul hanya bila jendela tidak sedang fokus.",
             "Only shown when the window is not focused.",
             "ウィンドウにフォーカスがない時のみ表示します。",
+            "",
         );
         toggle(
             ui,
@@ -328,6 +325,7 @@ fn pemberitahuan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayCol
             "Tombol X menyembunyikan jendela ke tray, aplikasi tetap hidup.",
             "The X button hides the window to the tray; the app keeps running.",
             "× ボタンでトレイに隠し、アプリは実行を続けます。",
+            "",
         );
         toggle(
             ui,
@@ -337,6 +335,7 @@ fn pemberitahuan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayCol
             "Gulir otomatis ke pesan terbaru",
             "Auto-scroll to the latest message",
             "最新メッセージへ自動スクロール",
+            "",
             "",
             "",
             "",
@@ -383,8 +382,7 @@ fn toggle(
 
 fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
     ui.add_space(theme::SP_MD);
-    ui.label(egui::RichText::new("🤖").size(fs(ui, 18.0)));
-        ui.label(egui::RichText::new("🤖 Agent").size(fs(ui, 18.0)).strong());
+    ui.label(egui::RichText::new("🤖 Agent").size(fs(ui, 18.0)).strong());
     // Bandingkan terhadap snapshot **saat terakhir disimpan** (`prefs_saved`),
     // bukan clone yang diambil di frame yang sama — clone lalu dibandingkan
     // dengan dirinya sendiri selalu sama, jadi label "belum simpan" tidak
@@ -401,6 +399,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "ツール実行回数の上限",
             &mut state.prefs.max_tool_rounds,
             NumSpec::ROUNDS,
+            "",
         );
         num(
             ui,
@@ -411,6 +410,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "コンテキスト上限 (トークン)",
             &mut state.prefs.context_budget,
             NumSpec::CONTEXT,
+            "",
         );
         num(
             ui,
@@ -421,6 +421,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "ツール出力上限 (文字)",
             &mut state.prefs.tool_output_chars,
             NumSpec::OUTPUT,
+            "",
         );
         num(
             ui,
@@ -431,6 +432,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "応答タイムアウト (秒)",
             &mut state.prefs.chat_timeout_secs,
             NumSpec::TIMEOUT,
+            "",
         );
         num(
             ui,
@@ -441,6 +443,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "コマンドのタイムアウト (秒)",
             &mut state.prefs.tool_timeout_secs,
             NumSpec::TOOL_TIMEOUT,
+            "",
         );
 
         ui.add_space(theme::SP_MD);
@@ -452,6 +455,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "Ringkas riwayat otomatis",
             "Auto-summarize history",
             "履歴を自動要約",
+            "",
             "",
             "",
             "",
@@ -708,8 +712,7 @@ fn workspace(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors)
 
 fn lingkungan(ui: &mut Ui, state: &AppState, lang: Lang, colors: &ClayColors) {
     ui.add_space(theme::SP_MD);
-    ui.label(egui::RichText::new("💻").size(fs(ui, 18.0)));
-        ui.label(egui::RichText::new("💻 Lingkungan").size(fs(ui, 18.0)).strong());
+    ui.label(egui::RichText::new("💻 Lingkungan").size(fs(ui, 18.0)).strong());
     widgets::clay_card(ui, colors, Some(colors.surface_raised), |ui| {
         widgets::kv(
             ui,
@@ -778,8 +781,7 @@ fn disk_text(lang: Lang, i: &SysInfo) -> String {
 
 fn tentang(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
     ui.add_space(theme::SP_MD);
-    ui.label(egui::RichText::new("ℹ️").size(fs(ui, 18.0)));
-        ui.label(egui::RichText::new("ℹ️ Tentang").size(fs(ui, 18.0)).strong());
+    ui.label(egui::RichText::new("ℹ️ Tentang").size(fs(ui, 18.0)).strong());
     widgets::clay_card(ui, colors, None, |ui| {
         let resp = ui.add_sized(
             [220.0 * theme::scale_of(ui.ctx()), 34.0],

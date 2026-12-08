@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -464,7 +465,7 @@ fun SettingsScreen(vm: MainViewModel) {
         item {
             SettingCard(tr("Workspace", "Workspace", "ワークスペース")) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Path, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(Space.sm))
                 InfoRow(tr("Path di aplikasi", "App path", "アプリ内パス"), "/root/storage")
                 }
