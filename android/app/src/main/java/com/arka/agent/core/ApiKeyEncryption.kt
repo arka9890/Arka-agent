@@ -42,9 +42,13 @@ object ApiKeyEncryption {
     private fun getMasterKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         if (!keyStore.containsAlias(KEY_ALIAS)) {
+            // StrongBox baru ada sejak API 28; memanggilnya di perangkat lama
+            // melempar NoSuchMethodError (Error, bukan Exception), jadi
+            // pengecekan versi wajib sebelum try/catch.
             try {
-                generateKey(strongBox = true)
-            } catch (_: Exception) {
+                generateKey(strongBox = android.os.Build.VERSION.SDK_INT >= 28)
+            } catch (_: Throwable) {
+                // Perangkat punya API-nya tapi tidak punya StrongBox.
                 generateKey(strongBox = false)
             }
         }
