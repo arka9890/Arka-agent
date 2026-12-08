@@ -24,6 +24,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.Icon
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -53,6 +56,30 @@ import com.arka.agent.ui.theme.clay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+
+@Composable
+private fun SettingRowWithIcon(
+    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    content: @Composable () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.padding(end = Space.sm),
+                tint = MaterialTheme.colorScheme.primary
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            content()
+        }
+    }
+}
 
 /** Tab Settings: tema, bahasa, font, workspace, statistik, tentang. */
 @Composable
@@ -161,7 +188,11 @@ fun SettingsScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Build, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(Space.sm))
                         Text(tr("Batas putaran tool", "Max tool rounds", "ツール呼び出しの上限"), style = MaterialTheme.typography.bodyMedium)
+                        }
                         Text(
                             tr(
                                 "Jumlah maksimal perintah yang dijalankan model dalam satu balasan (1–2000).",
@@ -238,7 +269,11 @@ fun SettingsScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.DataUsage, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(Space.sm))
                         Text(tr("Batas konteks", "Context budget", "コンテキスト上限"), style = MaterialTheme.typography.bodyMedium)
+                        }
                         Text(
                             tr(
                                 "Perkiraan token yang dikirim per request (4.000–128.000). Dipakai saat otomatis mati atau angka ini diubah.",
@@ -262,7 +297,11 @@ fun SettingsScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.TextSnippet, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(Space.sm))
                         Text(tr("Batas output tool", "Tool output limit", "ツール出力の上限"), style = MaterialTheme.typography.bodyMedium)
+                        }
                         Text(
                             tr(
                                 "Karakter output perintah yang disimpan di konteks (1.000–20.000).",
@@ -286,7 +325,11 @@ fun SettingsScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Timer, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(Space.sm))
                         Text(tr("Batas waktu chat", "Chat timeout", "チャットのタイムアウト"), style = MaterialTheme.typography.bodyMedium)
+                        }
                         Text(
                             tr(
                                 "Maksimal durasi satu balasan (60–7200 detik, default 900). Cegah chat berjalan terlalu lama.",
@@ -311,7 +354,11 @@ fun SettingsScreen(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(Space.sm))
                         Text(tr("System prompt", "System prompt", "システムプロンプト"), style = MaterialTheme.typography.bodyMedium)
+                        }
                         Text(
                             if (customPrompt.isBlank()) {
                                 tr("Memakai prompt bawaan Arka Agent.", "Using the built-in Arka Agent prompt.", "Arka Agentの標準プロンプトを使用中。")
@@ -404,7 +451,11 @@ fun SettingsScreen(vm: MainViewModel) {
                     TextButton(onClick = {
                         runCatching { context.startActivity(BatteryOptimization.appDetailsIntent(context)) }
                     }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(Space.sm))
                         Text(tr("Info aplikasi", "App info", "アプリ情報"))
+                        }
                     }
                 }
             }
@@ -412,8 +463,16 @@ fun SettingsScreen(vm: MainViewModel) {
 
         item {
             SettingCard(tr("Workspace", "Workspace", "ワークスペース")) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Path, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(Space.sm))
                 InfoRow(tr("Path di aplikasi", "App path", "アプリ内パス"), "/root/storage")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Storage, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(Space.sm))
                 InfoRow(tr("Ukuran workspace", "Workspace size", "ワークスペースのサイズ"), humanSize(workspaceBytes))
+                }
                 InfoRow("Rootfs Ubuntu", humanSize(distro.sizeBytes))
                 InfoRow(
                     tr("Status Ubuntu", "Ubuntu status", "Ubuntuの状態"),
@@ -455,8 +514,16 @@ fun SettingsScreen(vm: MainViewModel) {
         item {
             SettingCard(tr("Sistem", "System", "システム")) {
                 stats?.let { s ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Memory, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(Space.sm))
                     InfoRow(tr("RAM aplikasi", "App RAM", "アプリRAM"), "${s.appRamMb} MB")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.SdStorage, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(Space.sm))
                     InfoRow(tr("Storage bebas", "Free storage", "空きストレージ"), humanSize(s.freeStorageBytes))
+                    }
                     InfoRow("CPU", s.cpuAbi)
                     InfoRow("Android", "API ${Build.VERSION.SDK_INT}")
                 } ?: Text(tr("Memuat…", "Loading…", "読み込み中…"), style = MaterialTheme.typography.labelSmall, color = clay.muted)
