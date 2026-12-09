@@ -1137,6 +1137,66 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuDisable<'local>(
     })
 }
 
+/// Pustaka GL vendor yang menandakan GPU mana yang dipakai perangkat.
+const VENDOR_GL_LIBS: &[&str] = &[
+    "/vendor/lib64/egl/libGLES_mali.so",
+    "/vendor/lib64/libGLESv2_mali.so",
+    "/vendor/lib64/egl/libGLESv2_adreno.so",
+    "/vendor/lib64/egl/libEGL_adreno.so",
+    "/vendor/lib64/egl/libEGL.so",
+    "/system/lib64/libEGL.so",
+    "/system/lib64/libvulkan.so",
+];
+
+/// Kesimpulan probe GPU. Dipisah dari `gpuProbeText` supaya bisa diuji di CI
+/// (Linux) tanpa Android.
+#[derive(Debug, PartialEq, Eq)]
+enum GpuVerdict {
+    /// Aplikasi tidak melihat /dev/dri sama sekali.
+    NoDri,
+    /// Hanya `cardN`, tanpa `renderD*`. Mesa butuh render node.
+    NoRenderNode,
+    /// `renderD*` ada tapi aplikasi tidak boleh membukanya.
+    RenderNodeLocked,
+    /// `renderD*` ada dan bisa dibuka: Mesa bisa memakai GPU langsung.
+    RenderNodeOk,
+}
+
+fn gpu_verdict(dri_present: bool, render_nodes: usize, render_openable: bool) -> GpuVerdict {
+    if !dri_present {
+        GpuVerdict::NoDri
+    } else if render_nodes == 0 {
+        GpuVerdict::NoRenderNode
+    } else if !render_openable {
+        GpuVerdict::RenderNodeLocked
+    } else {
+        GpuVerdict::RenderNodeOk
+    }
+}
+
+fn gpu_verdict_text(v: &GpuVerdict) -> &'static str {
+    match v {
+        GpuVerdict::NoDri => {
+            "KESIMPULAN: aplikasi tidak melihat /dev/dri. Akselerasi GPU langsung \
+             tidak mungkin; satu-satunya jalur adalah VirGL (server render di host \
+             + socket /tmp/.virgl_test).\n"
+        }
+        GpuVerdict::NoRenderNode => {
+            "KESIMPULAN: hanya cardN, TIDAK ada renderD*. Mesa (panfrost/lima/kgsl) \
+             butuh render node; /dev/mali0 adalah driver kbase proprietary yang \
+             tidak dipakai Mesa. Akselerasi langsung tidak mungkin — pakai VirGL.\n"
+        }
+        GpuVerdict::RenderNodeLocked => {
+            "KESIMPULAN: renderD* ada tapi aplikasi tidak boleh membukanya (izin/SELinux). \
+             Bandingkan gid node dengan grup aplikasi sebelum menyalahkan driver.\n"
+        }
+        GpuVerdict::RenderNodeOk => {
+            "KESIMPULAN: renderD* ada dan bisa dibuka. Mesa berpotensi memakai GPU \
+             langsung; uji dengan glxinfo/eglinfo sebelum mengaktifkan VirGL.\n"
+        }
+    }
+}
+
 /// Periksa apakah perangkat mengekspos GPU ke aplikasi dan apakah proot
 /// melihat perangkat yang sama. Hasilnya teks siap baca di UI.
 #[no_mangle]
@@ -1145,18 +1205,60 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuProbeText<'local>(
     _class: JClass<'local>,
 ) -> JString<'local> {
     json_result(&mut env, || {
-        fn entries(path: &str) -> Vec<String> {
-            std::fs::read_dir(path)
-                .ok()
-                .map(|rd| {
-                    rd.filter_map(|e| {
-                        e.ok()
-                            .map(|x| x.file_name().to_string_lossy().to_string())
-                    })
-                    .collect()
-                })
-                .unwrap_or_default()
+        /// Hasil pembacaan folder. Android membatasi /sys, jadi "tidak bisa
+        /// dibaca" HARUS dibedakan dari "tidak ada" — dulu keduanya dilaporkan
+        /// sebagai "TIDAK ADA" sehingga probe berbohong.
+        enum DirListing {
+            Missing,
+            Denied(String),
+            Found(Vec<String>),
         }
+
+        impl DirListing {
+            fn names(&self) -> &[String] {
+                match self {
+                    DirListing::Found(v) => v,
+                    _ => &[],
+                }
+            }
+
+            fn describe(&self) -> String {
+                match self {
+                    DirListing::Missing => "TIDAK ADA".to_string(),
+                    DirListing::Denied(e) => format!("ADA (tidak bisa dibaca: {e})"),
+                    DirListing::Found(v) if v.is_empty() => "ADA (kosong)".to_string(),
+                    DirListing::Found(v) => v.join(", "),
+                }
+            }
+        }
+
+        fn entries(path: &str) -> DirListing {
+            match std::fs::read_dir(path) {
+                Ok(rd) => {
+                    let mut v: Vec<String> = rd
+                        .filter_map(|e| e.ok())
+                        .map(|x| x.file_name().to_string_lossy().to_string())
+                        .collect();
+                    v.sort();
+                    DirListing::Found(v)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirListing::Missing,
+                Err(e) => DirListing::Denied(e.to_string()),
+            }
+        }
+
+        /// Node DRM yang benar-benar bisa dibuka aplikasi. `exists()` saja tidak
+        /// cukup: /dev/dri/card0 sering ada tapi ditolak SELinux/izin grup.
+        fn bisa_dibuka(path: &str) -> bool {
+            use std::fs::OpenOptions;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .is_ok()
+                || OpenOptions::new().read(true).open(path).is_ok()
+        }
+
         fn prop(key: &str) -> String {
             std::process::Command::new("getprop")
                 .arg(key)
@@ -1170,34 +1272,55 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuProbeText<'local>(
 
         let dri = entries("/dev/dri");
         let drm = entries("/sys/class/drm");
+        let dri_present = !matches!(dri, DirListing::Missing);
+        let dri_names = dri.names().to_vec();
+        let render_nodes: Vec<String> = dri_names
+            .iter()
+            .filter(|n| n.starts_with("renderD"))
+            .cloned()
+            .collect();
+        let render_openable = render_nodes
+            .iter()
+            .any(|n| bisa_dibuka(&format!("/dev/dri/{n}")));
+
         let mut out = String::new();
         out.push_str("=== PERANGKAT ANDROID ===\n");
         out.push_str(&format!("Model      : {}\n", prop("ro.product.model")));
         out.push_str(&format!("Chipset    : {}\n", prop("ro.board.platform")));
         out.push_str(&format!("Hardware   : {}\n", prop("ro.hardware")));
         out.push_str(&format!("Android    : {}\n", prop("ro.build.version.release")));
+        out.push_str(&format!("/dev/dri   : {}\n", dri.describe()));
+        out.push_str(&format!("/sys/class/drm : {}\n", drm.describe()));
         out.push_str(&format!(
-            "/dev/dri   : {}\n",
-            if dri.is_empty() { "TIDAK ADA".to_string() } else { dri.join(", ") }
-        ));
-        out.push_str(&format!(
-            "/sys/class/drm : {}\n",
-            if drm.is_empty() { "TIDAK ADA".to_string() } else { drm.join(", ") }
+            "renderD*   : {}\n",
+            if render_nodes.is_empty() {
+                "TIDAK ADA (Mesa tidak bisa memakai GPU langsung)".to_string()
+            } else {
+                format!(
+                    "{} (bisa dibuka: {render_openable})",
+                    render_nodes.join(", ")
+                )
+            }
         ));
         for dev in ["/dev/kgsl-3d0", "/dev/mali0", "/dev/nvidia0"] {
-            out.push_str(&format!("{dev:<15}: {}\n", std::path::Path::new(dev).exists()));
+            let ada = std::path::Path::new(dev).exists();
+            out.push_str(&format!(
+                "{dev:<15}: {ada} (bisa dibuka: {})\n",
+                ada && bisa_dibuka(dev)
+            ));
         }
-        for lib in [
-            "/system/lib64/libEGL.so",
-            "/system/lib64/libGLESv2.so",
-            "/system/lib64/libvulkan.so",
-        ] {
-            out.push_str(&format!("{lib:<32}: {}\n", std::path::Path::new(lib).exists()));
+        out.push_str("Pustaka GL vendor:\n");
+        for lib in VENDOR_GL_LIBS {
+            out.push_str(&format!(
+                "  {lib:<46}: {}\n",
+                std::path::Path::new(lib).exists()
+            ));
         }
 
         out.push_str("\n=== DALAM UBUNTU (proot) ===\n");
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let cmd = "echo '/dev/dri:'; ls -l /dev/dri 2>&1 | head -20; \
+                   echo 'renderD:'; ls /dev/dri/renderD* 2>&1 | head -5; \
                    echo 'glxinfo:'; command -v glxinfo 2>/dev/null || echo '(tidak ada)'; \
                    echo 'mesa/GL:'; dpkg -l 2>/dev/null | grep -iE 'mesa|libgl1' | head -10 || true";
         let (code, guest) = proot_manager::run_capture(
@@ -1209,18 +1332,27 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuProbeText<'local>(
         .unwrap_or((-1, "Gagal menjalankan pemeriksaan di Ubuntu".to_string()));
         out.push_str(&guest);
         out.push_str(&format!("\n(exit {code})\n"));
-        if dri.is_empty() {
-            out.push_str(
-                "\nKESIMPULAN: perangkat tidak mengekspos /dev/dri ke aplikasi. \
-                 Akselerasi GPU lewat proot tidak memungkinkan; VirGL pun butuh \
-                 dukungan EGL/DRM dari perangkat.\n",
-            );
-        } else {
-            out.push_str(
-                "\nKESIMPULAN: /dev/dri tersedia. VirGL/Mesa berpotensi dipakai, \
-                 tapi perlu biner virglrenderer khusus Android dan belum teruji.\n",
-            );
+
+        out.push_str("\n=== VIRGL (host) ===\n");
+        match paths::data_dir() {
+            Ok(dir) => {
+                let sock = dir.join("virgl").join("tmp").join(".virgl_test");
+                out.push_str(&format!(
+                    "socket {}: {}\n",
+                    sock.display(),
+                    if sock.exists() { "ada" } else { "belum ada" }
+                ));
+            }
+            Err(e) => out.push_str(&format!("folder data: gagal ({e})\n")),
         }
+        out.push_str(&format!("server aktif: {}\n", proot_manager::gpu_active()));
+
+        out.push('\n');
+        out.push_str(gpu_verdict_text(&gpu_verdict(
+            dri_present,
+            render_nodes.len(),
+            render_openable,
+        )));
         Ok(out)
     })
 }
@@ -1294,6 +1426,46 @@ mod tests {
         // Tidak menginisialisasi apa pun (butuh Android); hanya memastikan
         // tipe trait terlihat dari crate ini.
         let _: fn() -> Result<&'static dyn arka_core::Shell, String> = arka_core::shell::active;
+    }
+
+    use super::{gpu_verdict, gpu_verdict_text, GpuVerdict};
+
+    #[test]
+    fn verdict_tanpa_dri() {
+        assert_eq!(gpu_verdict(false, 0, false), GpuVerdict::NoDri);
+    }
+
+    #[test]
+    fn verdict_hanya_card_tanpa_render_node() {
+        // Kasus device Mali: /dev/dri/card0 ada, renderD* tidak ada.
+        assert_eq!(gpu_verdict(true, 0, false), GpuVerdict::NoRenderNode);
+    }
+
+    #[test]
+    fn verdict_render_node_terkunci_izin() {
+        assert_eq!(gpu_verdict(true, 1, false), GpuVerdict::RenderNodeLocked);
+    }
+
+    #[test]
+    fn verdict_render_node_siap_pakai() {
+        assert_eq!(gpu_verdict(true, 1, true), GpuVerdict::RenderNodeOk);
+    }
+
+    #[test]
+    fn setiap_kesimpulan_punya_teks() {
+        for v in [
+            GpuVerdict::NoDri,
+            GpuVerdict::NoRenderNode,
+            GpuVerdict::RenderNodeLocked,
+            GpuVerdict::RenderNodeOk,
+        ] {
+            let teks = gpu_verdict_text(&v);
+            assert!(
+                teks.starts_with("KESIMPULAN:"),
+                "teks {v:?} tidak diawali KESIMPULAN"
+            );
+            assert!(teks.ends_with('\n'), "teks {v:?} tidak diakhiri newline");
+        }
     }
 }
 
