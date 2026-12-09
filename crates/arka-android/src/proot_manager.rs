@@ -548,6 +548,10 @@ fn proot_argv_in(
         argv.push("LIBGL_ALWAYS_SOFTWARE=1".into());
         if gpu_active() {
             argv.push("GALLIUM_DRIVER=virpipe".into());
+            // Loader EGL/GLX (dipakai ANGLE di Chromium, eglinfo, dll.) membaca
+            // variabel ini, bukan GALLIUM_DRIVER saja — tanpa ini renderer
+            // bisa jatuh ke llvmpipe walau virpipe sudah dipilih.
+            argv.push("MESA_LOADER_DRIVER_OVERRIDE=virpipe".into());
             argv.push("MESA_GLES_VERSION_OVERRIDE=3.1".into());
             argv.push("VTEST_SOCKET_NAME=/tmp/.virgl_test".into());
         }
@@ -843,8 +847,9 @@ pub fn diagnostic() -> Result<String, String> {
     let (code, out) = run_capture(
         "cat /etc/os-release | head -2; uname -m; python3 --version 2>&1; git --version 2>&1; \
          ls -a /root/storage | head; \
-         echo '--- GL ---'; echo \"GALLIUM_DRIVER=$GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE=$LIBGL_ALWAYS_SOFTWARE\"; \
-         timeout 10 glxinfo -B 2>&1 | grep -iE 'renderer|opengl version|direct rendering' | head -5; true",
+         echo '--- GL ---'; echo \"GALLIUM_DRIVER=$GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE=$MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE=$LIBGL_ALWAYS_SOFTWARE\"; \
+         timeout 10 glxinfo -B 2>&1 | grep -iE 'renderer|opengl version|direct rendering' | head -5; \
+         EGL_PLATFORM=surfaceless timeout 10 eglinfo -B 2>&1 | grep -iE 'renderer|egl version|device' | head -5; true",
         &cancel,
         &mut |_| {},
         None,
