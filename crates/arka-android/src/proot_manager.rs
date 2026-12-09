@@ -472,7 +472,9 @@ fn proot_env(tmp: &Path) -> Result<Vec<(String, String)>, String> {
 
 /// Rangkaian argumen proot untuk menjalankan [command] di dalam Ubuntu.
 fn proot_argv(command: &str, tmp: &Path) -> Result<Vec<String>, String> {
-    proot_argv_in(command, tmp, None)
+    // Jalur daemon (Xvnc/window manager): jangan paksa driver render, supaya
+    // desktop tidak hitam saat server VirGL belum siap.
+    proot_argv_in(command, tmp, None, false)
 }
 
 /// Sama seperti [`proot_argv`], tetapi folder kerja bisa ditentukan.
@@ -485,6 +487,7 @@ fn proot_argv_in(
     command: &str,
     tmp: &Path,
     workspace: Option<&Path>,
+    render_env: bool,
 ) -> Result<Vec<String>, String> {
     let proot = ctx::proot_binary()?.ok_or("Binary proot tidak ada di APK ini")?;
     if !is_installed() {
@@ -536,6 +539,19 @@ fn proot_argv_in(
     // Jangan paksa virpipe ke SEMUA proses: Xvnc/window manager harus tetap
     // render dengan software supaya desktop tidak hitam kalau server VirGL
     // belum siap. Virpipe hanya dipasang ke sesi yang sudah diverifikasi.
+    if render_env {
+        // Perintah terminal/agent yang me-render (glxinfo, browser, aplikasi
+        // wgpu) harus langsung bisa membaca GL tanpa export manual:
+        // - VirGL aktif  -> virpipe lewat socket host, sama seperti desktop.
+        // - VirGL mati   -> llvmpipe software yang eksplisit, jadi deteksi
+        //   (`glxinfo -B`, EGL) konsisten dan tidak gagal membuka /dev/dri.
+        argv.push("LIBGL_ALWAYS_SOFTWARE=1".into());
+        if gpu_active() {
+            argv.push("GALLIUM_DRIVER=virpipe".into());
+            argv.push("MESA_GLES_VERSION_OVERRIDE=3.1".into());
+            argv.push("VTEST_SOCKET_NAME=/tmp/.virgl_test".into());
+        }
+    }
     argv.push("/bin/bash".into());
     argv.push("-lc".into());
     argv.push(command.to_string());
@@ -547,7 +563,8 @@ fn spawn_proot_in(
     tmp: &Path,
     workspace: Option<&Path>,
 ) -> Result<std::process::Child, String> {
-    let argv = proot_argv_in(command, tmp, workspace)?;
+    // Jalur perintah (terminal/agent/diagnostik): env render otomatis.
+    let argv = proot_argv_in(command, tmp, workspace, true)?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     for (k, v) in proot_env(tmp)? {
@@ -825,7 +842,9 @@ pub fn diagnostic() -> Result<String, String> {
     let cancel = AtomicBool::new(false);
     let (code, out) = run_capture(
         "cat /etc/os-release | head -2; uname -m; python3 --version 2>&1; git --version 2>&1; \
-         ls -a /root/storage | head",
+         ls -a /root/storage | head; \
+         echo '--- GL ---'; echo \"GALLIUM_DRIVER=$GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE=$LIBGL_ALWAYS_SOFTWARE\"; \
+         timeout 10 glxinfo -B 2>&1 | grep -iE 'renderer|opengl version|direct rendering' | head -5; true",
         &cancel,
         &mut |_| {},
         None,

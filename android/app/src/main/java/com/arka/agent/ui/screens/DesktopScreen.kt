@@ -81,6 +81,12 @@ fun DesktopScreen(
     val gpuStatus by vm.gpuStatus.collectAsState()
     val gpuAccel = settings["gpu_accel"] == "true"
     var typed by remember { mutableStateOf("") }
+    var showWeb by remember { mutableStateOf(false) }
+
+    if (showWeb) {
+        WebGlScreen(onClose = { showWeb = false })
+        return
+    }
 
     // Sambung ulang hanya kalau sesinya berubah. Pindah tab tidak memutus
     // koneksi karena klien dimiliki ViewModel, bukan Composable ini.
@@ -169,6 +175,22 @@ fun DesktopScreen(
                         Text(tr("Cek GPU", "Check GPU", "GPU 確認"))
                     }
                 }
+                Spacer(Modifier.height(Space.sm))
+                // WebGL native: halaman web dibuka WebView aplikasi (GPU
+                // Android langsung), bukan lewat VNC/proot. Di sinilah
+                // WebGL/WebGL2 benar-benar bisa jalan untuk Rustudio Web dll.
+                OutlinedButton(onClick = { showWeb = true }) {
+                    Text(tr("WebGL native (WebView)", "Native WebGL (WebView)", "ネイティブ WebGL"))
+                }
+                Text(
+                    tr(
+                        "Buka situs WebGL langsung di aplikasi, tanpa VNC/proot.",
+                        "Open WebGL sites directly in the app, no VNC/proot.",
+                        "WebGL サイトを VNC なしでアプリ内で開きます。",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = clay.muted,
+                )
                 if (gpuProbe.isNotBlank()) {
                     Spacer(Modifier.height(Space.sm))
                     Text(
