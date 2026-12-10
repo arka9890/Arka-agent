@@ -856,6 +856,10 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                 }
                 _ => {
                     let command = arg("command");
+                    // Timeout per panggilan: model boleh menaikkan untuk
+                    // pekerjaan lama (render/build/instalasi), dijepit ke
+                    // rentang setelan. Tanpa ini berlaku setelan pengguna.
+                    let effective_timeout_secs = effective_tool_timeout(&args);
                     if command.trim().is_empty() {
                         // Jangan `continue`: kalau tidak ada pasangan
                         // tool_call/tool_result, model bisa mengulang tool
@@ -868,6 +872,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                         &permission_session,
                         &command,
                         &tool_root,
+                        effective_timeout_secs,
                     ) {
                         // Ditolak: jangan jalankan apa pun, tapi tetap kirim
                         // hasil tool supaya model tahu dan bisa menyesuaikan,
@@ -876,11 +881,12 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     } else {
                         // Perintah dijalankan di workspace sesi ini, bukan
                         // folder global: dua sesi bisa berjalan bersamaan.
-                        match shell.exec_in(
+                        match shell.exec_in_with_timeout(
                             &command,
                             Some(&tool_root),
                             &cancel,
                             &mut |chunk| ev.output(chunk),
+                            Some(Duration::from_secs(effective_timeout_secs)),
                         ) {
                             Ok(outcome) => {
                                 let full = outcome.report();
@@ -1240,18 +1246,38 @@ fn effective_context_budget(p: &AiProvider, model: &str) -> usize {
 /// sekali (hanya perintah ini) atau untuk sesi ini (sampai sesi ditutup).
 ///
 /// `Ok(())` = boleh jalan.
+/// Batas waktu satu panggilan `run_command` yang efektif (detik).
+///
+/// Model boleh mengisi `timeout_secs` untuk pekerjaan lama (render, build,
+/// instalasi); nilainya dijepit ke rentang setelan yang sama supaya satu
+/// panggilan tidak menggantung tanpa batas. Tanpa parameter itu, setelan
+/// pengguna (`tool_timeout_secs`, bawaan 120) yang dipakai.
+fn effective_tool_timeout(args: &serde_json::Value) -> u64 {
+    if let Some(v) = args.get("timeout_secs") {
+        if let Some(u) = v.as_u64() {
+            return u.clamp(settings::TOOL_TIMEOUT_MIN, settings::TOOL_TIMEOUT_MAX);
+        }
+        if let Some(i) = v.as_i64() {
+            return (i.max(0) as u64).clamp(settings::TOOL_TIMEOUT_MIN, settings::TOOL_TIMEOUT_MAX);
+        }
+    }
+    settings::tool_timeout_secs()
+}
+
 fn ensure_shell_allowed(
     ev: &dyn Events,
     cancel: &AtomicBool,
     session_id: &str,
     command: &str,
     root: &std::path::Path,
+    timeout_secs: u64,
 ) -> Result<(), String> {
     if sandbox::session_shell_allowed(session_id) {
         return Ok(());
     }
     let detail = format!(
         "Perintah ini akan dijalankan oleh shell di workspace:\n{}\n\n\
+         Batas waktu perintah ini: {timeout_secs} detik.\n\n\
          `run_command` menjalankan shell bebas, jadi batas workspace TIDAK bisa \
          ditegakkan untuk perintah di dalamnya. Setujui hanya kalau kamu percaya \
          perintah ini.\n\n         - Izinkan sekali: hanya perintah ini yang berjalan.\n\
@@ -1481,6 +1507,37 @@ mod tests {
         // Flag yang sudah dilepas tidak lagi bisa dibatalkan dari luar.
         request_cancel("s-a");
         assert!(a.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn timeout_per_panggilan_dijepit_ke_rentang_setelan() {
+        // Tanpa parameter: setelan (bawaan 120).
+        assert_eq!(
+            effective_tool_timeout(&json!({"command": "ls"})),
+            crate::settings::tool_timeout_secs()
+        );
+        // Render lama: model boleh menaikkan sampai batas maksimum setelan.
+        assert_eq!(
+            effective_tool_timeout(&json!({"command": "render", "timeout_secs": 1800})),
+            1800
+        );
+        assert_eq!(
+            effective_tool_timeout(&json!({"timeout_secs": 999_999})),
+            crate::settings::TOOL_TIMEOUT_MAX
+        );
+        // Nilai tidak masuk akal dijepit ke batas bawah / ditolak ke bawaan.
+        assert_eq!(
+            effective_tool_timeout(&json!({"timeout_secs": 0})),
+            crate::settings::TOOL_TIMEOUT_MIN
+        );
+        assert_eq!(
+            effective_tool_timeout(&json!({"timeout_secs": -5})),
+            crate::settings::TOOL_TIMEOUT_MIN
+        );
+        assert_eq!(
+            effective_tool_timeout(&json!({"timeout_secs": "lama"})),
+            crate::settings::tool_timeout_secs()
+        );
     }
 
     #[test]

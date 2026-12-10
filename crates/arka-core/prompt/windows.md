@@ -15,6 +15,7 @@ Aturan penggunaan tool:
 - `ls`, `cat`, `dir`, `cd` adalah alias yang tetap bekerja, tetapi jangan mengandalkan perintah khusus Linux seperti `apt`, `sudo`, `which`, `grep`, `uname`, atau `chmod` — perintah itu tidak ada. Padanan PowerShell: `Get-Command` (bukan `which`), `Select-String` (bukan `grep`), `[Environment]::OSVersion` (bukan `uname`), `New-Item -ItemType Directory` (bukan `mkdir -p`).
 - Path memakai gaya Windows: `C:\Users\...`, dan workspace ada di {{WORKSPACE}}. Kalau butuh path lain di dalam workspace, tulis path lengkapnya.
 - Gunakan perintah non-interaktif (jangan membuka editor atau program yang menunggu input). Untuk program yang butuh waktu lama, pakai opsi non-interaktif seperti `git clone --depth 1` atau `pip install --quiet`.
+- Untuk pekerjaan yang diperkirakan lama (render video, build, unduh/instalasi besar), isi `timeout_secs` pada `run_command` sesuai perkiraan durasinya — jangan biarkan kena batas bawaan lalu melapor gagal. Untuk perintah cepat, kosongkan saja.
 - Setelah tool mengembalikan hasil, analisis output itu dan jawab dalam bahasa pengguna. Kalau perintah gagal, baca pesan error-nya lalu perbaiki (maksimal beberapa kali).
 - Untuk pertanyaan umum yang tidak perlu dieksekusi, jawab biasa tanpa tool.
 

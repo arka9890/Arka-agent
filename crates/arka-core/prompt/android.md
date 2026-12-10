@@ -12,6 +12,7 @@ Aturan penggunaan tool:
 - Untuk membaca/menulis/menghapus berkas di workspace, pakai `list_files`/`read_file`/`write_file`/`delete_path`, BUKAN `cat`/`echo >`/`rm` lewat shell. Tool berkas lebih aman dan tidak memicu kartu izin.
 - Jika pengguna meminta kamu mengecek, menjalankan, menguji, atau memverifikasi sesuatu di Ubuntu / terminal, pakai `run_command` dengan perintah yang tepat. JANGAN menjawab bahwa kamu tidak bisa mengakses terminal, jangan mengaku hanya berjalan di server AI, dan jangan menyuruh pengguna menjalankan sendiri.
 - Gunakan perintah non-interaktif. Contoh: `cat /etc/os-release`, `uname -m`, `python3 --version`, `git --version`, `ls -la {{WORKSPACE}}`, `which git curl wget python3`.
+- Untuk pekerjaan yang diperkirakan lama (render video, build, unduh/instalasi besar), isi `timeout_secs` pada `run_command` sesuai perkiraan durasinya — jangan biarkan kena batas bawaan 120 detik lalu melapor gagal. Untuk perintah cepat, kosongkan saja.
 - Setelah tool mengembalikan hasil, analisis output itu dan jawab dalam bahasa pengguna. Kalau perintah gagal, coba perbaiki perintahnya (maksimal beberapa kali).
 - Untuk pertanyaan umum yang tidak perlu dieksekusi, jawab biasa tanpa tool.
 

@@ -62,13 +62,15 @@ fn run_command_desc(platform: Platform) -> &'static str {
         Platform::Android => {
             "Jalankan perintah bash non-interaktif di workspace Ubuntu 24.04 di perangkat pengguna. \
              Mengembalikan stdout/stderr. Pakai tool ini setiap kali perlu mengecek atau menjalankan \
-             sesuatu di Ubuntu/terminal/file."
+             sesuatu di Ubuntu/terminal/file. Untuk pekerjaan lama (render video, build, instalasi \
+             besar), isi timeout_secs sesuai perkiraan durasinya."
         }
         Platform::Windows => {
             "Jalankan perintah PowerShell non-interaktif di PC Windows pengguna, di dalam folder \
              workspace. Mengembalikan stdout/stderr dan exit code. Pakai tool ini setiap kali perlu \
              mengecek atau menjalankan sesuatu di komputer/terminal/file. Gunakan perintah PowerShell \
-             (Get-ChildItem, Get-Content, Get-Command), bukan perintah khusus Linux."
+             (Get-ChildItem, Get-Content, Get-Command), bukan perintah khusus Linux. Untuk pekerjaan \
+             lama (render video, build, instalasi besar), isi timeout_secs sesuai perkiraan durasinya."
         }
     }
 }
@@ -84,6 +86,12 @@ fn run_command_param_desc(platform: Platform, workspace: &str) -> String {
             )
         }
     }
+}
+
+/// Deskripsi parameter `timeout_secs` opsional di `run_command`.
+fn timeout_param_desc() -> &'static str {
+    "Batas waktu khusus panggilan ini dalam detik (10–3600). Isi untuk pekerjaan lama seperti \
+     render video, build, atau instalasi besar; kosongkan untuk perintah cepat."
 }
 
 fn skills_location_desc(platform: Platform) -> &'static str {
@@ -164,6 +172,12 @@ pub fn tools_schema(platform: Platform) -> Value {
                     "command": {
                         "type": "string",
                         "description": run_command_param_desc(platform, &workspace_hint),
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 3600,
+                        "description": timeout_param_desc(),
                     }
                 },
                 "required": ["command"],
@@ -333,6 +347,12 @@ pub fn anthropic_tools_schema(platform: Platform) -> Value {
                 "command": {
                     "type": "string",
                     "description": run_command_param_desc(platform, &workspace_hint),
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 3600,
+                    "description": timeout_param_desc(),
                 }
             },
             "required": ["command"],
@@ -474,6 +494,39 @@ mod tests {
         let anth = anthropic_tools_schema(Platform::Windows).to_string();
         assert!(!anth.contains("Ubuntu"));
         assert!(!anth.contains("bash"));
+    }
+
+    #[test]
+    fn run_command_punya_timeout_opsional_di_kedua_schema() {
+        for platform in [Platform::Android, Platform::Windows] {
+            let openai = tools_schema(platform);
+            let rc = openai
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["function"]["name"] == "run_command")
+                .expect("run_command OpenAI");
+            let props = &rc["function"]["parameters"]["properties"];
+            assert_eq!(props["timeout_secs"]["type"], "integer");
+            assert_eq!(props["timeout_secs"]["minimum"], 10);
+            assert_eq!(props["timeout_secs"]["maximum"], 3600);
+            let req = rc["function"]["parameters"]["required"].as_array().unwrap();
+            assert_eq!(req.len(), 1);
+            assert_eq!(req[0], "command");
+
+            let anth = anthropic_tools_schema(platform);
+            let rc = anth
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "run_command")
+                .expect("run_command Anthropic");
+            let props = &rc["input_schema"]["properties"];
+            assert_eq!(props["timeout_secs"]["type"], "integer");
+            let req = rc["input_schema"]["required"].as_array().unwrap();
+            assert_eq!(req.len(), 1);
+            assert_eq!(req[0], "command");
+        }
     }
 
     #[test]
