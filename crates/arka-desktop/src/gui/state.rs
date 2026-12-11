@@ -54,15 +54,13 @@ impl Tab {
         }
     }
 
-    /// Ikon digambar dari glyph, bukan aset — satu lingkaran kecil dengan
-    /// huruf khas per tab supaya jelas di sidebar sempit.
+    /// Ikon tab dikosongkan: emoji pictograph (💬 🔗 📁) tidak ada di font
+    /// yang dibundel dan tampil sebagai kotak. Tab cukup berlabel teks +
+    /// indikator aktif beranimasi. Metode dipertahankan supaya pemanggil
+    /// lama tetap mudah membaca niatnya.
     pub fn glyph(self) -> &'static str {
         match self {
-            Tab::Chat => "\u{1F4AC}",
-            Tab::Provider => "\u{1F517}",
-            Tab::File => "\u{1F4C1}",
-            Tab::Terminal => "\u{25B6}",
-            Tab::Settings => "\u{2699}",
+            Tab::Chat | Tab::Provider | Tab::File | Tab::Terminal | Tab::Settings => "",
         }
     }
 }

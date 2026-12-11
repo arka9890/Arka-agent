@@ -292,6 +292,23 @@ fn system_prompt_with_skills() -> String {
     system_prompt
 }
 
+/// Ganti penyebutan workspace global di system prompt dengan workspace sesi.
+///
+/// Prompt bawaan dirender dengan path global (`{{WORKSPACE}}`), sedangkan
+/// tool berjalan di folder sesi. Dua path berbeda dalam satu prompt membuat
+/// model sering salah folder — kartu `LINGKUNGAN AKTIF` sudah benar, tapi
+/// kalimat awal prompt masih menyebut yang global. Satu sumber kebenaran:
+/// path yang dilihat model = path yang dipakai tool.
+fn with_session_workspace(system: String, root: &std::path::Path) -> String {
+    let global = paths::agent_workspace_display();
+    let session = paths::agent_workspace_display_at(root);
+    if global.is_empty() || global == session {
+        system
+    } else {
+        system.replace(&global, &session)
+    }
+}
+
 fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, String> {
     let session_id = req.session_id.clone();
     let cancel = opts
@@ -353,7 +370,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
             msgs[i].content.push_str(&memory_card);
         }
         None => {
-            let mut system = system_prompt_with_skills();
+            let mut system = with_session_workspace(system_prompt_with_skills(), &tool_root);
             system.push_str("\n\n");
             system.push_str(&memory_card);
             msgs.insert(0, ChatMsg::plain("system", &system));
@@ -1174,7 +1191,7 @@ berisi: (1) apa yang dikerjakan, (2) hasil verifikasi beserta exit code, \
 (3) masalah yang ditemukan. JANGAN mengklaim selesai tanpa output tool yang \
 membuktikannya. Jangan bertanya ke pengguna (tanya lewat agent utama). \
 Kalau tugas di luar kemampuanmu, katakan terus terang.",
-        system_prompt_with_skills()
+        with_session_workspace(system_prompt_with_skills(), workspace)
     );
     // Sub agent tidak mewarisi riwayat percakapan induk. Tanpa ini ia bisa
     // mengulang pekerjaan yang sudah selesai atau bertentangan dengan

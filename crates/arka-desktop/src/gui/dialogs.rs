@@ -269,10 +269,10 @@ fn file_card(ui: &mut Ui, colors: &ClayColors, f: &serde_json::Value) {
         .unwrap_or("");
 
     let icon = match kind {
-        "image" => "\u{1F5BC}",
-        "video" => "\u{1F3AC}",
-        "audio" => "\u{1F3B5}",
-        _ => "\u{1F4C4}",
+        "image" => "IMG",
+        "video" => "VID",
+        "audio" => "AUD",
+        _ => "FILE",
     };
 
     widgets::clay_card(ui, colors, Some(colors.surface_raised), |ui| {

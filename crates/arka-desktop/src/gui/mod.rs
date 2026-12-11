@@ -617,7 +617,9 @@ impl ArkaGui {
                     )
                     .clicked()
                 {
-                    self.state.create_session();
+                    // Sama seperti tombol di header chat: tanya dulu mau
+                    // workspace baru atau memakai workspace sesi lain.
+                    self.state.request_new_session();
                 }
 
                 ui.add_space(theme::SP_SM);
@@ -672,7 +674,7 @@ impl ArkaGui {
                             }
 
                             let title = if busy {
-                                format!("\u{23F3} {}", row.title)
+                                format!("\u{2026} {}", row.title)
                             } else if unread {
                                 format!("\u{2022} {}", row.title)
                             } else {
@@ -823,7 +825,11 @@ impl ArkaGui {
                             active,
                             theme::MOTION_BASE,
                         );
-                        let text = format!("{} {}", tab.glyph(), tab.label(self.state.lang));
+                        let text = if tab.glyph().is_empty() {
+                            tab.label(self.state.lang)
+                        } else {
+                            format!("{} {}", tab.glyph(), tab.label(self.state.lang))
+                        };
                         let btn = egui::Button::new(
                             RichText::new(text)
                                 .size(theme::fs(ui, 14.0))
@@ -853,7 +859,7 @@ impl ArkaGui {
                         let system_dark =
                             ctx.input(|i| i.raw.system_theme) == Some(egui::Theme::Dark);
                         let dark = self.state.theme.is_dark(system_dark);
-                        let icon = if dark { "\u{2600}" } else { "\u{1F319}" };
+                        let icon = if dark { "\u{2600}" } else { "\u{25D0}" };
                         if ui
                             .add(
                                 egui::Button::new(RichText::new(icon).size(theme::fs(ui, 15.0)))
@@ -1002,9 +1008,9 @@ impl ArkaGui {
                                 }
                                 for e in entries {
                                     let label = if e.is_dir {
-                                        format!("\u{1F4C1} {}", e.name)
+                                        format!("{}/", e.name)
                                     } else {
-                                        format!("\u{1F4C4} {}", e.name)
+                                        e.name.clone()
                                     };
                                     let resp = ui.add_sized(
                                         [ui.available_width(), 30.0 * theme::scale_of(ctx)],

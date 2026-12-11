@@ -260,7 +260,11 @@ fn lima_tab_bisa_diklik() {
         };
         let shapes = h.frame();
 
-        let label = format!("{} {}", target.glyph(), target.label(Lang::Id));
+        let label = if target.glyph().is_empty() {
+            target.label(Lang::Id)
+        } else {
+            format!("{} {}", target.glyph(), target.label(Lang::Id))
+        };
         let rect = find_text(&shapes, &label);
         h.click(rect.center());
         h.frame();
@@ -719,13 +723,13 @@ fn provider_daftar_menampilkan_status_kunci_dan_statistik() {
     find_text(&shapes, "key kosong");
     find_text(&shapes, "kunci tak terbaca");
     // Statistik: 12.345 token → "12.3K", bukan angka mentah.
-    find_text(&shapes, "\u{1F4CA} 12.3K tokens \u{00B7} 3 req");
+    find_text(&shapes, "12.3K tokens \u{00B7} 3 req");
     // Di bawah seribu tetap apa adanya; nol tidak ditampilkan sama sekali.
-    find_text(&shapes, "\u{1F4CA} 999 tokens \u{00B7} 1 req");
+    find_text(&shapes, "999 tokens \u{00B7} 1 req");
     assert!(
         texts(&shapes)
             .iter()
-            .all(|(_, t)| !t.contains("tokens") || !t.starts_with("\u{1F4CA} 0")),
+            .all(|(_, t)| !t.contains("tokens") || !t.starts_with("0 tokens")),
         "baris tanpa pemakaian tidak boleh menampilkan statistik nol"
     );
     assert!(

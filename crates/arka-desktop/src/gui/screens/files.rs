@@ -337,7 +337,12 @@ fn list(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, root: &std::path
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("\u{1F5D1}").size(fs(ui, 13.0)),
+                                        RichText::new(state.tr(
+                                            "Hapus",
+                                            "Delete",
+                                            "削除",
+                                        ))
+                                        .size(fs(ui, 12.0)),
                                     )
                                     .frame(false),
                                 )

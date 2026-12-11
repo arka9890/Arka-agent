@@ -200,24 +200,18 @@ fn footer(
         );
         for a in &m.attachments {
             ui.label(
-                RichText::new(format!("\u{1F4C4} {a}"))
+                RichText::new(a.to_string())
                     .size(fs(ui, 10.5))
                     .color(dim),
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let resp = ui.add(
-                egui::Button::new(RichText::new("\u{29C9}").size(fs(ui, 11.0)).color(dim))
-                    .frame(false),
-            );
-            if resp.on_hover_text("Salin").clicked() {
+            // Label teks, bukan glyph: ⧉ tidak ada di font yang dibundel
+            // (tampil kotak) dan target klik glyph 11pt terlalu kecil.
+            if widgets::clay_pill_button(ui, colors, "Salin", dim).clicked() {
                 ui.ctx().copy_text(m.content.clone());
             }
-            let reply = ui.add(
-                egui::Button::new(RichText::new("↩").size(fs(ui, 12.0)).color(dim))
-                    .frame(false),
-            );
-            if reply.on_hover_text("Balas pesan ini").clicked() {
+            if widgets::clay_pill_button(ui, colors, "Balas", dim).clicked() {
                 *on_reply = Some(m.id.clone());
             }
         });

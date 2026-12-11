@@ -390,9 +390,9 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                     ui,
                     colors,
                     &state.tr(
-                        "\u{1F504} Ambil dari server",
-                        "\u{1F504} Fetch from server",
-                        "\u{1F504} サーバーから取得",
+                        "Ambil dari server",
+                        "Fetch from server",
+                        "サーバーから取得",
                     ),
                     colors.muted,
                 )
@@ -845,7 +845,7 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
                 if widgets::clay_pill_button(
                     ui,
                     colors,
-                    &format!("\u{1F4C4} {} \u{00D7}", a.name),
+                    &format!("{} \u{00D7}", a.name),
                     colors.accent_soft,
                 )
                 .clicked()
@@ -869,7 +869,7 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
 
             if ui
                 .add(
-                    egui::Button::new(RichText::new("\u{1F4CE}").size(fs(ui, 15.0)))
+                    egui::Button::new(RichText::new("+").size(fs(ui, 15.0)))
                         .fill(colors.surface)
                         .min_size(egui::Vec2::new(attach_w, 36.0 * theme::scale_of(ui.ctx()))),
                 )
@@ -956,7 +956,6 @@ fn empty_state(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     ui.add_space(theme::SP_XL);
     widgets::clay_card(ui, colors, None, |ui| {
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("\u{1F44B}").size(fs(ui, 40.0)));
             ui.add_space(theme::SP_SM);
             ui.label(
                 RichText::new(state.tr("Halo, aku Arka", "Hi, I'm Arka", "こんにちは、Arka です"))

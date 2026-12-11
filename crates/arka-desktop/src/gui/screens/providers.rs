@@ -304,7 +304,7 @@ fn list_ui(ui: &mut Ui, state: &AppState, colors: &ClayColors, action: &mut Acti
                             if row.total_tokens > 0 || row.total_requests > 0 {
                                 ui.label(
                                     RichText::new(format!(
-                                        "\u{1F4CA} {} tokens \u{00B7} {} req",
+                                        "{} tokens \u{00B7} {} req",
                                         format_tokens(row.total_tokens),
                                         row.total_requests
                                     ))

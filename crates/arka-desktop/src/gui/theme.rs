@@ -237,6 +237,10 @@ pub fn install_fonts(ctx: &Context) {
 
     let inter = include_bytes!("../../assets/fonts/InterVariable.ttf");
     let mono = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+    // DejaVu Sans sebagai fallback simbol/dingbat (⚙ ✎ ◐ ✓ ⚠ …): Inter dan
+    // JetBrains Mono tidak punya banyak simbol itu, dan font emoji bawaan
+    // egui hanya subset — tanpa fallback ini ikon tampil sebagai kotak.
+    let dejavu = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
 
     fonts.font_data.insert(
         "inter".to_owned(),
@@ -246,19 +250,37 @@ pub fn install_fonts(ctx: &Context) {
         "jetbrains".to_owned(),
         Arc::new(egui::FontData::from_static(mono)),
     );
+    fonts.font_data.insert(
+        "dejavu".to_owned(),
+        Arc::new(egui::FontData::from_static(dejavu)),
+    );
 
-    // Teks Latin pakai Inter, sisanya (emoji/CJK) tetap dari font bawaan egui
-    // sebagai fallback — jangan dihapus, kalau tidak emoji jadi kotak.
+    // Teks Latin pakai Inter, simbol umum DejaVu, sisanya (emoji/CJK) tetap
+    // dari font bawaan egui sebagai fallback — jangan dihapus.
     fonts
         .families
         .entry(FontFamily::Proportional)
         .or_default()
         .insert(0, "inter".to_owned());
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+        if family.len() > 1 {
+            family.insert(1, "dejavu".to_owned());
+        } else {
+            family.push("dejavu".to_owned());
+        }
+    }
     fonts
         .families
         .entry(FontFamily::Monospace)
         .or_default()
         .insert(0, "jetbrains".to_owned());
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+        if family.len() > 1 {
+            family.insert(1, "dejavu".to_owned());
+        } else {
+            family.push("dejavu".to_owned());
+        }
+    }
 
     ctx.set_fonts(fonts);
 }

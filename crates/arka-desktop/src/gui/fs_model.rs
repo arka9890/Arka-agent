@@ -158,18 +158,19 @@ pub fn parent(rel: &str) -> String {
     }
 }
 
-/// Ikon per jenis. Emoji dipakai supaya tidak perlu aset gambar per tipe.
+/// Penanda jenis berkas. Teks pendek ASCII, bukan emoji: pictograph tidak
+/// ada di font yang dibundel desktop sehingga tampil sebagai kotak.
 pub fn icon(kind: &str, is_dir: bool) -> &'static str {
     if is_dir {
-        return "\u{1F4C1}";
+        return "DIR";
     }
     match kind {
-        "image" => "\u{1F5BC}",
-        "video" => "\u{1F3AC}",
-        "audio" => "\u{1F3B5}",
-        "pdf" => "\u{1F4D5}",
-        "text" => "\u{1F4C4}",
-        _ => "\u{1F4E6}",
+        "image" => "IMG",
+        "video" => "VID",
+        "audio" => "AUD",
+        "pdf" => "PDF",
+        "text" => "TXT",
+        _ => "FILE",
     }
 }
 
@@ -268,9 +269,9 @@ mod tests {
 
     #[test]
     fn ikon_per_jenis() {
-        assert_eq!(icon("dir", true), "\u{1F4C1}");
-        assert_eq!(icon("image", false), "\u{1F5BC}");
-        assert_eq!(icon("binary", false), "\u{1F4E6}");
+        assert_eq!(icon("dir", true), "DIR");
+        assert_eq!(icon("image", false), "IMG");
+        assert_eq!(icon("binary", false), "FILE");
     }
 
     #[test]
