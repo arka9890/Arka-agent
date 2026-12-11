@@ -201,9 +201,11 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
 /// provider-nya. Nama provider tetap bisa diklik untuk mengaktifkannya tanpa
 /// memilih model (mis. provider yang daftar modelnya belum diambil).
 ///
-/// Kotak isian **tidak** ditaruh di dalam popup: egui menutup popup pada klik
-/// pertama (`CloseOnClick`), sehingga kotak di dalamnya tidak pernah bisa
-/// dipakai mengetik. "Ketik model…" karena itu membuka dialog tersendiri.
+/// Popupnya **manual** (`Area`), bukan `ComboBox`: popup ComboBox menutup
+/// diri pada klik pertama, sehingga kotak cari di dalamnya tidak bisa diketik
+/// sama sekali. Di sini popup hanya tertutup lewat pilihan model, tombol
+/// "Ambils/Ketik", Esc, atau klik di luar. "Ketik model…" tetap dialog
+/// tersendiri supaya bisa difokuskan dengan andal.
 fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
     let current = if state.chat.model.trim().is_empty() {
         state.tr("model", "model", "モデル")
@@ -223,21 +225,67 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
     let cur_pid = state.chat.provider_id.clone();
     let cur_model = state.chat.model.trim().to_string();
 
-    let resp = egui::ComboBox::from_id_salt("model-picker")
-        .width(230.0 * theme::scale_of(ui.ctx()))
-        .selected_text(RichText::new(current).size(fs(ui, 13.0)))
-        .show_ui(ui, |ui| {
-            let cari = state.tr(
-                "Cari model atau provider…",
-                "Search model or provider…",
-                "モデルまたはプロバイダーを検索…",
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut state.chat.model_query)
-                    .hint_text(cari)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.separator();
+    let scale = theme::scale_of(ui.ctx());
+    if state.chat.model_menu_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.chat.model_menu_open = false;
+        state.chat.model_popup_rect = None;
+    }
+
+    let trigger = ui.add_sized(
+        [230.0 * scale, 36.0 * scale],
+        egui::Button::new(RichText::new(current).size(fs(ui, 13.0))),
+    );
+    if trigger.clicked() {
+        state.chat.model_menu_open = !state.chat.model_menu_open;
+        if state.chat.model_menu_open {
+            state.chat.model_menu_focus = true;
+            state.chat.model_query.clear();
+        }
+    }
+    let hint = if active_name.is_empty() {
+        state.tr(
+            "Pilih model untuk chat.",
+            "Pick a model to chat.",
+            "チャットするモデルを選んでください。",
+        )
+    } else {
+        format!("provider: {active_name}")
+    };
+    trigger.on_hover_text(hint);
+
+    if state.chat.model_menu_open {
+        let popup_rect_prev = state.chat.model_popup_rect;
+        let trigger_rect = trigger.rect;
+        let screen = ui.ctx().screen_rect();
+        let popup_w = 340.0 * scale;
+        let max_x = (screen.max.x - popup_w - 8.0).max(screen.min.x + 8.0);
+        let popup_x = (trigger_rect.right() - popup_w).clamp(screen.min.x + 8.0, max_x);
+        let area_resp = egui::Area::new(egui::Id::new("model-picker-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(popup_x, trigger_rect.bottom() + 4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(colors.surface_raised)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .stroke(egui::Stroke::new(1.0, colors.shadow_light))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(popup_w);
+                        let cari = state.tr(
+                            "Cari model atau provider…",
+                            "Search model or provider…",
+                            "モデルまたはプロバイダーを検索…",
+                        );
+                        let search_resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.chat.model_query)
+                                .hint_text(cari)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if state.chat.model_menu_focus {
+                            search_resp.request_focus();
+                            state.chat.model_menu_focus = false;
+                        }
+                        ui.separator();
 
             let q = state.chat.model_query.to_lowercase();
             let mut shown = 0usize;
@@ -308,6 +356,7 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                                 .clicked()
                             {
                                 *action = Action::SetProviderModel(p.id.clone(), m.clone());
+                                state.chat.model_menu_open = false;
                             }
                         }
                     }
@@ -350,6 +399,7 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                 .clicked()
                 {
                     *action = Action::RefreshModels;
+                    state.chat.model_menu_open = false;
                 }
                 if widgets::clay_pill_button(
                     ui,
@@ -364,20 +414,28 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                 .clicked()
                 {
                     *action = Action::ManualModel;
+                    state.chat.model_menu_open = false;
                 }
             });
-        });
+                        })
+                    });
+        state.chat.model_popup_rect = Some(area_resp.response.rect);
 
-    let hint = if active_name.is_empty() {
-        state.tr(
-            "Pilih model untuk chat.",
-            "Pick a model to chat.",
-            "チャットするモデルを選んでください。",
-        )
-    } else {
-        format!("provider: {active_name}")
-    };
-    resp.response.on_hover_text(hint);
+        // Klik di luar popup dan trigger menutup popup. Origin klik
+        // dibandingkan dengan rect frame sebelumnya supaya klik yang membuka
+        // popup (di trigger) dan klik di dalam popup tidak ikut menutupnya.
+        let pressed_outside = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.press_origin().is_some_and(|p| {
+                    !trigger_rect.contains(p)
+                        && !popup_rect_prev.is_some_and(|r| r.contains(p))
+                })
+        });
+        if pressed_outside {
+            state.chat.model_menu_open = false;
+            state.chat.model_popup_rect = None;
+        }
+    }
 
     // Dialog manual digambar di luar popup, jadi bisa diketik.
     manual_model_dialog(ui.ctx(), state, colors, action);

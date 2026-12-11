@@ -310,6 +310,14 @@ pub struct ChatState {
     pub model: String,
     /// Teks pencarian di dropdown model.
     pub model_query: String,
+    /// Popup pemilih model sedang terbuka. Popup dibuat manual (bukan
+    /// `ComboBox`) karena popup ComboBox menutup diri saat kotak cari di
+    /// dalamnya diklik, sehingga pencarian tidak bisa diketik.
+    pub model_menu_open: bool,
+    /// Kotak cari perlu fokus pada frame berikutnya (baru dibuka).
+    pub model_menu_focus: bool,
+    /// Rect popup frame sebelumnya, untuk mendeteksi klik di luar popup.
+    pub model_popup_rect: Option<eframe::egui::Rect>,
     /// Provider yang daftar modelnya sedang diambil dari header chat.
     ///
     /// Pekerjaan jaringan tab Provider biasanya menulis hasilnya ke form yang
@@ -360,6 +368,9 @@ impl Default for ChatState {
             provider_id: String::new(),
             model: String::new(),
             model_query: String::new(),
+            model_menu_open: false,
+            model_menu_focus: false,
+            model_popup_rect: None,
             models_pid: None,
             model_input: None,
             auto_scroll: true,

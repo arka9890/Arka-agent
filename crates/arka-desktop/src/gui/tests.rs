@@ -1217,3 +1217,49 @@ fn panel_aktivitas_tidak_menutupi_kotak_chat() {
     );
     find_text(&shapes, "Mengerjakan…");
 }
+
+/// Kotak cari di dropdown model harus bisa diketik: popup tidak boleh
+/// menutup diri pada klik pertama (bug lama `ComboBox`).
+#[test]
+fn pencarian_dropdown_model_bisa_diketik_dan_memilih() {
+    use crate::gui::state::ProviderRow;
+
+    let mut h = Harness::with_default_state();
+    h.state_mut().tab = Tab::Chat;
+    h.state_mut().active_session = Some("uji".into());
+    h.state_mut().chat.providers = vec![ProviderRow {
+        id: "p1".into(),
+        name: "OpenAI".into(),
+        model: "gpt-utama".into(),
+        models: vec!["gpt-utama".into(), "claude-sonet".into()],
+        has_key: true,
+        is_default: true,
+    }];
+    h.state_mut().chat.provider_id = "p1".into();
+    h.state_mut().chat.model = "gpt-utama".into();
+
+    // Buka dropdown lewat tombol modelnya.
+    let shapes = h.frame();
+    let trigger = find_text(&shapes, "gpt-utama");
+    let shapes = h.click(trigger.center());
+    assert!(h.state().chat.model_menu_open, "popup model harus terbuka");
+    find_text(&shapes, "Cari model atau provider…");
+
+    // Ketik di kotak cari: popup harus tetap terbuka dan daftar terfilter.
+    let shapes = h.frame_with(vec![Event::Text("claude".into())]);
+    assert_eq!(h.state().chat.model_query, "claude");
+    assert!(h.state().chat.model_menu_open, "popup menutup saat mengetik");
+    assert!(
+        texts(&shapes).iter().any(|(_, t)| t.contains("claude-sonet")),
+        "model hasilfilter tidak tergambar"
+    );
+
+    // Klik modelnya: pilihan diterapkan dan popup tertutup.
+    let item = texts(&shapes)
+        .into_iter()
+        .find(|(_, t)| t.contains("claude-sonet") && !t.contains("gpt-utama"))
+        .expect("baris claude-sonet");
+    h.click(item.0.center());
+    assert_eq!(h.state().chat.model, "claude-sonet");
+    assert!(!h.state().chat.model_menu_open, "popup harus tertutup setelah memilih");
+}
