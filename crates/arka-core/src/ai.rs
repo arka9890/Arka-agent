@@ -100,14 +100,37 @@ pub fn endpoint(p: &Provider, path: &str) -> String {
     }
 }
 
-fn describe_http_error(status: u16, body: &str) -> String {
+/// Model free-tier OpenCode tidak bisa dipakai dari klien lain.
+///
+/// Dokumentasi Zen: "Free-tier chat models require OpenCode; use paid models
+/// or Go from other clients." Akun baru yang hanya mengandalkan model gratis
+/// akan selalu kena 429 di Arka walau kuotanya belum terpakai sama sekali.
+fn is_opencode_free_model(provider: &Provider, model: &str) -> bool {
+    if !provider.base_url.to_lowercase().contains("opencode.ai") {
+        return false;
+    }
+    let m = model.trim().to_lowercase();
+    m.contains("free") || m == "big-pickle"
+}
+
+fn describe_http_error(status: u16, body: &str, provider: &Provider, model: &str) -> String {
     let snippet: String = body.chars().take(400).collect();
     match status {
         401 | 403 => format!("API key ditolak provider (HTTP {status}). {snippet}"),
         404 => format!(
             "Endpoint atau model tidak ditemukan (HTTP 404). Periksa Base URL dan nama model. {snippet}"
         ),
-        429 => format!("Kuota/rate limit provider habis (HTTP 429). {snippet}"),
+        429 => {
+            let mut msg = format!("Kuota/rate limit provider habis (HTTP 429). {snippet}");
+            if is_opencode_free_model(provider, model) {
+                msg.push_str(
+                    " Model free OpenCode hanya bisa dipakai dari aplikasi OpenCode; \
+                     dari Arka (klien lain) pakai model berbayar/Go dan pastikan \
+                     saldo Console sudah terisi.",
+                );
+            }
+            msg
+        }
         _ => format!("Provider mengembalikan HTTP {status}. {snippet}"),
     }
 }
@@ -326,7 +349,7 @@ impl ChatStream {
             }
             let status = resp.status().as_u16();
             let text = resp.text().unwrap_or_default();
-            last_error = describe_http_error(status, &text);
+            last_error = describe_http_error(status, &text, provider, model);
             // 400/422: biasanya "tools tidak didukung" atau
             // "stream_options tidak dikenal" — coba variasi berikutnya.
             // Kecuali error konteks terlalu panjang: mencoba 4 varian tidak
@@ -999,6 +1022,34 @@ mod tests {
         let body = request_body(true, "m", &msgs, false, false, Platform::Android, &[]);
         assert_eq!(body["system"], "aturan");
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pesan_429_opencode_free_menjelaskan_batasannya() {
+        let p = Provider {
+            id: "o".into(),
+            name: "OpenCode".into(),
+            kind: "openai".into(),
+            base_url: "https://opencode.ai/inference/openai/v1".into(),
+            api_key: "k".into(),
+            model: "subq-savant-1.4-free".into(),
+            models: Vec::new(),
+            is_default: false,
+            created_at: 0,
+            key_unreadable: false,
+        };
+        assert!(is_opencode_free_model(&p, "subq-savant-1.4-free"));
+        assert!(is_opencode_free_model(&p, "big-pickle"));
+        assert!(!is_opencode_free_model(&p, "deepseek-v4.1-flash"));
+
+        let msg = describe_http_error(429, "rate limited", &p, "subq-savant-1.4-free");
+        assert!(msg.contains("HTTP 429"), "{msg}");
+        assert!(msg.contains("hanya bisa dipakai dari aplikasi OpenCode"), "{msg}");
+
+        // Provider lain dengan model "free" tidak boleh kena hint ini.
+        let mut lain = p.clone();
+        lain.base_url = "https://api.example.com/v1".into();
+        assert!(!is_opencode_free_model(&lain, "subq-savant-1.4-free"));
     }
 
     #[test]

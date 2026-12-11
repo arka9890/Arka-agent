@@ -107,6 +107,10 @@ pub fn seed_if_empty() -> Result<(), String> {
 /// muncul lagi setiap start. Base URL-nya endpoint OpenAI-compatible resmi
 /// (`https://opencode.ai/inference/openai/v1`); API key dibuat di
 /// <https://opencode.ai/console>.
+///
+/// Model bawaannya model **berbayar** yang bisa dipakai dari klien lain:
+/// model free-tier OpenCode (`*-free`, Big Pickle) hanya bisa dipakai dari
+/// aplikasi OpenCode sendiri sehingga dari Arka selalu dibalas 429.
 pub fn seed_opencode_once() -> Result<(), String> {
     if crate::settings::get("opencode_seeded").is_some() {
         return Ok(());
@@ -121,7 +125,7 @@ pub fn seed_opencode_once() -> Result<(), String> {
             kind: "openai".into(),
             base_url: "https://opencode.ai/inference/openai/v1".into(),
             api_key: String::new(),
-            model: "subq-savant-1.4-free".into(),
+            model: "deepseek-v4.1-flash".into(),
             models: Vec::new(),
             is_default: false,
             created_at: 0,

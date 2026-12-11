@@ -428,7 +428,7 @@ fn form_ui(
                     form.kind = "openai".into();
                     form.base_url = "https://opencode.ai/inference/openai/v1".into();
                     if form.model.trim().is_empty() {
-                        form.model = "subq-savant-1.4-free".into();
+                        form.model = "deepseek-v4.1-flash".into();
                     }
                 }
             });
