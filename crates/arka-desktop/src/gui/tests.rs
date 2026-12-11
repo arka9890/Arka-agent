@@ -1243,7 +1243,12 @@ fn pencarian_dropdown_model_bisa_diketik_dan_memilih() {
     let trigger = find_text(&shapes, "gpt-utama");
     let shapes = h.click(trigger.center());
     assert!(h.state().chat.model_menu_open, "popup model harus terbuka");
-    find_text(&shapes, "Cari model atau provider…");
+    // Daftar provider/model tergambar di popup. Hint kotak cari tidak
+    // diassert: egui tidak menggambar placeholder saat field terfokus.
+    assert!(
+        texts(&shapes).iter().any(|(_, t)| t == "OpenAI"),
+        "isi popup (provider) tidak tergambar"
+    );
 
     // Ketik di kotak cari: popup harus tetap terbuka dan daftar terfilter.
     let shapes = h.frame_with(vec![Event::Text("claude".into())]);
