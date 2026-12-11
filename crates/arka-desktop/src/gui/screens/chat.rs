@@ -251,11 +251,11 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
     } else {
         format!("provider: {active_name}")
     };
+    let trigger_rect = trigger.rect;
     trigger.on_hover_text(hint);
 
     if state.chat.model_menu_open {
         let popup_rect_prev = state.chat.model_popup_rect;
-        let trigger_rect = trigger.rect;
         let screen = ui.ctx().screen_rect();
         let popup_w = 340.0 * scale;
         let max_x = (screen.max.x - popup_w - 8.0).max(screen.min.x + 8.0);
