@@ -609,7 +609,7 @@ fn one_line(text: &str, max: usize) -> String {
         joined
     } else {
         let mut s: String = joined.chars().take(max).collect();
-        s.push('â€¦');
+        s.push_str("...");
         s
     }
 }
@@ -1220,3 +1220,4 @@ mod tests {
         assert_eq!(v["name"], "a.txt");
     }
 }
+
