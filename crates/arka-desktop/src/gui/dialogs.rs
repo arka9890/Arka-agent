@@ -93,7 +93,10 @@ fn approval_window(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width(460.0 * theme::scale_of(ctx));
+            // Lebar responsif berdasarkan ukuran layar (40% dengan batas 320-500px)
+            let screen_width = ctx.screen_rect().width();
+            let max_width = (screen_width * 0.4).clamp(320.0, 500.0) * theme::scale_of(ctx);
+            ui.set_max_width(max_width);
             if let Some(label) = &session_label {
                 ui.horizontal(|ui| {
                     let text = state.tr(
@@ -184,13 +187,19 @@ fn question_window(
 
     let mut chosen: Option<usize> = None;
     let mut close = false;
+    
+    // Lebar responsif berdasarkan ukuran layar (45% dengan batas 340-560px)
+    let screen_width = ctx.screen_rect().width();
+    let default_width = (screen_width * 0.45).clamp(340.0, 560.0) * theme::scale_of(ctx);
+    let max_width = (screen_width * 0.5).clamp(360.0, 600.0) * theme::scale_of(ctx);
+    
     egui::Window::new(state.tr("Pertanyaan", "Question", "質問"))
         .collapsible(false)
         .resizable(true)
-        .default_width(460.0 * theme::scale_of(ctx))
+        .default_width(default_width)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_max_width(520.0 * theme::scale_of(ctx));
+            ui.set_max_width(max_width);
             // Penanda sesi: pembeda utama saat dua sesi berjalan bersamaan.
             if let Some(label) = &session_label {
                 ui.horizontal(|ui| {
@@ -219,8 +228,11 @@ fn question_window(
             if !card.files.is_empty() {
                 ui.add_space(theme::SP_SM);
                 widgets::section(ui, colors, &state.tr("Berkas", "Files", "ファイル"));
+                // Tinggi responsif berdasarkan ukuran layar (25% dengan batas 180-300px)
+                let screen_height = ctx.screen_rect().height();
+                let max_height = (screen_height * 0.25).clamp(180.0, 300.0) * theme::scale_of(ctx);
                 egui::ScrollArea::vertical()
-                    .max_height(240.0 * theme::scale_of(ctx))
+                    .max_height(max_height)
                     .show(ui, |ui| {
                         for f in card.files.iter().take(5) {
                             file_card(ui, colors, f);

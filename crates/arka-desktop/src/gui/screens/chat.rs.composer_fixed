@@ -1,0 +1,39 @@
+/// Perkiraan tinggi komposer di bawah daftar pesan (logical px, sebelum
+/// skala teks): input + baris bantu + panel aktivitas + lampiran/reply.
+///
+/// Daftar pesan dan komposer berbagi satu kolom vertikal, jadi ruang ini harus
+/// disisihkan. Tanpa itu panel aktivitas yang terbuka mendorong kotak chat
+/// keluar layar (tombol Kirim tidak tergambar).
+fn composer_extra_height(ui: &Ui, state: &AppState) -> f32 {
+    let scale = theme::scale_of(ui.ctx());
+    let mut extra = 16.0; // Ditambah dari 8.0 untuk margin lebih aman
+    if state.chat.reply_target.is_some() {
+        extra += 26.0; // Ditambah dari 22.0 untuk ruang lebih
+    }
+    if !state.chat.attachments.is_empty() {
+        extra += 38.0; // Ditambah dari 34.0 untuk ruang lebih
+    }
+    // Saran skill muncul saat kata terakhir diawali '/'.
+    if state
+        .draft
+        .split_whitespace()
+        .next_back()
+        .is_some_and(|w| w.starts_with('/'))
+    {
+        extra += 38.0; // Ditambah dari 34.0 untuk ruang lebih
+    }
+    if let Some(sid) = state.active_session.as_deref() {
+        if !state.chat.steps_of(sid).is_empty() {
+            extra += 60.0; // Ditambah dari 56.0 untuk ruang lebih
+            if state.chat.steps_open {
+                // Sama dengan batas ScrollArea di `activity_panel`, tapi
+                // dikembalikan dalam satuan logical (dikali skala nanti).
+                // Ditambah margin 12.0 (dari 8.0) dan batas atas 240.0 (dari 220.0)
+                extra += 12.0
+                    + (ui.ctx().screen_rect().height() * 0.20 / scale.max(0.01))
+                        .clamp(90.0, 240.0);
+            }
+        }
+    }
+    extra
+}

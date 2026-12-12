@@ -1,0 +1,112 @@
+//! Kerangka UI desktop (egui/eframe). Murni Rust — tanpa WebView, tanpa
+//! runtime JavaScript, satu binary.
+//!
+//! Susunan layar mengikuti `AppScreen.kt`: drawer sesi di kiri, 5 tab, dan
+//! snackbar di bawah.
+//!
+//! `draw` sengaja **tidak** memakai `eframe::Frame` supaya bisa dijalankan di
+//! dalam test tanpa GPU/jendela (`egui::Context` menghitung tata letak di CPU).
+
+pub mod bubble;
+pub mod dialogs;
+pub mod engine;
+pub mod fs_model;
+pub mod history;
+pub mod i18n;
+pub mod jobs;
+pub mod markdown;
+pub mod prefs;
+pub mod screens;
+pub mod state;
+pub mod term_job;
+pub mod theme;
+pub mod widgets;
+
+#[cfg(test)]
+mod tests;
+
+use eframe::egui::{self, RichText};
+use state::{AppState, Modal, Persisted};
+
+use arka_core::paths::AppPaths;
+
+use crate::tray::{Action as TrayAction, Tray};
+use engine::Msg;
+
+/// Lebar sidebar responsif berdasarkan skala dan lebar layar.
+/// Menggunakan persentase minimal 15% dan maksimal 25% dari lebar layar,
+/// dengan batas bawah 200px dan batas atas 300px setelah skala.
+fn sidebar_width(ctx: &egui::Context) -> f32 {
+    let screen_width = ctx.screen_rect().width();
+    let scale = theme::scale_of(ctx);
+    let min_width = 200.0 * scale;
+    let max_width = 300.0 * scale;
+    let percentage_width = screen_width * 0.18; // 18% dari lebar layar
+    
+    percentage_width.clamp(min_width, max_width)
+}
+
+const NOTICE_SECS: f64 = 4.0;
+
+pub struct ArkaGui {
+    state: AppState,
+    /// Ikon tray Windows (tidak ada di Linux/CI, tapi tipenya tetap ada supaya
+    /// kode UI tidak perlu `cfg` di mana-mana).
+    tray: Option<Tray>,
+    /// Jendela sedang disembunyikan ke tray (bukan ditutup).
+    hidden: bool,
+    /// Minta keluar sungguhan walau `background_run` aktif (menu "Keluar").
+    force_quit: bool,
+    /// Waktu terakhir `--open` diperiksa (instance kedua menulis file di data).
+    pending_checked: f64,
+    /// Teks notice yang terakhir ditampilkan, untuk mendeteksi notice baru.
+    shown_notice: Option<String>,
+    notice_until: f64,
+    /// (skala, mode tema, gelap?) yang terakhir diterapkan.
+    applied: Option<(u32, theme::ThemeMode, bool)>,
+}
+
+impl ArkaGui {
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
+
+        let persisted = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Persisted>(s, eframe::APP_KEY))
+            .unwrap_or_default();
+
+        let mut gui = Self::from_state(AppState::new(paths, persisted));
+        gui.tray = match Tray::new(gui.state.prefs.background_run) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("peringatan: ikon tray tidak tersedia: {e}");
+                None
+            }
+        };
+        gui
+    }
+
+    /// Bangun tanpa `eframe` — dipakai test.
+    pub fn from_state(state: AppState) -> Self {
+        Self {
+            state,
+            tray: None,
+            hidden: false,
+            force_quit: false,
+            pending_checked: 0.0,
+            shown_notice: None,
+            notice_until: 0.0,
+            applied: None,
+        }
+    }
+
+    /// Sambungkan ke database: muat sesi & provider, buat sesi pertama bila
+    /// database masih kosong.
+    ///
+    /// **Tidak** dipanggil dari `draw`: test UI berjalan tanpa database dan
+    /// harus tetap bisa menggambar. `main.rs` memanggilnya sekali saat start.
+    pub fn bootstrap_data(&mut self) {
+        // Terapkan pilihan workspace & setelan sebelum sesi/provider dibaca:
+        // prompt agent dan `run_command` harus melihat folder yang sama dengan
+        // yang tertera di tab Setelan sejak frame pertama.
+        self.state.restore_display();

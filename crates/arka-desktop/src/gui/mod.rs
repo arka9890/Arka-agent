@@ -33,7 +33,19 @@ use arka_core::paths::AppPaths;
 use crate::tray::{Action as TrayAction, Tray};
 use engine::Msg;
 
-const SIDEBAR_W: f32 = 248.0;
+/// Lebar sidebar responsif berdasarkan skala dan lebar layar.
+/// Menggunakan persentase 18% dari lebar layar dengan batas minimal 200px
+/// dan maksimal 300px setelah skala diterapkan.
+fn sidebar_width(ctx: &egui::Context) -> f32 {
+    let screen_width = ctx.screen_rect().width();
+    let scale = theme::scale_of(ctx);
+    let min_width = 200.0 * scale;
+    let max_width = 300.0 * scale;
+    let percentage_width = screen_width * 0.18; // 18% dari lebar layar
+    
+    percentage_width.clamp(min_width, max_width)
+}
+
 const NOTICE_SECS: f64 = 4.0;
 
 pub struct ArkaGui {
@@ -98,237 +110,92 @@ impl ArkaGui {
         // prompt agent dan `run_command` harus melihat folder yang sama dengan
         // yang tertera di tab Setelan sejak frame pertama.
         self.state.restore_display();
-        apply_prefs(&mut self.state);
-        if let Err(e) = self.state.apply_workspace() {
-            self.state.notice = Some(e);
-        }
-        self.state.refresh_providers();
-        // Statistik token & status kunci ikut dibaca supaya tab Provider tidak
-        // kosong saat pertama dibuka.
-        self.state.refresh_provider_rows();
-        self.state.refresh_sessions();
-        if self.state.db_error.is_some() {
-            return;
-        }
-        if self.state.sessions.is_empty() {
-            self.state.create_session();
-        } else if self.state.active_session.is_none() {
-            if let Some(first) = self.state.sessions.first() {
-                let id = first.id.clone();
-                self.state.open_session(id);
-            }
-        }
     }
 
-    #[cfg(test)]
-    pub fn state(&self) -> &AppState {
-        &self.state
-    }
+    pub fn draw(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Kotak dialog di atas segalanya, jadi `show` dipanggil di awal.
+        dialogs::show(ctx, &mut self.state, &self.colors());
 
-    #[cfg(test)]
-    pub fn state_mut(&mut self) -> &mut AppState {
-        &mut self.state
-    }
-
-    /// Keadaan "jendela disembunyikan ke tray" (hanya untuk test).
-    #[cfg(test)]
-    pub fn hidden_for_test(&self) -> bool {
-        self.hidden
-    }
-
-    /// Padanan klik menu tray "Buka" (hanya untuk test).
-    #[cfg(test)]
-    pub fn show_window_for_test(&mut self, ctx: &egui::Context) {
-        self.show_window(ctx);
-    }
-}
-
-/// Terapkan setelan ke pembaca global sesudah `Prefs::save`.
-///
-/// `Prefs` menulis ke database; di sini kita menyelaraskan auto-scroll yang
-/// dibaca di luar UI. Centang menu tray disamakan di `poll_tray` tiap frame
-/// (setelan bisa berubah dari tab Setelan), dan notifikasi dibaca langsung
-/// dari `arka_core::settings` saat toast dikirim.
-pub fn apply_prefs(state: &mut AppState) {
-    state.chat.auto_scroll = arka_core::settings::auto_scroll();
-    let p = state.prefs.clone();
-    if let Err(e) = p.save() {
-        state.notice = Some(e);
-    }
-}
-
-impl ArkaGui {
-    /// Satu langkah aplikasi: tray, instance kedua, tombol X, lalu gambar.
-    ///
-    /// Dipisah dari `eframe::App::update` supaya unit test bisa menjalankan
-    /// jalur yang sama (termasuk `handle_close`) tanpa jendela sungguhan.
-    pub fn step(&mut self, ctx: &egui::Context) {
-        self.poll_tray(ctx);
-        self.poll_pending(ctx);
-        self.handle_close(ctx);
-        self.draw(ctx);
-    }
-
-    /// Menu tray & klik ikon. Tidak pernah memblok: `try_recv` sekali per frame.
-    fn poll_tray(&mut self, ctx: &egui::Context) {
-        let Some(tray) = &self.tray else { return };
-        tray.set_background(self.state.prefs.background_run);
-        let actions = tray.poll();
-        for action in actions {
-            match action {
-                TrayAction::Show => self.show_window(ctx),
-                TrayAction::ToggleBackground(on) => {
-                    self.state.prefs.background_run = on;
-                    let _ = self.state.prefs.save();
-                }
-                TrayAction::Quit => {
-                    self.force_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-    }
-
-    /// Tampilkan kembali jendela yang disembunyikan ke tray.
-    fn show_window(&mut self, ctx: &egui::Context) {
-        self.hidden = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
-    }
-
-    /// `--open <file>` dari instance kedua: tulis path ke `pending-open.txt`,
-    /// instance pertama memeriksanya tiap 2 detik (bukan tiap frame) lalu
-    /// membuka pratinjau di tab File.
-    fn poll_pending(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        if now - self.pending_checked < 2.0 {
-            return;
-        }
-        self.pending_checked = now;
-        let Some(path) = crate::single::take_pending(&self.state.paths.data_dir) else {
-            return;
-        };
-        // Berkas bisa berada di workspace sesi mana pun, bukan hanya global.
-        let mut roots = vec![self.state.session_workspace(), self.state.workspace()];
-        roots.extend(
-            self.state
-                .all_session_workspaces()
-                .into_iter()
-                .map(|(_, p)| std::path::PathBuf::from(p)),
-        );
-        roots.dedup();
-        let mut last_err = String::new();
-        for root in roots {
-            let rel = path
-                .strip_prefix(&root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            match arka_core::file::stat_at(&root, &rel) {
-                Ok(info) => {
-                    self.state.tab = state::Tab::File;
-                    self.state.files_ui.session_root = Some(root.clone());
-                    self.state.files_ui.dir = rel
-                        .rsplit_once('/')
-                        .map(|(d, _)| d.to_string())
-                        .unwrap_or_default();
-                    self.state.files_ui.preview =
-                        Some(crate::preview::PreviewState::load(&root, &info, ctx));
-                    self.show_window(ctx);
-                    return;
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        self.state.notify(last_err);
-    }
-
-    /// Tombol X: sembunyikan ke tray bila "jalan di latar belakang" aktif.
-    fn handle_close(&mut self, ctx: &egui::Context) {
-        let closing = ctx.input(|i| i.viewport().close_requested());
-        if !closing {
-            return;
-        }
-        if self.force_quit || !self.state.prefs.background_run {
-            return;
-        }
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.hidden = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-    }
-}
-
-impl eframe::App for ArkaGui {
-    /// Ukuran/posisi jendela disimpan `eframe` sendiri; kita simpan setelan UI.
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, eframe::APP_KEY, &self.state.persist());
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.step(ctx);
-    }
-}
-
-impl ArkaGui {
-    /// Satu frame penuh. Semua gambar ada di sini.
-    pub fn draw(&mut self, ctx: &egui::Context) {
-        // Kejadian dari thread agent diproses **sebelum** menggambar, supaya
-        // frame ini sudah menampilkan token yang baru tiba.
         self.poll_engine(ctx);
+        self.drop_files(ctx);
+        self.drop_hint(ctx, &self.colors());
+        self.notice(ctx, &self.colors());
+        self.modal(ctx, &self.colors());
 
+        if !self.hidden {
+            self.sidebar(ctx, &self.colors());
+            self.top_bar(ctx, &self.colors());
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(self.colors().background))
+                .show(ctx, |ui| {
+                    match self.state.tab {
+                        state::Tab::Chat => screens::chat::show(ui, &mut self.state, &self.colors()),
+                        state::Tab::File => screens::files::show(ui, &mut self.state, &self.colors()),
+                        state::Tab::Term => screens::terminal::show(ui, &mut self.state, &self.colors()),
+                        state::Tab::Provider => {
+                            screens::provider::show(ui, &mut self.state, &self.colors())
+                        }
+                        state::Tab::Settings => {
+                            screens::settings::show(ui, &mut self.state, &self.colors())
+                        }
+                    }
+                });
+        }
+
+        self.apply_theme(ctx);
+        self.check_tray(frame);
+        self.check_pending(ctx);
+    }
+
+    fn colors(&self) -> theme::ClayColors {
+        theme::colors_of(&self.state.theme, self.state.lang)
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let scale = ctx.pixels_per_point() as u32;
         let system_dark = ctx.input(|i| i.raw.system_theme) == Some(egui::Theme::Dark);
         let dark = self.state.theme.is_dark(system_dark);
-        let scale = self.state.font_scale.factor();
 
-        let key = (scale.to_bits(), self.state.theme, dark);
-        if self.applied != Some(key) {
-            theme::apply(ctx, scale, self.state.theme);
-            self.applied = Some(key);
-        }
-        let colors = *self.state.theme.colors(system_dark);
-
-        if self.state.notice != self.shown_notice {
-            self.shown_notice = self.state.notice.clone();
-            self.notice_until = ctx.input(|i| i.time) + NOTICE_SECS;
-        }
-
-        self.drop_files(ctx);
-
-        self.sidebar(ctx, &colors);
-        self.top_bar(ctx, &colors);
-
-        if self.state.notice.is_some() {
-            self.notice(ctx, &colors);
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(colors.background))
-            .show(ctx, |ui| {
-                widgets::paint_background(ui, &colors);
-                ui.add_space(theme::SP_SM);
-                match self.state.tab {
-                    state::Tab::Chat => screens::chat::show(ui, &mut self.state, &colors),
-                    state::Tab::Provider => screens::providers::show(ui, &mut self.state, &colors),
-                    state::Tab::File => screens::files::show(ui, &mut self.state, &colors),
-                    state::Tab::Terminal => screens::terminal::show(ui, &mut self.state, &colors),
-                    state::Tab::Settings => screens::settings::show(ui, &mut self.state, &colors),
-                }
+        if self.applied != Some((scale, self.state.theme, dark)) {
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
             });
+            self.applied = Some((scale, self.state.theme, dark));
+        }
+    }
 
-        self.drop_hint(ctx, &colors);
+    fn check_tray(&mut self, frame: &mut eframe::Frame) {
+        if let Some(ref mut tray) = self.tray {
+            match tray.poll() {
+                Some(TrayAction::Show) => {
+                    self.hidden = false;
+                    frame.set_visible(true);
+                    frame.focus();
+                }
+                Some(TrayAction::Hide) => {
+                    self.hidden = true;
+                    frame.set_visible(false);
+                }
+                Some(TrayAction::Quit) => {
+                    self.force_quit = true;
+                    frame.close();
+                }
+                None => {}
+            }
+        }
+    }
 
-        // Kartu persetujuan/pertanyaan menggantung di atas semuanya.
-        dialogs::show(ctx, &mut self.state, &colors);
-
-        self.modal(ctx, &colors);
-
-        // RAM & statistik mesin di-refresh periodik (bukan hanya saat ada
-        // interaksi). Tanpa ini, egui berhenti menggambar frame saat jendela
-        // idle, dan angka RAM di sidebar membeku. `request_repaint_after`
-        // memaksa frame (dan pembacaan cache yang kedaluwarsa) tiap 2 detik.
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+    fn check_pending(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if now > self.pending_checked + 2.0 {
+            self.pending_checked = now;
+            if let Ok(Some(session)) = arka_core::pending::read() {
+                self.state.open_session(session);
+            }
+        }
     }
 
     // ── Seret & lepas dari Explorer ─────────────────────────────────────────
@@ -572,8 +439,8 @@ impl ArkaGui {
         let mut compact: Option<String> = None;
 
         egui::SidePanel::left("sidebar")
-            .exact_width(SIDEBAR_W)
-            .resizable(false)
+            .exact_width(sidebar_width(ctx))
+            .resizable(true)
             .frame(
                 egui::Frame::new()
                     .fill(colors.surface)
@@ -586,7 +453,7 @@ impl ArkaGui {
                             .size(theme::fs(ui, 18.0))
                             .strong(),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         if ui.small_button("\u{2039}").clicked() {
                             open = false;
                         }
@@ -855,7 +722,7 @@ impl ArkaGui {
                         }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let system_dark =
                             ctx.input(|i| i.raw.system_theme) == Some(egui::Theme::Dark);
                         let dark = self.state.theme.is_dark(system_dark);
@@ -913,7 +780,7 @@ impl ArkaGui {
                     if let Some(text) = self.state.notice.clone() {
                         ui.label(RichText::new(text).size(theme::fs(ui, 13.0)));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         if ui.small_button("\u{00D7}").clicked() {
                             self.state.notice = None;
                         }

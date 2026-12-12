@@ -1,8 +1,8 @@
-//! Tab Chat: riwayat sungguhan dari SQLite, streaming, dan kotak pesan.
+﻿//! Tab Chat: riwayat sungguhan dari SQLite, streaming, dan kotak pesan.
 //!
 //! Alur satu pesan (padanan `MainViewModel.send`):
 //! 1. pesan pengguna **disimpan dulu** ke database, baru dikirim ke model;
-//! 2. riwayat dibaca ulang dari database — bukan dari state UI, supaya sesi
+//! 2. riwayat dibaca ulang dari database â€” bukan dari state UI, supaya sesi
 //!    yang baru dipindah tidak mengirim percakapan yang salah;
 //! 3. `Engine::start` menjalankan agent di thread latar, UI tetap 60 fps.
 
@@ -16,7 +16,7 @@ use crate::gui::theme::{self, fs, ClayColors};
 use crate::gui::widgets;
 
 /// Aksi yang dikumpulkan selama menggambar, lalu dijalankan setelah closure
-/// selesai — supaya tidak meminjam `state` dua kali.
+/// selesai â€” supaya tidak meminjam `state` dua kali.
 enum Action {
     None,
     Send,
@@ -68,7 +68,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         Action::Stop => {
             if let Some(sid) = state.active_session.clone() {
                 state.chat.engine.cancel(&sid);
-                state.notify(state.tr("Dihentikan.", "Stopped.", "停止しました。"));
+                state.notify(state.tr("Dihentikan.", "Stopped.", "åœæ­¢ã—ã¾ã—ãŸã€‚"));
             }
         }
         Action::NewSession => state.request_new_session(),
@@ -159,7 +159,7 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
     ui.horizontal(|ui| {
         let title = state
             .active_title()
-            .unwrap_or_else(|| state.tr("Chat", "Chat", "チャット"));
+            .unwrap_or_else(|| state.tr("Chat", "Chat", "ãƒãƒ£ãƒƒãƒˆ"));
         ui.label(RichText::new(title).size(fs(ui, 22.0)).strong());
 
         if running(state) {
@@ -170,7 +170,7 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
             widgets::clay_pill(
                 ui,
                 colors,
-                &state.tr("menjawab…", "answering…", "応答中…"),
+                &state.tr("menjawabâ€¦", "answeringâ€¦", "å¿œç­”ä¸­â€¦"),
                 theme::with_alpha(colors.accent, pulse),
             );
             ui.ctx()
@@ -181,7 +181,7 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
             if widgets::clay_pill_button(
                 ui,
                 colors,
-                &state.tr("+ Sesi baru", "+ New session", "+ 新しいセッション"),
+                &state.tr("+ Sesi baru", "+ New session", "+ æ–°ã—ã„ã‚»ãƒƒã‚·ãƒ§ãƒ³"),
                 colors.accent,
             )
             .clicked()
@@ -204,11 +204,11 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
 /// Popupnya **manual** (`Area`), bukan `ComboBox`: popup ComboBox menutup
 /// diri pada klik pertama, sehingga kotak cari di dalamnya tidak bisa diketik
 /// sama sekali. Di sini popup hanya tertutup lewat pilihan model, tombol
-/// "Ambils/Ketik", Esc, atau klik di luar. "Ketik model…" tetap dialog
+/// "Ambils/Ketik", Esc, atau klik di luar. "Ketik modelâ€¦" tetap dialog
 /// tersendiri supaya bisa difokuskan dengan andal.
 fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
     let current = if state.chat.model.trim().is_empty() {
-        state.tr("model", "model", "モデル")
+        state.tr("model", "model", "ãƒ¢ãƒ‡ãƒ«")
     } else {
         state.chat.model.clone()
     };
@@ -246,7 +246,7 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
         state.tr(
             "Pilih model untuk chat.",
             "Pick a model to chat.",
-            "チャットするモデルを選んでください。",
+            "ãƒãƒ£ãƒƒãƒˆã™ã‚‹ãƒ¢ãƒ‡ãƒ«ã‚’é¸ã‚“ã§ãã ã•ã„ã€‚",
         )
     } else {
         format!("provider: {active_name}")
@@ -272,9 +272,9 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                     .show(ui, |ui| {
                         ui.set_width(popup_w);
                         let cari = state.tr(
-                            "Cari model atau provider…",
-                            "Search model or provider…",
-                            "モデルまたはプロバイダーを検索…",
+                            "Cari model atau providerâ€¦",
+                            "Search model or providerâ€¦",
+                            "ãƒ¢ãƒ‡ãƒ«ã¾ãŸã¯ãƒ—ãƒ­ãƒã‚¤ãƒ€ãƒ¼ã‚’æ¤œç´¢â€¦",
                         );
                         let search_resp = ui.add(
                             egui::TextEdit::singleline(&mut state.chat.model_query)
@@ -337,9 +337,9 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                         if models.is_empty() {
                             ui.label(
                                 RichText::new(state.tr(
-                                    "  belum ada model — ambil dari server",
-                                    "  no models yet — fetch from server",
-                                    "  モデルなし — サーバーから取得",
+                                    "  belum ada model â€” ambil dari server",
+                                    "  no models yet â€” fetch from server",
+                                    "  ãƒ¢ãƒ‡ãƒ«ãªã— â€” ã‚µãƒ¼ãƒãƒ¼ã‹ã‚‰å–å¾—",
                                 ))
                                 .size(fs(ui, 11.5))
                                 .color(colors.muted),
@@ -366,19 +366,19 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                     state.tr(
                         "Belum ada provider. Tambahkan di tab Provider.",
                         "No providers yet. Add one in the Provider tab.",
-                        "プロバイダーがありません。プロバイダータブで追加してください。",
+                        "ãƒ—ãƒ­ãƒã‚¤ãƒ€ãƒ¼ãŒã‚ã‚Šã¾ã›ã‚“ã€‚ãƒ—ãƒ­ãƒã‚¤ãƒ€ãƒ¼ã‚¿ãƒ–ã§è¿½åŠ ã—ã¦ãã ã•ã„ã€‚",
                     )
                 } else if q.is_empty() {
                     state.tr(
                         "Belum ada model. Ambil dari server atau ketik manual.",
                         "No models yet. Fetch them or type one manually.",
-                        "モデルがありません。取得するか手動で入力してください。",
+                        "ãƒ¢ãƒ‡ãƒ«ãŒã‚ã‚Šã¾ã›ã‚“ã€‚å–å¾—ã™ã‚‹ã‹æ‰‹å‹•ã§å…¥åŠ›ã—ã¦ãã ã•ã„ã€‚",
                     )
                 } else {
                     state.tr(
                         "Tidak ada model yang cocok.",
                         "No matching model.",
-                        "一致するモデルがありません。",
+                        "ä¸€è‡´ã™ã‚‹ãƒ¢ãƒ‡ãƒ«ãŒã‚ã‚Šã¾ã›ã‚“ã€‚",
                     )
                 };
                 ui.label(RichText::new(text).size(fs(ui, 12.0)).color(colors.muted));
@@ -392,7 +392,7 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                     &state.tr(
                         "Ambil dari server",
                         "Fetch from server",
-                        "サーバーから取得",
+                        "ã‚µãƒ¼ãƒãƒ¼ã‹ã‚‰å–å¾—",
                     ),
                     colors.muted,
                 )
@@ -405,9 +405,9 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                     ui,
                     colors,
                     &state.tr(
-                        "\u{270E} Ketik model…",
-                        "\u{270E} Type a model…",
-                        "\u{270E} モデルを入力…",
+                        "\u{270E} Ketik modelâ€¦",
+                        "\u{270E} Type a modelâ€¦",
+                        "\u{270E} ãƒ¢ãƒ‡ãƒ«ã‚’å…¥åŠ›â€¦",
                     ),
                     colors.accent,
                 )
@@ -454,7 +454,7 @@ fn manual_model_dialog(
 
     let mut close = false;
     let mut apply = false;
-    egui::Window::new(state.tr("Ketik nama model", "Type a model name", "モデル名を入力"))
+    egui::Window::new(state.tr("Ketik nama model", "Type a model name", "ãƒ¢ãƒ‡ãƒ«åã‚’å…¥åŠ›"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -464,7 +464,7 @@ fn manual_model_dialog(
                 RichText::new(state.tr(
                     "Nama model persis seperti yang dipakai provider, mis. gpt-4o-mini.",
                     "The model name exactly as the provider uses it, e.g. gpt-4o-mini.",
-                    "プロバイダーが使うとおりのモデル名（例: gpt-4o-mini）。",
+                    "ãƒ—ãƒ­ãƒã‚¤ãƒ€ãƒ¼ãŒä½¿ã†ã¨ãŠã‚Šã®ãƒ¢ãƒ‡ãƒ«åï¼ˆä¾‹: gpt-4o-miniï¼‰ã€‚",
                 ))
                 .size(fs(ui, 12.0))
                 .color(colors.muted),
@@ -491,7 +491,7 @@ fn manual_model_dialog(
                 if widgets::clay_button(
                     ui,
                     colors,
-                    &state.tr("Pakai", "Use", "使用"),
+                    &state.tr("Pakai", "Use", "ä½¿ç”¨"),
                     !buf.trim().is_empty(),
                 )
                 .clicked()
@@ -501,7 +501,7 @@ fn manual_model_dialog(
                 if widgets::clay_pill_button(
                     ui,
                     colors,
-                    &state.tr("Batal", "Cancel", "キャンセル"),
+                    &state.tr("Batal", "Cancel", "ã‚­ãƒ£ãƒ³ã‚»ãƒ«"),
                     colors.muted,
                 )
                 .clicked()
@@ -609,7 +609,7 @@ fn one_line(text: &str, max: usize) -> String {
         joined
     } else {
         let mut s: String = joined.chars().take(max).collect();
-        s.push('…');
+        s.push('â€¦');
         s
     }
 }
@@ -648,9 +648,9 @@ fn activity_panel(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
                 ui.label(RichText::new("\u{2713}").size(fs(ui, 13.0)).color(colors.success));
             }
             let title = if running {
-                state.tr("Mengerjakan…", "Working…", "作業中…")
+                state.tr("Mengerjakanâ€¦", "Workingâ€¦", "ä½œæ¥­ä¸­â€¦")
             } else {
-                state.tr("Selesai", "Done", "完了")
+                state.tr("Selesai", "Done", "å®Œäº†")
             };
             ui.label(
                 RichText::new(title)
@@ -664,7 +664,7 @@ fn activity_panel(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
                 &format!(
                     "{} {} \u{00B7} {}",
                     steps.len(),
-                    state.tr("langkah", "steps", "ステップ"),
+                    state.tr("langkah", "steps", "ã‚¹ãƒ†ãƒƒãƒ—"),
                     fmt_duration(total)
                 ),
                 colors.muted,
@@ -772,7 +772,7 @@ fn activity_panel(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
 }
 
 fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
-    // Pill "membalas pesan …", sama seperti kutipan di Android. Klik silang
+    // Pill "membalas pesan â€¦", sama seperti kutipan di Android. Klik silang
     // membatalkan reply sebelum pesan dikirim.
     if let Some(target) = state.chat.reply_target.clone() {
         let excerpt = state
@@ -783,11 +783,11 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
             .map(|m| arka_core::agent::reply_excerpt(&m.content));
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("↩ {}", excerpt.unwrap_or_else(|| target.clone())))
+                RichText::new(format!("â†© {}", excerpt.unwrap_or_else(|| target.clone())))
                     .size(fs(ui, 11.0))
                     .color(colors.accent),
             );
-            if ui.small_button("×").clicked() {
+            if ui.small_button("Ã—").clicked() {
                 state.chat.reply_target = None;
             }
         });
@@ -876,7 +876,7 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
                 .on_hover_text(state.tr(
                     "Lampirkan berkas untuk dikirim ke model",
                     "Attach a file to send to the model",
-                    "モデルに送るファイルを添付",
+                    "ãƒ¢ãƒ‡ãƒ«ã«é€ã‚‹ãƒ•ã‚¡ã‚¤ãƒ«ã‚’æ·»ä»˜",
                 ))
                 .clicked()
             {
@@ -884,9 +884,9 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
             }
 
             let hint = state.tr(
-                "Tulis pesan… (Enter kirim, Shift+Enter baris baru)",
-                "Type a message… (Enter sends, Shift+Enter adds a line)",
-                "メッセージを入力… (Enter で送信、Shift+Enter で改行)",
+                "Tulis pesanâ€¦ (Enter kirim, Shift+Enter baris baru)",
+                "Type a messageâ€¦ (Enter sends, Shift+Enter adds a line)",
+                "ãƒ¡ãƒƒã‚»ãƒ¼ã‚¸ã‚’å…¥åŠ›â€¦ (Enter ã§é€ä¿¡ã€Shift+Enter ã§æ”¹è¡Œ)",
             );
             let resp = ui.add_sized(
                 [w, 40.0 * theme::scale_of(ui.ctx())],
@@ -914,9 +914,9 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
             }
 
             let label = if busy {
-                state.tr("Stop", "Stop", "停止")
+                state.tr("Stop", "Stop", "åœæ­¢")
             } else {
-                state.tr("Kirim", "Send", "送信")
+                state.tr("Kirim", "Send", "é€ä¿¡")
             };
             if widgets::clay_button(ui, colors, &label, true).clicked() {
                 *action = if busy { Action::Stop } else { Action::Send };
@@ -929,7 +929,7 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
             if ui
                 .checkbox(
                     &mut auto,
-                    RichText::new(state.tr("Ikuti bawah", "Auto-scroll", "自動スクロール"))
+                    RichText::new(state.tr("Ikuti bawah", "Auto-scroll", "è‡ªå‹•ã‚¹ã‚¯ãƒ­ãƒ¼ãƒ«"))
                         .size(fs(ui, 11.5)),
                 )
                 .changed()
@@ -958,7 +958,7 @@ fn empty_state(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         ui.vertical_centered(|ui| {
             ui.add_space(theme::SP_SM);
             ui.label(
-                RichText::new(state.tr("Halo, aku Arka", "Hi, I'm Arka", "こんにちは、Arka です"))
+                RichText::new(state.tr("Halo, aku Arka", "Hi, I'm Arka", "ã“ã‚“ã«ã¡ã¯ã€Arka ã§ã™"))
                     .size(fs(ui, 20.0))
                     .strong(),
             );
@@ -967,7 +967,7 @@ fn empty_state(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
                 RichText::new(state.tr(
                     "Aku bisa menjalankan perintah PowerShell di PC ini.",
                     "I can run PowerShell commands on this PC.",
-                    "この PC で PowerShell コマンドを実行できます。",
+                    "ã“ã® PC ã§ PowerShell ã‚³ãƒžãƒ³ãƒ‰ã‚’å®Ÿè¡Œã§ãã¾ã™ã€‚",
                 ))
                 .size(fs(ui, 14.0))
                 .color(colors.muted),
@@ -979,17 +979,17 @@ fn empty_state(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             state.tr(
                 "Cek versi Python",
                 "Check Python version",
-                "Python のバージョンを確認",
+                "Python ã®ãƒãƒ¼ã‚¸ãƒ§ãƒ³ã‚’ç¢ºèª",
             ),
             state.tr(
                 "Daftar isi folder kerja",
                 "List workspace files",
-                "ワークスペースの一覧",
+                "ãƒ¯ãƒ¼ã‚¯ã‚¹ãƒšãƒ¼ã‚¹ã®ä¸€è¦§",
             ),
             state.tr(
                 "Lihat penggunaan disk",
                 "Show disk usage",
-                "ディスク使用量を表示",
+                "ãƒ‡ã‚£ã‚¹ã‚¯ä½¿ç”¨é‡ã‚’è¡¨ç¤º",
             ),
         ];
         ui.horizontal_wrapped(|ui| {
@@ -1003,7 +1003,7 @@ fn empty_state(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     });
 }
 
-// ── Pengiriman ──────────────────────────────────────────────────────────────
+// â”€â”€ Pengiriman â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Kirim isi kotak pesan. Menyimpan pesan pengguna dulu, baru memanggil model.
 pub fn send(state: &mut AppState, ctx: &egui::Context) {
@@ -1011,7 +1011,7 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
         state.notify(state.tr(
             "Buat sesi baru dulu.",
             "Create a session first.",
-            "先にセッションを作成してください。",
+            "å…ˆã«ã‚»ãƒƒã‚·ãƒ§ãƒ³ã‚’ä½œæˆã—ã¦ãã ã•ã„ã€‚",
         ));
         return;
     };
@@ -1123,11 +1123,11 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
     state.chat.engine.start(req, ctx.clone());
 }
 
-// ── Lampiran berkas ─────────────────────────────────────────────────────────
+// â”€â”€ Lampiran berkas â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Lampirkan berkas lewat dialog Windows (Explorer).
 ///
-/// Berkas di sini **dikirim ke model**, bukan diimpor ke workspace — jadi yang
+/// Berkas di sini **dikirim ke model**, bukan diimpor ke workspace â€” jadi yang
 /// benar adalah dialog "buka berkas" bawaan OS, bukan pemilih folder kerja.
 /// Pemilih di dalam aplikasi hanya dipakai kalau platform tidak punya dialog
 /// OS (pengembangan di Linux), supaya UI tetap bisa diuji tanpa GTK.
@@ -1164,7 +1164,7 @@ fn attach_via_dialog(state: &mut AppState) {
     }
 }
 
-// ── Pemilih berkas ──────────────────────────────────────────────────────────
+// â”€â”€ Pemilih berkas â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Tebak jenis berkas dari ekstensi (sama seperti `ui::file_preview` di core).
 fn kind_of(path: &std::path::Path) -> &'static str {
@@ -1182,7 +1182,7 @@ fn kind_of(path: &std::path::Path) -> &'static str {
     }
 }
 
-/// Bentuk [`Attachment`] dari path di disk — dipakai pemilih berkas.
+/// Bentuk [`Attachment`] dari path di disk â€” dipakai pemilih berkas.
 pub fn attachment_from(path: &std::path::Path) -> Attachment {
     Attachment {
         name: path
