@@ -93,6 +93,7 @@ fun SettingsScreen(vm: MainViewModel) {
     val ocStatus by vm.opencodeStatus.collectAsState()
     val ocProgress by vm.opencodeProgress.collectAsState()
     val ocBusy by vm.opencodeBusy.collectAsState()
+    val ocLatest by vm.ocLatest.collectAsState()
     val context = LocalContext.current
 
     var stats by remember { mutableStateOf<SystemStats?>(null) }
@@ -111,7 +112,10 @@ fun SettingsScreen(vm: MainViewModel) {
     var ocReply by remember { mutableStateOf("") }
     var ocAsking by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) { vm.refreshOpenCode() }
+    LaunchedEffect(Unit) {
+        vm.refreshOpenCode()
+        vm.refreshOpenCodeLatest()
+    }
 
     // Statistik dimuat ulang berkala supaya angka selalu real-time, bukan
     // hanya sekali saat layar dibuka. Loop berhenti otomatis begitu
@@ -523,6 +527,25 @@ fun SettingsScreen(vm: MainViewModel) {
                     style = MaterialTheme.typography.labelSmall,
                     color = clay.muted,
                 )
+                ocLatest?.let { latest ->
+                    Text(
+                        if (latest.updateAvailable) {
+                            tr(
+                                "Pembaruan tersedia: v${latest.latest}",
+                                "Update available: v${latest.latest}",
+                                "更新あり: v${latest.latest}",
+                            )
+                        } else {
+                            tr(
+                                "Engine sudah versi terbaru (v${latest.latest ?: "?"})",
+                                "Engine is up to date (v${latest.latest ?: "?"})",
+                                "エンジンは最新です（v${latest.latest ?: "?"}）",
+                            )
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (latest.updateAvailable) clay.accent else clay.muted,
+                    )
+                }
                 ocProgress?.let { (pct, label) ->
                     Text(
                         "$label ($pct%)",
@@ -546,8 +569,20 @@ fun SettingsScreen(vm: MainViewModel) {
                             enabled = !ocBusy && st?.installed == true,
                         ) { Text(tr("Mulai server", "Start server", "サーバーを開始")) }
                     }
-                    TextButton(onClick = { vm.refreshOpenCode() }, enabled = !ocBusy) {
+                    TextButton(
+                        onClick = {
+                            vm.refreshOpenCode()
+                            vm.refreshOpenCodeLatest()
+                        },
+                        enabled = !ocBusy,
+                    ) {
                         Text(tr("Segarkan", "Refresh", "更新"))
+                    }
+                    TextButton(
+                        onClick = { vm.updateOpenCode() },
+                        enabled = !ocBusy && ocLatest?.updateAvailable == true,
+                    ) {
+                        Text(tr("Perbarui engine", "Update engine", "エンジンを更新"))
                     }
                 }
                 val tail = st?.logTail.orEmpty()

@@ -174,6 +174,14 @@ data class OpenCodeEngineStatus(
  */
 const val OPENCODE_LOCAL_PROVIDER_ID = "__opencode_local__"
 
+/** Hasil cek versi terbaru engine OpenCode dari registry npm. */
+@Serializable
+data class OpenCodeLatestStatus(
+    val latest: String? = null,
+    val installed: String? = null,
+    val updateAvailable: Boolean = false,
+)
+
 /** Satu integrasi yang bisa dihubungkan di server OpenCode (login OAuth/key). */
 data class OpenCodeIntegrationUi(
     val id: String,

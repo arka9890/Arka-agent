@@ -23,6 +23,7 @@ import com.arka.agent.core.OpenCodeFormFieldUi
 import com.arka.agent.core.OpenCodeFormOptionUi
 import com.arka.agent.core.OpenCodeFormUi
 import com.arka.agent.core.OpenCodeIntegrationUi
+import com.arka.agent.core.OpenCodeLatestStatus
 import com.arka.agent.core.OpenCodeModelUi
 import com.arka.agent.core.OpenCodeOAuthAttemptUi
 import com.arka.agent.core.OpenCodePermissionUi
@@ -237,6 +238,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _opencodeStatus = MutableStateFlow<OpenCodeEngineStatus?>(null)
     val opencodeStatus: StateFlow<OpenCodeEngineStatus?> = _opencodeStatus.asStateFlow()
+
+    private val _ocLatest = MutableStateFlow<OpenCodeLatestStatus?>(null)
+    val ocLatest: StateFlow<OpenCodeLatestStatus?> = _ocLatest.asStateFlow()
 
     private val _opencodeProgress = MutableStateFlow<Pair<Int, String>?>(null)
     val opencodeProgress: StateFlow<Pair<Int, String>?> = _opencodeProgress.asStateFlow()
@@ -1097,6 +1101,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshOpenCode() = viewModelScope.launch {
         runCatching { repo.opencodeStatus() }.onSuccess { _opencodeStatus.value = it }
+    }
+
+    /** Cek versi engine terbaru di registry npm (network, dipanggil eksplisit). */
+    fun refreshOpenCodeLatest() = viewModelScope.launch {
+        runCatching { repo.opencodeLatest() }
+            .onSuccess { _ocLatest.value = it }
+            .onFailure { notify(it.message ?: "Gagal memeriksa pembaruan engine") }
+    }
+
+    fun updateOpenCode() {
+        if (_opencodeBusy.value || _ocBusy.value || _opencodeProgress.value != null) {
+            notify("Engine sedang sibuk.")
+            return
+        }
+        _opencodeBusy.value = true
+        _opencodeProgress.value = 0 to "Memeriksa pembaruan…"
+        viewModelScope.launch {
+            val result = repo.opencodeUpdate(
+                onProgress = { percent, label -> _opencodeProgress.value = percent to label },
+            )
+            _opencodeProgress.value = null
+            _opencodeBusy.value = false
+            result
+                .onSuccess { notify("Engine OpenCode diperbarui.") }
+                .onFailure { notify(it.message ?: "Pembaruan engine gagal") }
+            refreshOpenCode()
+            refreshOpenCodeLatest()
+        }
     }
 
     fun installOpenCode() {

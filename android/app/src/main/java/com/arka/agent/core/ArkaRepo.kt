@@ -569,6 +569,28 @@ class ArkaRepo(private val context: Context) {
 
     suspend fun opencodeStop(): String = io { Arka.opencodeStop() }
 
+    suspend fun opencodeLatest(): OpenCodeLatestStatus = io {
+        json.decodeFromString(Arka.opencodeLatestJson())
+    }
+
+    suspend fun opencodeUpdate(
+        onProgress: (Int, String) -> Unit,
+        onOutput: (String) -> Unit = {},
+    ): Result<Unit> = io {
+        runCatching {
+            var error: String? = null
+            Arka.opencodeUpdate(object : Arka.InstallCallback {
+                override fun onProgress(percent: Int, label: String) = onProgress(percent, label)
+                override fun onOutput(chunk: String) = onOutput(chunk)
+                override fun onError(message: String) {
+                    error = message
+                }
+            })
+            error?.let { throw IllegalStateException(it) }
+            Unit
+        }
+    }
+
     /** Satu permintaan ke server OpenCode lokal; body respons apa adanya. */
     suspend fun opencodeHttp(
         method: String,

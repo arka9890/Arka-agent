@@ -148,6 +148,8 @@ object Arka {
     external fun opencodeStart(workspace: String): String
     external fun opencodeStop(): String
     external fun opencodeHttp(method: String, path: String, body: String, timeoutSecs: Int): String
+    external fun opencodeLatestJson(): String
+    external fun opencodeUpdate(cb: InstallCallback)
 
     // --------------------------------------------------------- setting
     external fun settingsJson(): String

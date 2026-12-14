@@ -1207,6 +1207,36 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeHttp<'local>(
     })
 }
 
+/// Cek versi engine terbaru dari registry npm: {latest, installed, updateAvailable}.
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeLatestJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    json_result(&mut env, || opencode_engine::latest_json())
+}
+
+/// Perbarui engine ke rilis terbaru lalu restart server bila sedang jalan.
+/// Progres lewat InstallCallback; batal lewat `cancelInstall`.
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeUpdate<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    cb: JObject<'local>,
+) {
+    install_cancel().store(false, Ordering::SeqCst);
+    let token = cancel_token(install_cancel());
+    let events = JniEvents::new(env, cb);
+    let result = opencode_engine::update(
+        |percent, label| events.progress(percent, label),
+        token.as_ref(),
+    );
+    token.store(true, Ordering::SeqCst);
+    if let Err(e) = result {
+        events.error(&e);
+    }
+}
+
 /// Pustaka GL vendor yang menandakan GPU mana yang dipakai perangkat.
 const VENDOR_GL_LIBS: &[&str] = &[
     "/vendor/lib64/egl/libGLES_mali.so",

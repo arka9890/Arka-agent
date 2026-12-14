@@ -126,15 +126,16 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-fn download_url(pkg: &str) -> String {
+fn download_url(pkg: &str, version: &str) -> String {
     let base = pkg.rsplit('/').next().unwrap_or(pkg);
-    format!("https://registry.npmjs.org/{pkg}/-/{base}-{VERSION}.tgz")
+    format!("https://registry.npmjs.org/{pkg}/-/{base}-{version}.tgz")
 }
 
 /// Unduh satu paket, verifikasi sha512 sambil jalan, kembalikan path arsip.
 fn download_pkg(
     pkg: &str,
-    pinned: &str,
+    url: &str,
+    pinned: Option<&str>,
     target: &std::path::Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(i32, &str),
@@ -144,7 +145,7 @@ fn download_pkg(
         .build()
         .map_err(|e| format!("Gagal membuat klien unduh: {e}"))?;
     let mut resp = client
-        .get(download_url(pkg))
+        .get(url)
         .header("User-Agent", "arka-agent-android")
         .send()
         .map_err(|e| format!("Gagal mengunduh engine: {e}"))?;
@@ -178,9 +179,11 @@ fn download_pkg(
         }
     }
     let got = format!("sha512-{}", b64_encode(&hasher.finalize()));
-    if !got.eq_ignore_ascii_case(pinned) {
-        let _ = fs::remove_file(target);
-        return Err(format!("Checksum {pkg} tidak cocok (unduhan rusak?)"));
+    if let Some(pinned) = pinned {
+        if !got.eq_ignore_ascii_case(pinned) {
+            let _ = fs::remove_file(target);
+            return Err(format!("Checksum {pkg} tidak cocok (unduhan rusak?)"));
+        }
     }
     if read < 1_000_000 {
         let _ = fs::remove_file(target);
@@ -248,8 +251,114 @@ pub fn version() -> Option<String> {
     None
 }
 
-/// Unduh + verifikasi + ekstrak engine. Mengembalikan versi terpasang.
-pub fn install<F: FnMut(i32, &str)>(
+/// Rilis engine hasil resolusi registry npm (versi + integritas + tarball).
+struct ReleaseInfo {
+    version: String,
+    gnu_integrity: Option<String>,
+    gnu_tarball: Option<String>,
+    musl_integrity: Option<String>,
+    musl_tarball: Option<String>,
+}
+
+fn version_core(v: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in v.chars() {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            out.push(cur.parse().unwrap_or(0));
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.parse().unwrap_or(0));
+    }
+    out
+}
+
+fn is_newer(latest: &str, installed: Option<&str>) -> bool {
+    let a = version_core(latest);
+    if a.is_empty() {
+        return false;
+    }
+    let Some(inst) = installed else {
+        return true;
+    };
+    let b = version_core(inst);
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("Gagal membuat klien: {e}"))?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "arka-agent-android")
+        .send()
+        .map_err(|e| format!("Gagal menghubungi registry npm: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} dari registry npm", resp.status()));
+    }
+    resp.json().map_err(|e| format!("Respons registry tidak valid: {e}"))
+}
+
+fn fetch_package_meta(
+    pkg: &str,
+    version: &str,
+) -> (Option<String>, Option<String>) {
+    let url = format!("https://registry.npmjs.org/{pkg}/{version}");
+    let Ok(v) = fetch_json(&url) else {
+        return (None, None);
+    };
+    (
+        v["dist"]["integrity"].as_str().map(str::to_string),
+        v["dist"]["tarball"].as_str().map(str::to_string),
+    )
+}
+
+/// Resolusi rilis terbaru dari registry npm (`@opencode/cli` dist-tag latest).
+fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+    let meta = fetch_json("https://registry.npmjs.org/@opencode/cli/latest")?;
+    let version = meta["version"]
+        .as_str()
+        .ok_or_else(|| "Registry npm tidak mengembalikan versi".to_string())?
+        .to_string();
+    let (gnu_integrity, gnu_tarball) = fetch_package_meta(PKG_GNU, &version);
+    let (musl_integrity, musl_tarball) = fetch_package_meta(PKG_MUSL, &version);
+    Ok(ReleaseInfo {
+        version,
+        gnu_integrity,
+        gnu_tarball,
+        musl_integrity,
+        musl_tarball,
+    })
+}
+
+/// Status pembaruan sebagai JSON untuk UI: versi terbaru vs terpasang.
+pub fn latest_json() -> Result<String, String> {
+    let rel = fetch_latest_release()?;
+    let installed = stored_version().or_else(version);
+    let update_available = is_newer(&rel.version, installed.as_deref());
+    Ok(json!({
+        "latest": rel.version,
+        "installed": installed,
+        "updateAvailable": update_available,
+    })
+    .to_string())
+}
+
+fn install_inner<F: FnMut(i32, &str)>(
+    release: &ReleaseInfo,
     mut progress: F,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
@@ -261,11 +370,31 @@ pub fn install<F: FnMut(i32, &str)>(
     let archive = dir.join("opencode.tgz");
     let binary = binary_path()?;
 
+    let pinned_fallback = |pkg: &str| -> Option<&'static str> {
+        if release.version == VERSION {
+            match pkg {
+                PKG_GNU => Some(PINNED_GNU),
+                PKG_MUSL => Some(PINNED_MUSL),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    let candidates = [
+        (PKG_GNU, &release.gnu_tarball, &release.gnu_integrity),
+        (PKG_MUSL, &release.musl_tarball, &release.musl_integrity),
+    ];
+
     let mut last_err: Option<String> = None;
     let mut ok = false;
-    for (pkg, pinned) in [(PKG_GNU, PINNED_GNU), (PKG_MUSL, PINNED_MUSL)] {
+    for (pkg, tarball, integrity) in candidates {
+        let url = tarball
+            .clone()
+            .unwrap_or_else(|| download_url(pkg, &release.version));
+        let expected = integrity.as_deref().or_else(|| pinned_fallback(pkg));
         progress(0, "Mengunduh engine OpenCode…");
-        match download_pkg(pkg, pinned, &archive, cancel, &mut progress) {
+        match download_pkg(pkg, &url, expected, &archive, cancel, &mut progress) {
             Ok(()) => {
                 ok = true;
                 break;
@@ -290,6 +419,43 @@ pub fn install<F: FnMut(i32, &str)>(
         let _ = fs::write(&vf, &version);
     }
     progress(100, "Engine siap");
+    Ok(version)
+}
+
+/// Pasang engine versi pinned ([VERSION]) — dipakai instalasi pertama.
+pub fn install<F: FnMut(i32, &str)>(
+    progress: F,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let release = ReleaseInfo {
+        version: VERSION.to_string(),
+        gnu_integrity: Some(PINNED_GNU.to_string()),
+        gnu_tarball: None,
+        musl_integrity: Some(PINNED_MUSL.to_string()),
+        musl_tarball: None,
+    };
+    install_inner(&release, progress, cancel)
+}
+
+/// Perbarui engine ke rilis terbaru dari registry npm lalu restart server
+/// (di workspace yang terakhir dipakai) agar binary baru yang berjalan.
+pub fn update<F: FnMut(i32, &str)>(
+    progress: F,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let release = fetch_latest_release()?;
+    let current = stored_version().or_else(version);
+    if !is_newer(&release.version, current.as_deref()) {
+        return Ok(current.unwrap_or_else(|| release.version.clone()));
+    }
+    let was_running = running() || healthy_on(current_port());
+    if was_running {
+        stop()?;
+    }
+    let version = install_inner(&release, progress, cancel)?;
+    if was_running {
+        start_for_workspace(&launched_workspace())?;
+    }
     Ok(version)
 }
 
