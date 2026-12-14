@@ -16,8 +16,12 @@ import com.arka.agent.core.FileInfo
 import com.arka.agent.core.Message
 import com.arka.agent.core.OpenCodeChatItem
 import com.arka.agent.core.OpenCodeEngineStatus
+import com.arka.agent.core.OpenCodeIntegrationUi
+import com.arka.agent.core.OpenCodeModelUi
+import com.arka.agent.core.OpenCodeOAuthAttemptUi
 import com.arka.agent.core.OpenCodePermissionUi
 import com.arka.agent.core.OpenCodeSessionUi
+import com.arka.agent.core.OPENCODE_LOCAL_PROVIDER_ID
 import com.arka.agent.core.Provider
 import com.arka.agent.core.ProviderStats
 import com.arka.agent.core.QuestionRequest
@@ -255,20 +259,100 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var ocInterrupt = false
 
-    /**
-     * Tab Chat memakai backend OpenCode lokal (bukan loop Arka) bila true.
-     * Disimpan di settings supaya pilihan bertahan antar start.
-     */
-    private val _chatViaOpenCode = MutableStateFlow(false)
-    val chatViaOpenCode: StateFlow<Boolean> = _chatViaOpenCode.asStateFlow()
+    // OpenCode lokal bukan mode terpisah lagi: ia satu provider
+    // (OPENCODE_LOCAL_PROVIDER_ID) yang dipilih per sesi lewat dropdown
+    // model yang sama seperti provider lain. Sesi yang provider_id-nya itu
+    // dikirim lewat engine; sesi lain lewat loop Arka. Tidak ada flag global.
 
-    fun setChatViaOpenCode(on: Boolean) {
-        _chatViaOpenCode.value = on
-        updateSetting("chat_via_opencode", on.toString())
-        if (on) {
-            refreshOpenCode()
-            refreshOpenCodeSessions()
-            ensureOpenCodeServer()
+    private val _ocModels = MutableStateFlow<List<OpenCodeModelUi>>(emptyList())
+    val ocModels: StateFlow<List<OpenCodeModelUi>> = _ocModels.asStateFlow()
+
+    private val _ocIntegrations = MutableStateFlow<List<OpenCodeIntegrationUi>>(emptyList())
+    val ocIntegrations: StateFlow<List<OpenCodeIntegrationUi>> = _ocIntegrations.asStateFlow()
+
+    private val _ocOAuthAttempt = MutableStateFlow<OpenCodeOAuthAttemptUi?>(null)
+    val ocOAuthAttempt: StateFlow<OpenCodeOAuthAttemptUi?> = _ocOAuthAttempt.asStateFlow()
+
+    private val _ocOAuthStatus = MutableStateFlow("")
+    val ocOAuthStatus: StateFlow<String> = _ocOAuthStatus.asStateFlow()
+
+    /** Sesi Arka yang sedang dibuka adalah sesi provider lokal OpenCode. */
+    fun isLocalOpenCodeSession(): Boolean =
+        _sessions.value.firstOrNull { it.id == _currentSessionId.value }?.providerId ==
+            OPENCODE_LOCAL_PROVIDER_ID
+
+    /**
+     * Dipanggil UI saat sesi provider lokal dibuka: pastikan engine sehat
+     * di workspace sesi ini, muat sesi OpenCode yang terpetakan, dan
+     * segarkan daftar model dari server.
+     */
+    fun onLocalProviderSessionShown() {
+        ensureOpenCodeServer()
+        val arkaId = _currentSessionId.value
+        if (arkaId != null && _ocSessionId.value == null) {
+            val mapped = _settings.value["oc_session_for_$arkaId"]?.takeIf { it.isNotBlank() }
+            if (mapped != null) {
+                _ocSessionId.value = mapped
+                loadOpenCodeMessages()
+            }
+        }
+        refreshOpenCodeSessions(selectFirst = false)
+        refreshOpenCodeModels()
+    }
+
+    /** Pilih OpenCode lokal sebagai provider sesi saat ini. */
+    fun setLocalOpenCodeProvider() {
+        val cur = _sessions.value.firstOrNull { it.id == _currentSessionId.value }
+        setSessionModel(
+            OPENCODE_LOCAL_PROVIDER_ID,
+            cur?.model?.takeIf { it.contains('/') } ?: "",
+        )
+        onLocalProviderSessionShown()
+    }
+
+    /** Segarkan daftar model dari server OpenCode (`GET /api/model`). */
+    fun refreshOpenCodeModels() = viewModelScope.launch {
+        runCatching {
+            val raw = repo.opencodeHttp("GET", "/api/model", "", 30)
+            val arr = dataArrayOf(raw) ?: return@runCatching
+            val out = mutableListOf<OpenCodeModelUi>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val mid = o.optString("id")
+                val pid = o.optString("providerID")
+                if (mid.isBlank() || pid.isBlank()) continue
+                out.add(
+                    OpenCodeModelUi(
+                        id = mid,
+                        providerID = pid,
+                        name = o.optString("name").ifBlank { mid },
+                    ),
+                )
+            }
+            _ocModels.value = out.sortedWith(
+                compareBy({ it.providerID.lowercase() }, { it.name.lowercase() })
+            )
+        }
+    }
+
+    /** Ganti model sesi OpenCode yang sedang aktif (server-side switch). */
+    fun setOpenCodeSessionModel(entry: String) {
+        setSessionModel(OPENCODE_LOCAL_PROVIDER_ID, entry)
+        val sid = _ocSessionId.value ?: return
+        val parts = entry.split("/", limit = 2)
+        if (parts.size != 2) return
+        viewModelScope.launch {
+            runCatching {
+                val body = org.json.JSONObject()
+                    .put(
+                        "model",
+                        org.json.JSONObject()
+                            .put("id", parts[1])
+                            .put("providerID", parts[0]),
+                    )
+                    .toString()
+                repo.opencodeHttp("POST", "/api/session/$sid/model", body, 30)
+            }
         }
     }
 
@@ -318,8 +402,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // Dimuat berurutan (bukan lewat refreshXxx yang melempar coroutine
             // baru) supaya state di bawah sudah terisi saat dipakai.
             _settings.value = runCatching { repo.settings() }.getOrDefault(emptyMap())
-            _chatViaOpenCode.value = _settings.value["chat_via_opencode"] == "true"
-            if (_chatViaOpenCode.value) refreshOpenCodeSessions()
             _providers.value = runCatching { repo.providers() }.getOrDefault(emptyList())
             _providerStats.value = runCatching { repo.providerStats() }.getOrDefault(emptyList())
             _sessions.value = runCatching { repo.sessions() }.getOrDefault(emptyList())
@@ -476,9 +558,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun newSession(workspace: String = "") = viewModelScope.launch {
         val provider = _providers.value.firstOrNull { it.isDefault } ?: _providers.value.firstOrNull()
+        // Sesi baru mewarisi provider sesi sekarang: kalau sedang di
+        // OpenCode lokal, sesi baru juga OpenCode lokal (bukan default Arka).
+        val current = _sessions.value.firstOrNull { it.id == _currentSessionId.value }
+        val inheritLocal = current?.providerId == OPENCODE_LOCAL_PROVIDER_ID
         runCatching {
             val ws = workspace.ifBlank { repo.newSessionWorkspace() }
-            val s = repo.createSession("Sesi baru", provider?.id, provider?.model, ws)
+            val s = repo.createSession(
+                "Sesi baru",
+                if (inheritLocal) OPENCODE_LOCAL_PROVIDER_ID else provider?.id,
+                if (inheritLocal) current?.model else provider?.model,
+                ws,
+            )
             // Tunggu daftar sesi terisi dulu supaya UI tidak sempat menampilkan
             // layar "belum ada sesi" setelah menekan tombol buat sesi.
             reloadSessions()
@@ -1168,7 +1259,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             var sid: String? = null
             try {
+                // Petakan sesi Arka -> sesi OpenCode supaya satu sesi chat
+                // Arka selalu membuka percakapan OpenCode yang sama.
+                val arkaId = _currentSessionId.value
+                if (_ocSessionId.value == null && arkaId != null) {
+                    _settings.value["oc_session_for_$arkaId"]
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { _ocSessionId.value = it }
+                }
                 sid = _ocSessionId.value ?: createOpenCodeSessionInternal()
+                // Terapkan model sesi (bentuk providerID/modelID) di server.
+                val entry = _sessions.value.firstOrNull { it.id == arkaId }
+                    ?.model?.takeIf { it.contains('/') }
+                if (entry != null) {
+                    val parts = entry.split("/", limit = 2)
+                    runCatching {
+                        val body = org.json.JSONObject()
+                            .put(
+                                "model",
+                                org.json.JSONObject()
+                                    .put("id", parts[1])
+                                    .put("providerID", parts[0]),
+                            )
+                            .toString()
+                        repo.opencodeHttp("POST", "/api/session/$sid/model", body, 30)
+                    }
+                }
                 val body = org.json.JSONObject().put("text", q).toString()
                 repo.opencodeHttp("POST", "/api/session/$sid/prompt", body, 30)
                 val deadline = System.currentTimeMillis() + 900_000
@@ -1220,6 +1336,155 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .onFailure { notify(it.message ?: "Gagal menjawab izin") }
     }
 
+    // ------------------------------------------------- login OAuth OpenCode
+    //
+    // Alur sama dengan Arkacode: GET /api/integration -> POST connect/oauth
+    // (dapat URL otorisasi) -> buka browser -> poll status -> complete
+    // (mode "code" diselesaikan manual dengan kode dari browser). Setelah
+    // complete, server di-restart agar kredensial baru termuat.
+
+    fun refreshOpenCodeIntegrations() = viewModelScope.launch {
+        runCatching {
+            val raw = repo.opencodeHttp("GET", "/api/integration", "", 30)
+            val arr = dataArrayOf(raw) ?: return@runCatching
+            val out = mutableListOf<OpenCodeIntegrationUi>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id")
+                if (id.isBlank()) continue
+                var oauthMethod: String? = null
+                val methods = o.optJSONArray("methods")
+                if (methods != null) {
+                    for (j in 0 until methods.length()) {
+                        val m = methods.optJSONObject(j) ?: continue
+                        if (m.optString("type") == "oauth" && oauthMethod == null) {
+                            oauthMethod = m.optString("id").takeIf { it.isNotBlank() }
+                        }
+                    }
+                }
+                val conns = o.optJSONArray("connections")
+                out.add(
+                    OpenCodeIntegrationUi(
+                        id = id,
+                        name = o.optString("name").ifBlank { id },
+                        connected = conns != null && conns.length() > 0,
+                        oauthMethodId = oauthMethod,
+                    ),
+                )
+            }
+            _ocIntegrations.value = out
+        }.onFailure { notify(it.message ?: "Gagal memuat integrasi OpenCode") }
+    }
+
+    fun beginOpenCodeOAuth(
+        integrationId: String,
+        methodId: String,
+        openUrl: (String) -> Unit,
+    ) = viewModelScope.launch {
+        _ocOAuthStatus.value = "Memulai login browser…"
+        runCatching {
+            val enc = java.net.URLEncoder.encode(integrationId, "UTF-8")
+            val body = org.json.JSONObject()
+                .put("methodID", methodId)
+                .put("answer", org.json.JSONObject())
+                .toString()
+            val raw = repo.opencodeHttp("POST", "/api/integration/$enc/connect/oauth", body, 30)
+            val root = org.json.JSONObject(raw)
+            val o = root.optJSONObject("data") ?: root
+            OpenCodeOAuthAttemptUi(
+                attemptID = o.optString("attemptID"),
+                url = o.optString("url"),
+                instructions = o.optString("instructions"),
+                mode = o.optString("mode").ifBlank { "auto" },
+                integrationId = integrationId,
+            )
+        }.onSuccess { att ->
+            if (att.attemptID.isBlank()) {
+                _ocOAuthStatus.value = "Server tidak mengembalikan attempt OAuth"
+                return@onSuccess
+            }
+            _ocOAuthAttempt.value = att
+            _ocOAuthStatus.value = att.instructions.ifBlank {
+                "Selesaikan login di browser yang terbuka…"
+            }
+            if (att.url.isNotBlank()) openUrl(att.url)
+            if (att.mode != "code") pollOpenCodeOAuth(att)
+        }.onFailure {
+            _ocOAuthStatus.value = it.message ?: "Gagal memulai login OAuth"
+        }
+    }
+
+    /** Selesaikan OAuth mode manual dengan kode dari browser. */
+    fun completeOpenCodeOAuth(code: String) = viewModelScope.launch {
+        val att = _ocOAuthAttempt.value ?: return@launch
+        runCatching {
+            val enc = java.net.URLEncoder.encode(att.integrationId, "UTF-8")
+            val body = org.json.JSONObject().put("code", code.trim()).toString()
+            repo.opencodeHttp(
+                "POST",
+                "/api/integration/$enc/connect/oauth/${att.attemptID}/complete",
+                body,
+                30,
+            )
+        }.onSuccess { pollOpenCodeOAuth(att) }
+            .onFailure { _ocOAuthStatus.value = it.message ?: "Kode ditolak server" }
+    }
+
+    fun cancelOpenCodeOAuth() = viewModelScope.launch {
+        val att = _ocOAuthAttempt.value
+        if (att != null) {
+            runCatching {
+                val enc = java.net.URLEncoder.encode(att.integrationId, "UTF-8")
+                repo.opencodeHttp(
+                    "DELETE",
+                    "/api/integration/$enc/connect/oauth/${att.attemptID}",
+                    "",
+                    15,
+                )
+            }
+        }
+        _ocOAuthAttempt.value = null
+        _ocOAuthStatus.value = ""
+    }
+
+    private fun pollOpenCodeOAuth(att: OpenCodeOAuthAttemptUi) = viewModelScope.launch {
+        val enc = java.net.URLEncoder.encode(att.integrationId, "UTF-8")
+        repeat(120) {
+            delay(2_500)
+            val st = runCatching {
+                val raw = repo.opencodeHttp(
+                    "GET",
+                    "/api/integration/$enc/connect/oauth/${att.attemptID}",
+                    "",
+                    15,
+                )
+                val root = org.json.JSONObject(raw)
+                val o = root.optJSONObject("data") ?: root
+                o.optString("status") to o.optString("message")
+            }.getOrNull() ?: return@repeat
+            when (st.first) {
+                "complete" -> {
+                    _ocOAuthStatus.value = "Login selesai. Memulai ulang server…"
+                    runCatching { repo.opencodeStop() }
+                    runCatching { repo.opencodeStart(currentWorkspace()) }
+                    _ocOAuthAttempt.value = null
+                    _ocOAuthStatus.value = "Login OpenCode selesai."
+                    refreshOpenCodeIntegrations()
+                    refreshOpenCode()
+                    return@launch
+                }
+                "failed", "expired" -> {
+                    _ocOAuthStatus.value = st.second.ifBlank { "Login OAuth gagal (${st.first})" }
+                    _ocOAuthAttempt.value = null
+                    return@launch
+                }
+                else -> _ocOAuthStatus.value = "Menunggu login di browser…"
+            }
+        }
+        _ocOAuthStatus.value = "Login belum selesai. Buka dialog ini lagi untuk mencoba."
+        _ocOAuthAttempt.value = null
+    }
+
     private suspend fun createOpenCodeSessionInternal(): String {
         val raw = repo.opencodeHttp("POST", "/api/session", "{}", 30)
         val data = org.json.JSONObject(raw).optJSONObject("data")
@@ -1229,6 +1494,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _ocMessages.value = emptyList()
         _ocSessions.value = listOf(OpenCodeSessionUi(id = id, title = "Sesi baru")) +
             _ocSessions.value.filter { it.id != id }
+        _currentSessionId.value?.let { arkaId ->
+            updateSetting("oc_session_for_$arkaId", id)
+        }
         return id
     }
 

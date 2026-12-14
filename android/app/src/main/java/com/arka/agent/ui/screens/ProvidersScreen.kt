@@ -1,5 +1,7 @@
 package com.arka.agent.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -43,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -77,10 +80,21 @@ fun ProvidersScreen(vm: MainViewModel) {
     val providers by vm.providers.collectAsState()
     // Statistik diperbarui setiap kali masuk layar ini dan setelah chat selesai,
     // karena nilainya berubah di sisi Rust saat pengguna memakai AI.
-    LaunchedEffect(Unit) { vm.refreshProviderStats() }
+    LaunchedEffect(Unit) {
+        vm.refreshProviderStats()
+        vm.refreshOpenCode()
+    }
     var editing by remember { mutableStateOf<Provider?>(null) }
     var deleting by remember { mutableStateOf<Provider?>(null) }
     val stats by vm.providerStats.collectAsState()
+    val ocStatus by vm.opencodeStatus.collectAsState()
+    val ocIntegrations by vm.ocIntegrations.collectAsState()
+    val ocOAuthAttempt by vm.ocOAuthAttempt.collectAsState()
+    val ocOAuthStatus by vm.ocOAuthStatus.collectAsState()
+    val ocBusy by vm.opencodeBusy.collectAsState()
+    var showOcLogin by remember { mutableStateOf(false) }
+    var ocCode by remember { mutableStateOf("") }
+    val context = LocalContext.current
 
     Column(Modifier.fillMaxSize().padding(horizontal = Space.md)) {
         Row(
@@ -111,6 +125,74 @@ fun ProvidersScreen(vm: MainViewModel) {
             verticalArrangement = Arrangement.spacedBy(Space.sm),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = Space.xl),
         ) {
+            // Provider semu OpenCode (lokal): muncul hanya bila engine
+            // terpasang. Dipilih dari dropdown model di tab Chat sama seperti
+            // provider lain; login provider-nya lewat OAuth browser di sini.
+            val localSt = ocStatus
+            if (localSt != null && localSt.installed) {
+                item(key = "opencode-local") {
+                    ClayCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("OpenCode (lokal)", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "engine v${localSt.version ?: "?"} · server " +
+                                        if (localSt.healthy) tr("berjalan", "running", "実行中")
+                                        else if (localSt.running) tr("starting…", "starting…", "起動中…")
+                                        else tr("mati", "stopped", "停止中"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = clay.muted,
+                                )
+                                Text(
+                                    tr(
+                                        "Pilih dari dropdown model di tab Chat untuk chat lewat engine ini.",
+                                        "Pick it from the model dropdown in the Chat tab to chat through this engine.",
+                                        "チャットタブのモデルから選んでこのエンジンでチャットします。",
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = clay.muted,
+                                )
+                            }
+                            ClayPill(
+                                text = if (localSt.healthy) tr("siap", "ready", "準備完了")
+                                else tr("mati", "off", "オフ"),
+                                color = if (localSt.healthy) clay.success else clay.muted,
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (localSt.running) {
+                                TextButton(onClick = { vm.stopOpenCode() }, enabled = !ocBusy) {
+                                    Text(tr("Matikan server", "Stop server", "サーバーを停止"))
+                                }
+                            } else {
+                                TextButton(onClick = { vm.startOpenCode() }, enabled = !ocBusy) {
+                                    Text(tr("Mulai server", "Start server", "サーバーを開始"))
+                                }
+                            }
+                            TextButton(
+                                onClick = {
+                                    showOcLogin = true
+                                    vm.refreshOpenCodeIntegrations()
+                                },
+                                enabled = localSt.healthy,
+                            ) {
+                                Text(tr("Login browser", "Browser login", "ブラウザでログイン"))
+                            }
+                        }
+                        if (!localSt.healthy) {
+                            Text(
+                                tr(
+                                    "Login butuh server berjalan.",
+                                    "Login needs the server running.",
+                                    "ログインにはサーバーの起動が必要です。",
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = clay.muted,
+                            )
+                        }
+                    }
+                }
+            }
             items(providers, key = { it.id }) { provider ->
                 ClayCard(
                     modifier = Modifier
@@ -246,6 +328,93 @@ fun ProvidersScreen(vm: MainViewModel) {
             },
             dismissButton = {
                 TextButton(onClick = { deleting = null }) { Text(tr("Batal", "Cancel", "キャンセル")) }
+            },
+        )
+    }
+
+    if (showOcLogin) {
+        AlertDialog(
+            onDismissRequest = {
+                vm.cancelOpenCodeOAuth()
+                showOcLogin = false
+            },
+            title = { Text(tr("Login OpenCode (browser)", "OpenCode login (browser)", "OpenCode ログイン（ブラウザ）")) },
+            text = {
+                Column {
+                    val att = ocOAuthAttempt
+                    if (att == null) {
+                        if (ocIntegrations.isEmpty()) {
+                            Text(
+                                tr(
+                                    "Memuat integrasi dari server…",
+                                    "Loading integrations from the server…",
+                                    "サーバーから統合を読み込み中…",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = clay.muted,
+                            )
+                        }
+                        ocIntegrations.forEach { integ ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    integ.name + if (integ.connected) " · " +
+                                        tr("terhubung", "connected", "接続済み") else "",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                val methodId = integ.oauthMethodId
+                                if (methodId != null) {
+                                    TextButton(onClick = {
+                                        vm.beginOpenCodeOAuth(integ.id, methodId) { url ->
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                                )
+                                            }
+                                        }
+                                    }) {
+                                        Text(tr("Login", "Login", "ログイン"))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            ocOAuthStatus.ifBlank { att.instructions },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = clay.muted,
+                        )
+                        if (att.mode == "code") {
+                            Spacer(Modifier.height(Space.sm))
+                            OutlinedTextField(
+                                value = ocCode,
+                                onValueChange = { ocCode = it },
+                                label = { Text(tr("Kode dari browser", "Code from the browser", "ブラウザのコード")) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            TextButton(onClick = { vm.completeOpenCodeOAuth(ocCode) }) {
+                                Text(tr("Selesaikan login", "Finish login", "ログインを完了"))
+                            }
+                        }
+                    }
+                    if (ocOAuthStatus.isNotBlank() && ocOAuthAttempt == null) {
+                        Spacer(Modifier.height(Space.sm))
+                        Text(
+                            ocOAuthStatus,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = clay.accent,
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = {
+                    vm.cancelOpenCodeOAuth()
+                    showOcLogin = false
+                }) { Text(tr("Tutup", "Close", "閉じる")) }
             },
         )
     }

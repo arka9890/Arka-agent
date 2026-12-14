@@ -80,6 +80,7 @@ import com.arka.agent.ui.tr
 import com.arka.agent.ui.trFor
 import com.arka.agent.core.AttachmentRef
 import com.arka.agent.core.FileInfo
+import com.arka.agent.core.OPENCODE_LOCAL_PROVIDER_ID
 import com.arka.agent.core.Message
 import com.arka.agent.core.Session
 import com.arka.agent.ui.components.ClayCard
@@ -109,8 +110,9 @@ fun ChatScreen(vm: MainViewModel) {
     val approval by vm.approval.collectAsState()
     val questions by vm.questions.collectAsState()
     val skills by vm.skills.collectAsState()
-    // Backend OpenCode lokal: layar Chat yang sama, sumbernya engine.
-    val viaOpenCode by vm.chatViaOpenCode.collectAsState()
+    // Backend ditentukan provider sesi ini: provider lokal OpenCode berarti
+    // chat lewat engine, provider lain lewat loop Arka. Satu tab Chat.
+    val ocModels by vm.ocModels.collectAsState()
     val ocMessages by vm.ocMessages.collectAsState()
     val ocBusy by vm.ocBusy.collectAsState()
     val ocPendingPermission by vm.ocPendingPermission.collectAsState()
@@ -169,6 +171,12 @@ fun ChatScreen(vm: MainViewModel) {
         ?: providers.firstOrNull()
     val menuModels = (listOfNotNull(current?.model?.takeIf { it.isNotBlank() }) + models).distinct()
     val filteredModels = menuModels.filter { it.contains(modelQuery, ignoreCase = true) }
+    val viaOpenCode = current?.providerId == OPENCODE_LOCAL_PROVIDER_ID
+    val topBarModels = if (viaOpenCode) {
+        ocModels.map { it.entry }.filter { it.contains(modelQuery, ignoreCase = true) }
+    } else {
+        filteredModels
+    }
 
     LaunchedEffect(currentId, activeProvider?.id) {
         val pid = activeProvider?.id
@@ -184,6 +192,10 @@ fun ChatScreen(vm: MainViewModel) {
         vm.loadSkills()
     }
 
+    LaunchedEffect(currentId, viaOpenCode) {
+        if (viaOpenCode) vm.onLocalProviderSessionShown()
+    }
+
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             ChatTopBar(
@@ -193,26 +205,33 @@ fun ChatScreen(vm: MainViewModel) {
                 } else {
                     current?.title ?: "Arka Agent"
                 },
-                model = if (viaOpenCode) "OpenCode" else current?.model,
+                model = if (viaOpenCode) {
+                    current?.model?.takeIf { it.isNotBlank() } ?: "OpenCode"
+                } else {
+                    current?.model
+                },
                 hasSession = viaOpenCode || current != null,
                 viaOpenCode = viaOpenCode,
                 engineInstalled = ocStatus?.installed == true,
-                engineHealthy = ocStatus?.healthy == true,
-                onSelectBackend = { vm.setChatViaOpenCode(it) },
+                onSelectLocalProvider = { vm.setLocalOpenCodeProvider() },
                 showModelMenu = showModelMenu,
-                models = filteredModels,
+                models = topBarModels,
                 modelQuery = modelQuery,
                 refreshingModels = refreshingModels,
                 onModelQuery = { modelQuery = it },
                 onRefreshModels = {
-                    val pid = activeProvider?.id
-                    if (pid == null) {
-                        vm.notify(trFor(lang, "Pilih provider dulu.", "Choose a provider first.", "先にプロバイダーを選択してください。"))
+                    if (viaOpenCode) {
+                        vm.refreshOpenCodeModels()
                     } else {
-                        refreshingModels = true
-                        vm.refreshModels(pid) {
-                            models = it
-                            refreshingModels = false
+                        val pid = activeProvider?.id
+                        if (pid == null) {
+                            vm.notify(trFor(lang, "Pilih provider dulu.", "Choose a provider first.", "先にプロバイダーを選択してください。"))
+                        } else {
+                            refreshingModels = true
+                            vm.refreshModels(pid) {
+                                models = it
+                                refreshingModels = false
+                            }
                         }
                     }
                 },
@@ -223,7 +242,11 @@ fun ChatScreen(vm: MainViewModel) {
                 },
                 onSelectModel = { model ->
                     showModelMenu = false
-                    vm.setSessionModel(activeProvider?.id ?: current?.providerId, model)
+                    if (viaOpenCode) {
+                        vm.setOpenCodeSessionModel(model)
+                    } else {
+                        vm.setSessionModel(activeProvider?.id ?: current?.providerId, model)
+                    }
                 },
                 onManualModel = { modelInput = "" },
             )
@@ -558,8 +581,7 @@ private fun ChatTopBar(
     onManualModel: () -> Unit,
     viaOpenCode: Boolean = false,
     engineInstalled: Boolean = false,
-    engineHealthy: Boolean = false,
-    onSelectBackend: (Boolean) -> Unit = {},
+    onSelectLocalProvider: () -> Unit = {},
 ) {
     Row(
         Modifier
@@ -616,47 +638,46 @@ private fun ChatTopBar(
                             .heightIn(max = 320.dp)
                             .verticalScroll(rememberScrollState()),
                     ) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(if (!viaOpenCode) "✓ Arka (bawaan)" else "Arka (bawaan)")
-                            },
-                            onClick = {
-                                onSelectBackend(false)
-                                onToggleModels()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(if (viaOpenCode) "✓ OpenCode (lokal)" else "OpenCode (lokal)")
-                            },
-                            onClick = {
-                                onSelectBackend(true)
-                                onToggleModels()
-                            },
-                        )
+                        if (engineInstalled) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (viaOpenCode) "✓ OpenCode (lokal)" else "OpenCode (lokal)")
+                                },
+                                onClick = {
+                                    onSelectLocalProvider()
+                                    onToggleModels()
+                                },
+                            )
+                        }
                         if (viaOpenCode) {
                             Text(
-                                when {
-                                    !engineInstalled -> tr(
-                                        "Engine belum terpasang — pasang di Setelan → OpenCode (engine).",
-                                        "Engine is not installed yet — install it in Settings → OpenCode (engine).",
-                                        "エンジンが未インストールです。設定 → OpenCode（エンジン）でインストールしてください。",
-                                    )
-                                    engineHealthy -> tr(
-                                        "Server engine berjalan. Model mengikuti konfigurasi server OpenCode.",
-                                        "Engine server is running. The model follows the OpenCode server configuration.",
-                                        "エンジンサーバーが実行中です。モデルは OpenCode サーバーの設定に従います。",
-                                    )
-                                    else -> tr(
-                                        "Server mati — nyalakan di Setelan → OpenCode (engine).",
-                                        "Server is stopped — start it in Settings → OpenCode (engine).",
-                                        "サーバーが停止しています。設定 → OpenCode（エンジン）で起動してください。",
-                                    )
-                                },
+                                tr(
+                                    "Model dari server OpenCode lokal. Provider lain dipilih dari tab Provider seperti biasa.",
+                                    "Models from the local OpenCode server. Other providers are chosen in the Provider tab as usual.",
+                                    "ローカル OpenCode サーバーのモデルです。他のプロバイダーは通常どおりプロバイダータブで選択します。",
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = clay.muted,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
                             )
+                            if (models.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(tr(
+                                            "Belum ada model dari server — nyalakan server dulu.",
+                                            "No models from the server yet — start the server first.",
+                                            "サーバーのモデルがまだありません。先にサーバーを起動してください。",
+                                        ))
+                                    },
+                                    onClick = {},
+                                )
+                            }
+                            models.take(MAX_MODEL_ROWS).forEach { m ->
+                                DropdownMenuItem(
+                                    text = { Text(m, maxLines = 1) },
+                                    onClick = { onSelectModel(m) },
+                                )
+                            }
                         } else {
                         Row(
                             Modifier

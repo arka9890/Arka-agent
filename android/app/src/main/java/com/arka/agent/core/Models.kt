@@ -165,6 +165,41 @@ data class OpenCodeEngineStatus(
     @SerialName("logTail") val logTail: String = "",
 )
 
+/**
+ * ProviderId semu untuk engine OpenCode lokal.
+ *
+ * Bukan baris di tabel providers: engine-nya sendiri yang menyimpan
+ * provider/model sesi. Sesi Arka yang provider_id-nya ini diarahkan ke
+ * server lokal saat mengirim pesan (lihat MainViewModel.sendOpenCodeChat).
+ */
+const val OPENCODE_LOCAL_PROVIDER_ID = "__opencode_local__"
+
+/** Satu integrasi yang bisa dihubungkan di server OpenCode (login OAuth/key). */
+data class OpenCodeIntegrationUi(
+    val id: String,
+    val name: String,
+    val connected: Boolean = false,
+    val oauthMethodId: String? = null,
+)
+
+/** Satu model dari server OpenCode, bentuk entri dropdown: providerID/modelID. */
+data class OpenCodeModelUi(
+    val id: String,
+    val providerID: String,
+    val name: String = id,
+) {
+    val entry: String get() = "$providerID/$id"
+}
+
+/** Attempt OAuth yang sedang berjalan di server OpenCode. */
+data class OpenCodeOAuthAttemptUi(
+    val attemptID: String,
+    val url: String = "",
+    val instructions: String = "",
+    val mode: String = "auto",
+    val integrationId: String = "",
+)
+
 /** Satu sesi di server OpenCode lokal (panel chat engine). */
 data class OpenCodeSessionUi(
     val id: String,
