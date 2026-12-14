@@ -601,8 +601,80 @@ fn http_on_port(
     }
 }
 
+/// Hasil probe identitas server di satu port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortProbe {
+    /// `/api/info` menjawab payload ServerInfo OpenCode yang valid.
+    Ours,
+    /// Ada layanan HTTP yang menjawab, tapi payload-nya bukan ServerInfo
+    /// OpenCode (atau tidak bisa dipastikan): jangan diadopsi, jangan dibunuh.
+    Foreign,
+    /// Tidak ada yang menjawab di port itu.
+    Absent,
+}
+
+/// Probe satu port: ambil `/api/info` (dengan auth kita seperti biasa) dan
+/// cocokkan identitasnya. Hanya [`PortProbe::Ours`] yang boleh diadopsi atau
+/// dimatikan lewat port-owner.
+fn probe_port(port: u16) -> PortProbe {
+    match http_on_port(port, "GET", "/api/info", "", 2) {
+        Ok(raw) if is_opencode_info_payload(&raw) => PortProbe::Ours,
+        Ok(_) => PortProbe::Foreign,
+        // `http_on_port` membedakan gagal transport ("Server OpenCode tidak
+        // terjangkau: ...") dari respons HTTP non-2xx ("HTTP ...: ...");
+        // yang kedua berarti ada server HTTP yang menjawab, walau tidak
+        // teridentifikasi sebagai milik kita.
+        Err(e) if e.starts_with("HTTP ") => PortProbe::Foreign,
+        Err(_) => PortProbe::Absent,
+    }
+}
+
+/// Sehat *dan* teridentifikasi sebagai server OpenCode kita. HTTP 200 saja
+/// tidak cukup: SPA/dev server yang menjawab 200 untuk path apa pun juga
+/// harus ditolak.
 fn healthy_on(port: u16) -> bool {
-    http_on_port(port, "GET", "/api/info", "", 2).is_ok()
+    probe_port(port) == PortProbe::Ours
+}
+
+/// Validasi payload `/api/info` sebagai ServerInfo OpenCode (fungsi murni,
+/// tanpa jaringan). Schema ServerInfo mewajibkan `version` (string
+/// non-kosong), `pid` (integer >= 0), `urls` (array string), dan
+/// `paths.tmp` (string non-kosong); gabungan keempatnya adalah identitas
+/// positifnya, jadi JSON asing yang hanya punya salah satunya ditolak.
+/// Pembungkus `{data: ...}` (konvensi server v2 di repo ini) diterima
+/// lewat [`data_value`].
+fn is_opencode_info_payload(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(v) = data_value(raw) else {
+        return false;
+    };
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let version_ok = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(|s| {
+            let s = s.trim();
+            !s.is_empty() && s.chars().any(|c| c.is_ascii_digit())
+        })
+        .unwrap_or(false);
+    let pid_ok = obj.get("pid").and_then(Value::as_u64).is_some();
+    let urls_ok = obj
+        .get("urls")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().all(Value::is_string))
+        .unwrap_or(false);
+    let tmp_ok = obj
+        .get("paths")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("tmp"))
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    version_ok && pid_ok && urls_ok && tmp_ok
 }
 
 /// Parse JSON dan ambil bagian `data` kalau ada (server v2 membungkus hasil
@@ -784,9 +856,12 @@ pub fn start_for_workspace(workspace: &str) -> Result<String, String> {
 
 fn start_inner(desired_ws: &str) -> Result<String, String> {
     // Server dari sesi app sebelumnya bisa masih hidup (mis. app ditutup
-    // tanpa mematikan server yatim). Kalau sehat dengan password kita DAN
+    // tanpa mematikan server yatim). Kalau teridentifikasi sebagai server
+    // OpenCode kita (auth kita diterima + payload /api/info valid) DAN
     // workspace-nya sama, adopsi saja — jangan spawn kedua yang gagal
-    // "port in use".
+    // "port in use". Listener asing/tak teridentifikasi di port itu tidak
+    // lolos healthy_on: tidak diadopsi, tidak dibunuh; loop kandidat di
+    // bawah mencoba port berikutnya.
     if healthy_on(current_port()) {
         if desired_ws == launched_workspace() {
             return Ok(format!("Server sudah berjalan di port {}", current_port()));
@@ -864,7 +939,12 @@ fn start_inner(desired_ws: &str) -> Result<String, String> {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if healthy_on(port) {
+            // Klaim sukses hanya bila child yang baru kita spawn ini yang
+            // menjawab sebagai OpenCode teridentifikasi. Kalau spawn gagal
+            // bind karena port sudah dipakai proses lain, child keluar dan
+            // running() false — server asing di port itu tidak boleh
+            // diklaim sebagai server kita di workspace tujuan.
+            if running() && healthy_on(port) {
                 set_current_port(port);
                 set_launched_workspace(desired_ws);
                 return Ok(format!(
@@ -889,6 +969,10 @@ fn start_inner(desired_ws: &str) -> Result<String, String> {
 
 /// Matikan proses pemilik port listen tertentu (untuk server yatim yang
 /// bukan child proses ini). Windows: PowerShell `Stop-Process`.
+///
+/// Prasyarat pemanggil: listener di port itu sudah teridentifikasi positif
+/// sebagai server OpenCode kita ([`PortProbe::Ours`] dari [`probe_port`]).
+/// Jangan pernah panggil untuk listener asing/tak teridentifikasi.
 #[cfg(windows)]
 fn kill_port_owner(port: u16) -> Result<(), String> {
     let script = format!(
@@ -923,19 +1007,32 @@ pub fn stop() -> Result<String, String> {
         stop_child_silent();
         return Ok("Server dimatikan".to_string());
     }
-    // Tidak ada child milik proses ini (mis. app baru dibuka): kalau server
-    // yatim milik kita masih sehat di port sekarang, bunuh pemilik portnya.
+    // Tidak ada child milik proses ini (mis. app baru dibuka): hanya server
+    // yatim yang teridentifikasi sebagai milik kita yang boleh dibunuh
+    // lewat pemilik portnya. Listener asing/tak teridentifikasi dibiarkan
+    // dan dilaporkan apa adanya; server kita yang tetap hidup setelah
+    // dicoba dimatikan dilaporkan gagal, bukan sukses.
     let port = current_port();
-    if healthy_on(port) {
-        kill_port_owner(port)?;
-        // Beri waktu proses benar-benar mati sebelum dipanggil "dimatikan".
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while healthy_on(port) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(200));
+    match probe_port(port) {
+        PortProbe::Ours => {
+            kill_port_owner(port)?;
+            // Beri waktu proses benar-benar mati sebelum dipanggil "dimatikan".
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while healthy_on(port) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if healthy_on(port) {
+                return Err(format!(
+                    "Server OpenCode di port {port} masih berjalan setelah dicoba dimatikan"
+                ));
+            }
+            Ok("Server dimatikan".to_string())
         }
-        return Ok("Server dimatikan".to_string());
+        PortProbe::Foreign => Err(format!(
+            "Port {port} dipakai proses lain (bukan server OpenCode Arka yang teridentifikasi), jadi tidak dimatikan"
+        )),
+        PortProbe::Absent => Ok("Server memang tidak berjalan".to_string()),
     }
-    Ok("Server memang tidak berjalan".to_string())
 }
 
 /// Status engine untuk UI.
@@ -2147,5 +2244,46 @@ mod tests {
         assert!(find_console_integration(&list).is_none());
         assert_eq!(summarize_integrations(&list), "arka-abc");
         assert_eq!(summarize_integrations(&[]), "tidak ada");
+    }
+
+    #[test]
+    fn info_opencode_valid_diterima() {
+        // Bentuk ServerInfo /api/info: version + pid + urls + paths.tmp,
+        // telanjang maupun dibungkus {data: ...} ala server v2.
+        let raw = r#"{"version":"2.5.1","pid":1234,"hostname":"PC","urls":["http://127.0.0.1:4096"],"paths":{"tmp":"C:\\Users\\x\\AppData\\Local\\Temp"}}"#;
+        assert!(is_opencode_info_payload(raw));
+        let wrapped = r#"{"data":{"version":"2.5.1","pid":1234,"urls":["http://127.0.0.1:4096"],"paths":{"tmp":"/tmp"}}}"#;
+        assert!(is_opencode_info_payload(wrapped));
+    }
+
+    #[test]
+    fn info_html_ditolak() {
+        // SPA/dev server fallback: 200 berbody HTML, walau teksnya menyebut
+        // opencode, bukan identitas ServerInfo.
+        let raw = "<!DOCTYPE html><html><head><title>opencode</title></head><body><div id=\"root\"></div></body></html>";
+        assert!(!is_opencode_info_payload(raw));
+    }
+
+    #[test]
+    fn info_json_asing_ditolak() {
+        // JSON lain yang tidak lengkap sebagai ServerInfo tidak boleh lolos
+        // hanya karena punya satu field yang mirip.
+        assert!(!is_opencode_info_payload(r#"{"status":"ok"}"#));
+        assert!(!is_opencode_info_payload(r#"{"version":"2.5.1"}"#));
+        assert!(!is_opencode_info_payload(
+            r#"{"version":"2.5.1","pid":"1234","urls":["http://127.0.0.1:4096"],"paths":{"tmp":"/tmp"}}"#
+        ));
+        assert!(!is_opencode_info_payload(
+            r#"{"version":"2.5.1","pid":1234,"urls":["http://127.0.0.1:4096"],"paths":{"home":"/tmp"}}"#
+        ));
+    }
+
+    #[test]
+    fn info_kosong_ditolak() {
+        assert!(!is_opencode_info_payload(""));
+        assert!(!is_opencode_info_payload("   "));
+        assert!(!is_opencode_info_payload("{}"));
+        assert!(!is_opencode_info_payload("[]"));
+        assert!(!is_opencode_info_payload("null"));
     }
 }
