@@ -56,6 +56,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             pemberitahuan(ui, state, lang, colors);
             agent(ui, state, lang, colors);
             mcp(ui, state, lang, colors);
+            opencode_engine(ui, state, lang, colors);
             workspace(ui, state, lang, colors);
             lingkungan(ui, state, lang, colors);
             tentang(ui, state, lang, colors);
@@ -147,6 +148,369 @@ fn mcp(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
                     .size(fs(ui, 12.0))
                     .color(colors.accent),
             );
+        }
+    });
+}
+
+// ── OpenCode (engine) ───────────────────────────────────────────────────────
+
+/// Kartu engine OpenCode lokal: pasang/mulai/mati/perbarui server, tes chat,
+/// dan login browser OpenCode Console. Padanan kartu yang sama di Android.
+fn opencode_engine(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
+    ui.add_space(theme::SP_MD);
+    ui.label(
+        egui::RichText::new(tr(lang, "OpenCode (engine)", "OpenCode (engine)", "OpenCode（エンジン）"))
+            .size(fs(ui, 18.0))
+            .strong(),
+    );
+    state.oc_refresh(ui.ctx(), false);
+
+    let st = state.oc.status.clone();
+    let installed = st.as_ref().is_some_and(|s| s.installed);
+    let running = st.as_ref().is_some_and(|s| s.running);
+    let healthy = st.as_ref().is_some_and(|s| s.healthy);
+    let busy = state.oc.busy() || state.oc.test_busy;
+    let latest = state.oc.latest.clone();
+    let update_available = latest.as_ref().is_some_and(|l| l.update_available);
+
+    widgets::clay_card(ui, colors, None, |ui| {
+        let installed_text = match &st {
+            None => tr(lang, "Memeriksa engine…", "Checking engine…", "エンジンを確認中…").to_string(),
+            Some(s) if s.installed => tr(
+                lang,
+                &format!("Terpasang: v{}", s.version.as_deref().unwrap_or("?")),
+                &format!("Installed: v{}", s.version.as_deref().unwrap_or("?")),
+                &format!("インストール済み: v{}", s.version.as_deref().unwrap_or("?")),
+            ),
+            Some(_) => tr(
+                lang,
+                "Belum terpasang (unduhan engine besar dari registry npm).",
+                "Not installed (a large engine download from the npm registry).",
+                "未インストール（npm レジストリから大きなエンジンをダウンロードします）。",
+            )
+            .to_string(),
+        };
+        ui.label(RichText::new(installed_text).size(fs(ui, 13.5)).strong());
+
+        let server_text = match &st {
+            None => String::new(),
+            Some(s) if !s.running => {
+                tr(lang, "Server: mati", "Server: stopped", "サーバー: 停止中").to_string()
+            }
+            Some(s) if s.healthy => tr(
+                lang,
+                &format!("Server: berjalan & sehat di port {}", s.port),
+                &format!("Server: running & healthy on port {}", s.port),
+                &format!("サーバー: ポート {} で実行中", s.port),
+            ),
+            Some(s) => tr(
+                lang,
+                &format!("Server: proses hidup, belum sehat di port {}", s.port),
+                &format!("Server: process alive, not healthy yet on port {}", s.port),
+                &format!("サーバー: プロセスは実行中ですが未応答です（ポート {}）", s.port),
+            ),
+        };
+        if !server_text.is_empty() {
+            ui.label(RichText::new(server_text).size(fs(ui, 12.0)).color(colors.muted));
+        }
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Provider dari tab Provider disinkronkan otomatis ke OpenCode saat server dimulai.",
+                "Providers from the Provider tab are synced to OpenCode automatically at server start.",
+                "プロバイダータブのプロバイダーはサーバー起動時に自動で OpenCode に同期されます。",
+            ))
+            .size(fs(ui, 12.0))
+            .color(colors.muted),
+        );
+
+        if let Some(l) = &latest {
+            let text = if l.update_available {
+                tr(
+                    lang,
+                    &format!("Pembaruan tersedia: v{}", l.latest),
+                    &format!("Update available: v{}", l.latest),
+                    &format!("更新あり: v{}", l.latest),
+                )
+            } else {
+                tr(
+                    lang,
+                    &format!("Engine sudah versi terbaru (v{})", l.latest),
+                    &format!("Engine is up to date (v{})", l.latest),
+                    &format!("エンジンは最新です（v{}）", l.latest),
+                )
+            };
+            ui.label(
+                RichText::new(text)
+                    .size(fs(ui, 12.0))
+                    .color(if l.update_available {
+                        colors.accent
+                    } else {
+                        colors.muted
+                    }),
+            );
+        }
+
+        if let Some((pct, label)) = &state.oc.progress {
+            ui.add_space(theme::SP_XS);
+            ui.add(
+                egui::ProgressBar::new((*pct as f32 / 100.0).clamp(0.0, 1.0))
+                    .text(format!("{label} ({pct}%)")),
+            );
+        }
+
+        ui.add_space(theme::SP_SM);
+        // horizontal_wrapped: tombol tidak boleh berdesakan sampai teksnya
+        // patah per huruf di jendela sempit (bug yang sama di Android).
+        ui.horizontal_wrapped(|ui| {
+            if widgets::clay_button(
+                ui,
+                colors,
+                &tr(lang, "Pasang engine", "Install engine", "エンジンをインストール"),
+                !busy && !installed,
+            )
+            .clicked()
+            {
+                state.oc_install(ui.ctx());
+            }
+            if running {
+                if widgets::clay_button(
+                    ui,
+                    colors,
+                    &tr(lang, "Matikan server", "Stop server", "サーバーを停止"),
+                    !busy,
+                )
+                .clicked()
+                {
+                    state.oc_stop_server(ui.ctx());
+                }
+            } else if widgets::clay_button(
+                ui,
+                colors,
+                &tr(lang, "Mulai server", "Start server", "サーバーを開始"),
+                !busy && installed,
+            )
+            .clicked()
+            {
+                state.oc_start_server(ui.ctx());
+            }
+            if widgets::clay_button(
+                ui,
+                colors,
+                &tr(lang, "Segarkan", "Refresh", "更新"),
+                !busy,
+            )
+            .clicked()
+            {
+                state.oc_refresh(ui.ctx(), true);
+            }
+        });
+        // Baris sendiri untuk perbarui, sama seperti perbaikan di Android.
+        ui.horizontal_wrapped(|ui| {
+            if widgets::clay_button(
+                ui,
+                colors,
+                &tr(lang, "Perbarui engine", "Update engine", "エンジンを更新"),
+                !busy && update_available,
+            )
+            .clicked()
+            {
+                state.oc_update(ui.ctx());
+            }
+            if update_available {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Unduh versi terbaru dari registry npm.",
+                        "Download the latest version from the npm registry.",
+                        "npm レジストリから最新版をダウンロードします。",
+                    ))
+                    .size(fs(ui, 11.5))
+                    .color(colors.muted),
+                );
+            }
+        });
+
+        if let Some(s) = &st {
+            if !s.log_tail.trim().is_empty() {
+                ui.add_space(theme::SP_XS);
+                egui::ScrollArea::vertical()
+                    .id_salt("opencode-serve-log")
+                    .max_height(110.0 * theme::scale_of(ui.ctx()))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(s.log_tail.trim())
+                                .size(fs(ui, 10.5))
+                                .monospace()
+                                .color(colors.muted),
+                        );
+                    });
+            }
+        }
+
+        ui.add_space(theme::SP_MD);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Tes chat langsung ke OpenCode:",
+                "Test chat directly to OpenCode:",
+                "OpenCode への直接チャットテスト:",
+            ))
+            .size(fs(ui, 13.5))
+            .strong(),
+        );
+        ui.add_space(theme::SP_XS);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.oc.test_prompt)
+                .hint_text(tr(lang, "Tulis pesan tes…", "Type a test prompt…", "テストメッセージを入力…"))
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let test_label = if state.oc.test_busy {
+                tr(lang, "Menunggu…", "Waiting…", "待機中…").to_string()
+            } else {
+                tr(lang, "Kirim ke OpenCode", "Send to OpenCode", "OpenCode に送信").to_string()
+            };
+            if widgets::clay_button(
+                ui,
+                colors,
+                &test_label,
+                !busy && healthy && !state.oc.test_prompt.trim().is_empty(),
+            )
+            .clicked()
+            {
+                state.oc_test_chat(ui.ctx());
+            }
+            if !healthy {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Nyalakan server dulu untuk tes chat.",
+                        "Start the server first to test chat.",
+                        "チャットテストには先にサーバーを起動してください。",
+                    ))
+                    .size(fs(ui, 11.5))
+                    .color(colors.muted),
+                );
+            }
+        });
+        if !state.oc.test_reply.trim().is_empty() {
+            ui.add_space(theme::SP_XS);
+            egui::ScrollArea::vertical()
+                .id_salt("opencode-test-reply")
+                .max_height(110.0 * theme::scale_of(ui.ctx()))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(state.oc.test_reply.trim())
+                            .size(fs(ui, 12.0))
+                            .color(colors.on_surface),
+                    );
+                });
+        }
+
+        ui.add_space(theme::SP_MD);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Login OpenCode Console:",
+                "OpenCode Console login:",
+                "OpenCode コンソールログイン:",
+            ))
+            .size(fs(ui, 13.5))
+            .strong(),
+        );
+        ui.add_space(theme::SP_XS);
+        if state.oc.oauth_attempt.is_none() {
+            if widgets::clay_button(
+                ui,
+                colors,
+                &tr(
+                    lang,
+                    "Login OpenCode Console",
+                    "OpenCode Console login",
+                    "OpenCode コンソールにログイン",
+                ),
+                healthy && !busy,
+            )
+            .clicked()
+            {
+                state.oc_begin_login(ui.ctx());
+            }
+            if !healthy {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Login butuh server berjalan.",
+                        "Login needs the server running.",
+                        "ログインにはサーバーの起動が必要です。",
+                    ))
+                    .size(fs(ui, 11.5))
+                    .color(colors.muted),
+                );
+            }
+            if !state.oc.oauth_status.trim().is_empty() {
+                ui.label(
+                    RichText::new(state.oc.oauth_status.clone())
+                        .size(fs(ui, 12.0))
+                        .color(colors.accent),
+                );
+            }
+        } else {
+            if !state.oc.oauth_status.trim().is_empty() {
+                ui.label(
+                    RichText::new(state.oc.oauth_status.clone())
+                        .size(fs(ui, 12.0))
+                        .color(colors.accent),
+                );
+            }
+            let is_code_mode = state
+                .oc
+                .oauth_attempt
+                .as_ref()
+                .is_some_and(|a| a.mode == "code");
+            if is_code_mode {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.oc.oauth_code)
+                        .hint_text(tr(
+                            lang,
+                            "Kode dari browser",
+                            "Code from the browser",
+                            "ブラウザのコード",
+                        ))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::clay_button(
+                        ui,
+                        colors,
+                        &tr(lang, "Selesaikan login", "Finish login", "ログインを完了"),
+                        !state.oc.oauth_code.trim().is_empty(),
+                    )
+                    .clicked()
+                    {
+                        state.oc_complete_login(ui.ctx());
+                    }
+                    if widgets::clay_pill_button(
+                        ui,
+                        colors,
+                        &tr(lang, "Batal", "Cancel", "キャンセル"),
+                        colors.muted,
+                    )
+                    .clicked()
+                    {
+                        state.oc_cancel_login(ui.ctx());
+                    }
+                });
+            } else if widgets::clay_pill_button(
+                ui,
+                colors,
+                &tr(lang, "Batal", "Cancel", "キャンセル"),
+                colors.muted,
+            )
+            .clicked()
+            {
+                state.oc_cancel_login(ui.ctx());
+            }
         }
     });
 }

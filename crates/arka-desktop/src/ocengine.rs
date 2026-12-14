@@ -1,0 +1,2012 @@
+//! Engine OpenCode lokal untuk Windows desktop: binary resmi
+//! `@opencode/cli-windows-*` yang diunduh dari registry npm, diverifikasi
+//! sha512, lalu dijalankan sebagai `opencode serve` di `127.0.0.1` dengan
+//! basic auth.
+//!
+//! Ini padanan `arka-android/src/opencode_engine.rs`. Perbedaannya hanya
+//! lapisan OS: di sini binary `.exe` berjalan langsung sebagai proses Windows
+//! (dibungkus Job Object lewat [`crate::sys`]), config ditulis ke
+//! `%USERPROFILE%\.config\opencode\opencode.json`, dan server di-spawn dengan
+//! cwd = workspace sesi Arka. Protokol HTTP, sinkronisasi provider, adopsi
+//! server, fallback port, dan alur chat-nya sama persis dengan Android supaya
+//! perilakunya tidak berbeda antar-platform.
+//!
+//! Arka tidak mengimplementasikan agent loop OpenCode sendiri — server
+//! itulah yang menjalankan chat/tools/MCP/permission. Modul ini hanya
+//! mengunduh, menyalakan, menyinkronkan provider, dan berbicara HTTP
+//! kepadanya.
+
+use crate::sys;
+use arka_core::{paths, provider, settings};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha512};
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// ProviderId semu untuk engine OpenCode lokal. Sama dengan Android: bukan
+/// baris di tabel providers, disimpan per sesi Arka.
+pub const LOCAL_PROVIDER_ID: &str = "__opencode_local__";
+
+pub const PORT: u16 = 4096;
+const HOST: &str = "127.0.0.1";
+
+const PKG_X64: &str = "@opencode/cli-windows-x64";
+const PKG_X64_BASELINE: &str = "@opencode/cli-windows-x64-baseline";
+const PKG_ARM64: &str = "@opencode/cli-windows-arm64";
+/// Versi yang integritasnya disematkan sebagai fallback kalau metadata
+/// registry tidak terambil. Instalasi pertama mengambil rilis terbaru dari
+/// registry (dengan integritas dari registry itu sendiri), jadi pin ini
+/// hanya jaring pengaman — bukan versi yang dipasang selamanya.
+const PINNED_VERSION: &str = "2.5.1";
+const PINNED_X64: &str =
+    "sha512-aug/JmAGpDIJHBx/eItDY7rlgP6ZVmxMJV+W0pn7Y7Ham6sHThJWrcLnpKD1D9U6dKt/XeEsQ+eHeGe46QLz+Q==";
+const PINNED_X64_BASELINE: &str =
+    "sha512-6IUqRq527XAwulrQuq7Y5/jpapSqlxDJhxW6X/6uYUibQnd+f4eg7MvquCs8rRpa7bdgVDrNa5tiWlqarXKMvA==";
+const PINNED_ARM64: &str =
+    "sha512-jZDxsyRhuBMXEt6j3jkeiVBeqErd/DQoYCh2qDrkb7qfmSdUbnRB6YCyoCjAyzsoPYDoeCxLsXTsCjakEXi8eA==";
+
+static CHILD: OnceLock<Mutex<Option<sys::Proc>>> = OnceLock::new();
+/// Serialisasi start server: load pesan, ambil model, dan kirim chat bisa
+/// sama-sama meminta server menyala bersamaan. Tanpa lock ini dua thread
+/// bisa men-spawn dua server ke port yang sama.
+static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn child_slot() -> &'static Mutex<Option<sys::Proc>> {
+    CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn start_lock() -> &'static Mutex<()> {
+    START_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+// ── Path ────────────────────────────────────────────────────────────────────
+
+/// Folder engine di data dir (`%APPDATA%\ArkaAgent\engine`). Tidak dibuat di
+/// sini — yang menulis (install) yang membuat foldernya.
+pub fn engine_dir_path() -> Result<PathBuf, String> {
+    Ok(paths::data_dir()?.join("engine"))
+}
+
+fn binary_path() -> Result<PathBuf, String> {
+    Ok(engine_dir_path()?.join("opencode.exe"))
+}
+
+fn version_file() -> Result<PathBuf, String> {
+    Ok(engine_dir_path()?.join("version.txt"))
+}
+
+fn log_path() -> Result<PathBuf, String> {
+    Ok(engine_dir_path()?.join("serve.log"))
+}
+
+pub fn is_installed() -> bool {
+    binary_path().map(|p| p.is_file()).unwrap_or(false)
+}
+
+fn log_tail(max_chars: usize) -> String {
+    let Ok(path) = log_path() else {
+        return String::new();
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text;
+    }
+    text.chars().skip(count - max_chars).collect()
+}
+
+/// Config OpenCode global pengguna (`~/.config/opencode/opencode.json`),
+/// sama seperti yang dibaca OpenCode mandiri di Windows.
+fn config_path() -> Result<PathBuf, String> {
+    Ok(paths::get()?
+        .skills_config_dir
+        .join("opencode")
+        .join("opencode.json"))
+}
+
+// ── Password server ─────────────────────────────────────────────────────────
+
+/// Password basic-auth server. Disimpan di tabel settings; server hanya
+/// listen di 127.0.0.1, jadi ini pelindung dari proses lokal lain, bukan
+/// kredensial jaringan. Sama seperti Android.
+fn server_password() -> Result<String, String> {
+    if let Some(p) = settings::get("opencode_server_password") {
+        if !p.trim().is_empty() {
+            return Ok(p);
+        }
+    }
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        ^ ((std::process::id() as u128) << 64);
+    let mut x = seed.max(1);
+    let mut pw = String::with_capacity(32);
+    while pw.len() < 32 {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        pw.push_str(&format!("{v:016x}"));
+    }
+    pw.truncate(32);
+    settings::set("opencode_server_password", &pw)?;
+    Ok(pw)
+}
+
+// ── Unduhan ─────────────────────────────────────────────────────────────────
+
+fn download_url(pkg: &str, version: &str) -> String {
+    let base = pkg.rsplit('/').next().unwrap_or(pkg);
+    format!("https://registry.npmjs.org/{pkg}/-/{base}-{version}.tgz")
+}
+
+/// Unduh satu paket, verifikasi sha512 sambil jalan.
+fn download_pkg(
+    pkg: &str,
+    url: &str,
+    pinned: &str,
+    target: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(i32, &str),
+) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("Gagal membuat klien unduh: {e}"))?;
+    let mut resp = client
+        .get(url)
+        .header("User-Agent", "arka-agent-windows")
+        .send()
+        .map_err(|e| format!("Gagal mengunduh engine: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} saat mengunduh engine", resp.status()));
+    }
+    let total = resp.content_length();
+    let mut file = fs::File::create(target).map_err(|e| e.to_string())?;
+    let mut hasher = Sha512::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut read: u64 = 0;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(target);
+            return Err("Dibatalkan".to_string());
+        }
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("Unduhan engine terputus: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        use std::io::Write;
+        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        hasher.update(&buf[..n]);
+        read += n as u64;
+        if let Some(t) = total {
+            if t > 0 {
+                progress(((read * 90) / t) as i32, "Mengunduh engine OpenCode…");
+            }
+        }
+    }
+    let got = format!("sha512-{}", B64.encode(hasher.finalize()));
+    if !got.eq_ignore_ascii_case(pinned) {
+        let _ = fs::remove_file(target);
+        return Err(format!("Checksum {pkg} tidak cocok (unduhan rusak?)"));
+    }
+    if read < 1_000_000 {
+        let _ = fs::remove_file(target);
+        return Err("Berkas unduhan terlalu kecil, kemungkinan bukan arsip valid".to_string());
+    }
+    Ok(())
+}
+
+fn extract_binary(archive: &Path, target: &Path) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(gz);
+    for entry in tar.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let is_bin = entry
+            .path()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .is_some_and(|n| n == "opencode.exe" || n == "opencode");
+        if is_bin {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            entry.unpack(target).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    Err("Arsip engine tidak berisi berkas `opencode.exe`".to_string())
+}
+
+/// Jalankan proses pendek dan tangkap outputnya (untuk `--version`).
+fn capture(program: &Path, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+    let mut proc = sys::spawn_env(program, args, cwd, &[], None)?;
+    let pipes = proc.take_pipes();
+    let mut text = String::new();
+    for mut pipe in pipes {
+        let _ = pipe.read_to_string(&mut text);
+    }
+    let status = proc.wait()?;
+    Ok((status.code().unwrap_or(-1), text))
+}
+
+/// Versi dari output `opencode --version` ("opencode v2.5.1" / "2.5.1").
+pub fn version() -> Option<String> {
+    let bin = binary_path().ok()?;
+    if !bin.is_file() {
+        return None;
+    }
+    let cwd = paths::data_dir().ok()?;
+    let (code, out) = capture(&bin, &["--version".to_string()], &cwd).ok()?;
+    if code != 0 {
+        return None;
+    }
+    parse_version_core(&out)
+}
+
+fn parse_version_core(out: &str) -> Option<String> {
+    let bytes: Vec<char> = out.chars().collect();
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == '.') {
+                j += 1;
+            }
+            let cand: String = bytes[i..j].iter().collect();
+            if cand.matches('.').count() >= 2 {
+                return Some(cand.trim_end_matches('.').to_string());
+            }
+        }
+    }
+    None
+}
+
+// ── Resolusi rilis & pembaruan ──────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct Latest {
+    pub latest: String,
+    pub installed: Option<String>,
+    pub update_available: bool,
+}
+
+struct Candidate {
+    pkg: &'static str,
+    tarball: Option<String>,
+    integrity: Option<String>,
+}
+
+struct ReleaseInfo {
+    version: String,
+    candidates: Vec<Candidate>,
+}
+
+fn candidate_pkgs() -> Vec<&'static str> {
+    if cfg!(target_arch = "aarch64") {
+        vec![PKG_ARM64]
+    } else if cfg!(target_arch = "x86_64") {
+        vec![PKG_X64, PKG_X64_BASELINE]
+    } else {
+        vec![PKG_X64, PKG_X64_BASELINE]
+    }
+}
+
+fn pinned_for(pkg: &str, version: &str) -> Option<&'static str> {
+    if version != PINNED_VERSION {
+        return None;
+    }
+    match pkg {
+        PKG_X64 => Some(PINNED_X64),
+        PKG_X64_BASELINE => Some(PINNED_X64_BASELINE),
+        PKG_ARM64 => Some(PINNED_ARM64),
+        _ => None,
+    }
+}
+
+fn version_core(v: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in v.chars() {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            out.push(cur.parse().unwrap_or(0));
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.parse().unwrap_or(0));
+    }
+    out
+}
+
+fn is_newer(latest: &str, installed: Option<&str>) -> bool {
+    let a = version_core(latest);
+    if a.is_empty() {
+        return false;
+    }
+    let Some(inst) = installed else {
+        return true;
+    };
+    let b = version_core(inst);
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn fetch_json(url: &str) -> Result<Value, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("Gagal membuat klien: {e}"))?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "arka-agent-windows")
+        .send()
+        .map_err(|e| format!("Gagal menghubungi registry npm: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} dari registry npm", resp.status()));
+    }
+    resp.json().map_err(|e| format!("Respons registry tidak valid: {e}"))
+}
+
+fn fetch_package_meta(pkg: &str, version: &str) -> (Option<String>, Option<String>) {
+    let url = format!("https://registry.npmjs.org/{pkg}/{version}");
+    let Ok(v) = fetch_json(&url) else {
+        return (None, None);
+    };
+    (
+        v["dist"]["integrity"].as_str().map(str::to_string),
+        v["dist"]["tarball"].as_str().map(str::to_string),
+    )
+}
+
+/// Resolusi rilis terbaru dari registry npm (`@opencode/cli` dist-tag latest).
+fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+    let meta = fetch_json("https://registry.npmjs.org/@opencode/cli/latest")?;
+    let version = meta["version"]
+        .as_str()
+        .ok_or_else(|| "Registry npm tidak mengembalikan versi".to_string())?
+        .to_string();
+    let mut candidates = Vec::new();
+    for pkg in candidate_pkgs() {
+        let (integrity, tarball) = fetch_package_meta(pkg, &version);
+        candidates.push(Candidate {
+            pkg,
+            tarball,
+            integrity,
+        });
+    }
+    Ok(ReleaseInfo { version, candidates })
+}
+
+/// Status pembaruan untuk UI: versi terbaru vs terpasang.
+pub fn latest_status() -> Result<Latest, String> {
+    let rel = fetch_latest_release()?;
+    let installed = stored_version().or_else(version);
+    let update_available = is_newer(&rel.version, installed.as_deref());
+    Ok(Latest {
+        latest: rel.version,
+        installed,
+        update_available,
+    })
+}
+
+fn install_inner<F: FnMut(i32, &str)>(
+    release: &ReleaseInfo,
+    mut progress: F,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let dir = engine_dir_path()?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let archive = dir.join("opencode.tgz");
+    let binary = binary_path()?;
+
+    let mut last_err: Option<String> = None;
+    let mut ok = false;
+    for cand in &release.candidates {
+        let expected = cand
+            .integrity
+            .as_deref()
+            .or_else(|| pinned_for(cand.pkg, &release.version))
+            .map(str::to_string);
+        let Some(expected) = expected else {
+            last_err = Some(format!(
+                "Registry npm tidak mengembalikan integritas untuk {}",
+                cand.pkg
+            ));
+            continue;
+        };
+        let url = cand
+            .tarball
+            .clone()
+            .unwrap_or_else(|| download_url(cand.pkg, &release.version));
+        progress(0, "Mengunduh engine OpenCode…");
+        match download_pkg(cand.pkg, &url, &expected, &archive, cancel, &mut progress) {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Dibatalkan".to_string());
+        }
+    }
+    if !ok {
+        return Err(last_err.unwrap_or_else(|| "Unduhan engine gagal".to_string()));
+    }
+    progress(95, "Mengekstrak engine…");
+    let result = extract_binary(&archive, &binary);
+    let _ = fs::remove_file(&archive);
+    result?;
+    let version = version().ok_or_else(|| {
+        "Binary terpasang, tapi verifikasi `--version` gagal".to_string()
+    })?;
+    if let Ok(vf) = version_file() {
+        let _ = fs::write(&vf, &version);
+    }
+    progress(100, "Engine siap");
+    Ok(version)
+}
+
+/// Pasang engine rilis terbaru dari registry npm.
+pub fn install<F: FnMut(i32, &str)>(
+    progress: F,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let release = fetch_latest_release()?;
+    install_inner(&release, progress, cancel)
+}
+
+/// Perbarui engine ke rilis terbaru lalu restart server (di workspace yang
+/// terakhir dipakai) agar binary baru yang berjalan.
+pub fn update<F: FnMut(i32, &str)>(
+    progress: F,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let release = fetch_latest_release()?;
+    let current = stored_version().or_else(version);
+    if !is_newer(&release.version, current.as_deref()) {
+        return Ok(current.unwrap_or_else(|| release.version.clone()));
+    }
+    let was_running = running() || healthy_on(current_port());
+    if was_running {
+        stop()?;
+    }
+    let version = install_inner(&release, progress, cancel)?;
+    if was_running {
+        start_for_workspace(&launched_workspace())?;
+    }
+    Ok(version)
+}
+
+fn stored_version() -> Option<String> {
+    let text = fs::read_to_string(version_file().ok()?).ok()?;
+    let t = text.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+// ── Proses server ───────────────────────────────────────────────────────────
+
+/// Apakah server masih hidup (proses belum keluar)?
+pub fn running() -> bool {
+    let Ok(mut guard) = child_slot().lock() else {
+        return false;
+    };
+    let Some(proc) = guard.as_mut() else {
+        return false;
+    };
+    match proc.try_wait() {
+        Ok(None) => true,
+        Ok(Some(_)) => {
+            *guard = None;
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Port server yang terakhir berhasil dipakai (tersimpan di settings).
+/// Default 4096; naik ke port berikut bila terpakai proses lain.
+pub fn current_port() -> u16 {
+    settings::get("opencode_port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| (1024..=65535).contains(p))
+        .unwrap_or(PORT)
+}
+
+fn set_current_port(port: u16) {
+    let _ = settings::set("opencode_port", &port.to_string());
+}
+
+/// Bunuh child yang tersimpan (kalau ada). Job Object ikut menutup pohonnya.
+fn stop_child_silent() {
+    let taken = child_slot().lock().map(|mut g| g.take()).unwrap_or_default();
+    if let Some(mut proc) = taken {
+        proc.kill();
+        let _ = proc.wait();
+    }
+}
+
+// ── HTTP ke server lokal ────────────────────────────────────────────────────
+
+/// Satu permintaan HTTP ke server lokal. Mengembalikan body teks.
+pub fn http(method: &str, path: &str, body: &str, timeout_secs: u64) -> Result<String, String> {
+    http_on_port(current_port(), method, path, body, timeout_secs)
+}
+
+fn http_on_port(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let pw = server_password()?;
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let url = format!("http://{HOST}:{port}{path}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .build()
+        .map_err(|e| format!("Gagal membuat klien HTTP: {e}"))?;
+    let mut req = match method.to_ascii_uppercase().as_str() {
+        "POST" => client.post(&url),
+        "PUT" => client.put(&url),
+        "PATCH" => client.patch(&url),
+        "DELETE" => client.delete(&url),
+        _ => client.get(&url),
+    };
+    req = req.basic_auth("opencode", Some(pw.as_str()));
+    if !body.trim().is_empty() {
+        req = req
+            .header("Content-Type", "application/json")
+            .body(body.to_string());
+    }
+    let resp = req
+        .send()
+        .map_err(|e| format!("Server OpenCode tidak terjangkau: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if status.is_success() {
+        Ok(text)
+    } else {
+        let snippet: String = text.chars().take(500).collect();
+        Err(format!("HTTP {status}: {snippet}"))
+    }
+}
+
+fn healthy_on(port: u16) -> bool {
+    http_on_port(port, "GET", "/api/info", "", 2).is_ok()
+}
+
+/// Parse JSON dan ambil bagian `data` kalau ada (server v2 membungkus hasil
+/// dalam `{data: ...}`, bentuk lama langsung array/objek).
+fn parse_value(raw: &str) -> Result<Value, String> {
+    serde_json::from_str(raw).map_err(|e| format!("Respons server tidak valid: {e}"))
+}
+
+fn data_value(raw: &str) -> Result<Value, String> {
+    let v = parse_value(raw)?;
+    if let Some(d) = v.get("data") {
+        return Ok(d.clone());
+    }
+    Ok(v)
+}
+
+fn data_array(raw: &str) -> Result<Vec<Value>, String> {
+    let v = data_value(raw)?;
+    v.as_array().cloned().ok_or_else(|| "Respons server bukan daftar".to_string())
+}
+
+fn str_of(obj: &Value, key: &str) -> String {
+    obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        let c = b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+// ── Sinkronisasi provider ───────────────────────────────────────────────────
+
+fn slugify(name: &str, used: &mut HashSet<String>) -> String {
+    let mut base = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            base.push(c);
+        } else if !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() {
+        "custom".to_string()
+    } else {
+        base
+    };
+    let mut slug = base.clone();
+    let mut n = 2;
+    while used.contains(&slug) {
+        slug = format!("{base}-{n}");
+        n += 1;
+    }
+    used.insert(slug.clone());
+    slug
+}
+
+/// Tulis provider dari tab Provider Arka ke `~/.config/opencode/opencode.json`.
+///
+/// Hanya subtree `provider` yang disentuh (merge, bukan timpa). Entri
+/// `arka-*` lama dibersihkan dulu supaya provider yang dihapus di Arka tidak
+/// terus tersinkron. API key tidak ditulis plaintext: config memakai
+/// `{env:VAR}` dan nilainya disuntik sebagai env saat serve dimulai — sama
+/// seperti Android. Mengembalikan pasangan (env, key) untuk disuntikkan ke
+/// proses serve. Gagal di sini tidak fatal: pemanggil melanjutkan tanpa
+/// suntikan env.
+pub fn sync_providers() -> Result<Vec<(String, String)>, String> {
+    let providers = provider::list()?;
+    let config = config_path()?;
+    let mut root: serde_json::Map<String, Value> = match fs::read_to_string(&config) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let value: Value = serde_json::from_str(&raw)
+                .map_err(|_| "opencode.json tidak valid, tidak ditimpa".to_string())?;
+            value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "opencode.json bukan objek, tidak ditimpa".to_string())?
+        }
+        _ => serde_json::Map::new(),
+    };
+    let mut prov_map: serde_json::Map<String, Value> = root
+        .get("provider")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    prov_map.retain(|k, _| !k.starts_with("arka-"));
+    let mut used: HashSet<String> = prov_map.keys().cloned().collect();
+    for b in ["opencode", "openai", "anthropic", "google", "groq", "openrouter", "mistral", "deepseek", "xai"] {
+        used.insert(b.to_string());
+    }
+
+    let mut env_pairs: Vec<(String, String)> = Vec::new();
+    for p in &providers {
+        if p.base_url.trim().is_empty() {
+            continue;
+        }
+        let idchars: String = p
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let slug = if idchars.is_empty() {
+            slugify(&p.name, &mut used)
+        } else {
+            format!("arka-{idchars}")
+        };
+        let env_name = format!("ARKA_{}_API_KEY", slug.to_uppercase().replace('-', "_"));
+        let mut models = serde_json::Map::new();
+        for m in p.models.iter().chain(std::iter::once(&p.model)) {
+            let m = m.trim();
+            if !m.is_empty() && !models.contains_key(m) {
+                models.insert(m.to_string(), json!({ "name": m }));
+            }
+        }
+        let mut opts = serde_json::Map::new();
+        opts.insert("baseURL".to_string(), json!(p.base_url.trim()));
+        if !p.api_key.trim().is_empty() {
+            opts.insert("apiKey".to_string(), json!(format!("{{env:{env_name}}}")));
+            env_pairs.push((env_name, p.api_key.clone()));
+        }
+        let npm = if p.kind == "anthropic" {
+            "@ai-sdk/anthropic"
+        } else {
+            "@ai-sdk/openai-compatible"
+        };
+        prov_map.insert(
+            slug,
+            json!({
+                "npm": npm,
+                "name": p.name,
+                "options": Value::Object(opts),
+                "models": Value::Object(models),
+            }),
+        );
+    }
+
+    root.entry("$schema".to_string())
+        .or_insert_with(|| json!("https://opencode.ai/config.json"));
+    root.insert("provider".to_string(), Value::Object(prov_map));
+    if let Some(parent) = config.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let pretty = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    fs::write(&config, format!("{pretty}\n")).map_err(|e| e.to_string())?;
+    Ok(env_pairs)
+}
+
+// ── Start / stop server ─────────────────────────────────────────────────────
+
+/// Workspace host yang terakhir dipakai meluncurkan server ("" = global).
+pub fn launched_workspace() -> String {
+    settings::get("opencode_workspace").unwrap_or_default()
+}
+
+fn set_launched_workspace(ws: &str) {
+    let _ = settings::set("opencode_workspace", ws);
+}
+
+/// Nyalakan `opencode serve` di workspace global.
+pub fn start() -> Result<String, String> {
+    start_for_workspace("")
+}
+
+/// Nyalakan di workspace sesi Arka tertentu ("" = workspace global). Kalau
+/// server yang sehat sedang berjalan di workspace lain, ia di-restart dengan
+/// cwd baru supaya folder yang dilihat OpenCode sama dengan sesi aktif.
+pub fn start_for_workspace(workspace: &str) -> Result<String, String> {
+    let _guard = start_lock().lock().unwrap_or_else(|e| e.into_inner());
+    start_inner(workspace.trim())
+}
+
+fn start_inner(desired_ws: &str) -> Result<String, String> {
+    // Server dari sesi app sebelumnya bisa masih hidup (mis. app ditutup
+    // tanpa mematikan server yatim). Kalau sehat dengan password kita DAN
+    // workspace-nya sama, adopsi saja — jangan spawn kedua yang gagal
+    // "port in use".
+    if healthy_on(current_port()) {
+        if desired_ws == launched_workspace() {
+            return Ok(format!("Server sudah berjalan di port {}", current_port()));
+        }
+        stop()?;
+    }
+    if !is_installed() {
+        return Err("Engine belum terpasang. Pasang dulu lewat Setelan → OpenCode (engine).".to_string());
+    }
+    // Sinkronkan provider dari tab Provider Arka ke config OpenCode, lalu
+    // suntik kuncinya sebagai env ke proses serve. Best-effort: config yang
+    // rusak tidak boleh menggagalkan server yang sudah jalan.
+    let env_pairs = sync_providers().unwrap_or_default();
+    let synced = env_pairs.len();
+    let pw = server_password()?;
+
+    let ws_path: PathBuf = if desired_ws.is_empty() {
+        let dir = paths::workspace_current();
+        if dir.as_os_str().is_empty() {
+            paths::data_dir()?
+        } else {
+            dir
+        }
+    } else {
+        PathBuf::from(desired_ws)
+    };
+    let _ = fs::create_dir_all(&ws_path);
+
+    // Env untuk proses serve: password server, kunci provider tersinkron,
+    // dan direktori config (`~/.config`) supaya OpenCode membaca
+    // opencode.json yang baru ditulis sinkronisasi.
+    let mut envs: Vec<(String, String)> = vec![
+        ("OPENCODE_DISABLE_AUTOUPDATE".to_string(), "1".to_string()),
+        ("OPENCODE_SERVER_PASSWORD".to_string(), pw),
+    ];
+    envs.extend(env_pairs);
+    if let Ok(p) = paths::get() {
+        envs.push((
+            "XDG_CONFIG_HOME".to_string(),
+            p.skills_config_dir.to_string_lossy().to_string(),
+        ));
+        if let Some(home) = p.skills_config_dir.parent() {
+            envs.push(("HOME".to_string(), home.to_string_lossy().to_string()));
+        }
+    }
+
+    let binary = binary_path()?;
+    let log = log_path()?;
+    let preferred = current_port();
+    let mut candidates: Vec<u16> = vec![preferred];
+    for p in [PORT, 4097, 4098, 4099, 4100] {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    let mut last_log = String::new();
+    for port in candidates {
+        stop_child_silent();
+        let args = [
+            "serve".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "--hostname".to_string(),
+            HOST.to_string(),
+        ];
+        let proc = match sys::spawn_env(&binary, &args, &ws_path, &envs, Some(&log)) {
+            Ok(p) => p,
+            Err(e) => {
+                last_log = e;
+                continue;
+            }
+        };
+        if let Ok(mut guard) = child_slot().lock() {
+            *guard = Some(proc);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if healthy_on(port) {
+                set_current_port(port);
+                set_launched_workspace(desired_ws);
+                return Ok(format!(
+                    "Server berjalan di port {port} ({synced} provider disinkronkan)"
+                ));
+            }
+            if !running() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        last_log = log_tail(400);
+        stop_child_silent();
+    }
+    Err(format!(
+        "Server gagal start di semua port percobaan. Log terakhir:\n{last_log}"
+    ))
+}
+
+/// Matikan proses pemilik port listen tertentu (untuk server yatim yang
+/// bukan child proses ini). Windows: PowerShell `Stop-Process`.
+#[cfg(windows)]
+fn kill_port_owner(port: u16) -> Result<(), String> {
+    let script = format!(
+        "Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess | ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}"
+    );
+    let data = paths::data_dir()?;
+    let args = [
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Command".to_string(),
+        script,
+    ];
+    let mut proc = sys::spawn_env(Path::new("powershell.exe"), &args, &data, &[], None)?;
+    let mut pipes = proc.take_pipes();
+    for pipe in pipes.drain(..) {
+        let mut p = pipe;
+        let mut sink = String::new();
+        let _ = p.read_to_string(&mut sink);
+    }
+    let _ = proc.wait();
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn kill_port_owner(_port: u16) -> Result<(), String> {
+    Err("Tidak bisa mematikan server yatim di platform ini".to_string())
+}
+
+/// Matikan server.
+pub fn stop() -> Result<String, String> {
+    if running() {
+        stop_child_silent();
+        return Ok("Server dimatikan".to_string());
+    }
+    // Tidak ada child milik proses ini (mis. app baru dibuka): kalau server
+    // yatim milik kita masih sehat di port sekarang, bunuh pemilik portnya.
+    let port = current_port();
+    if healthy_on(port) {
+        kill_port_owner(port)?;
+        // Beri waktu proses benar-benar mati sebelum dipanggil "dimatikan".
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while healthy_on(port) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return Ok("Server dimatikan".to_string());
+    }
+    Ok("Server memang tidak berjalan".to_string())
+}
+
+/// Status engine untuk UI.
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub installed: bool,
+    pub running: bool,
+    pub healthy: bool,
+    pub version: Option<String>,
+    pub port: u16,
+    pub workspace: String,
+    pub log_tail: String,
+}
+
+pub fn status() -> Status {
+    let healthy = healthy_on(current_port());
+    let run = running() || healthy;
+    Status {
+        installed: is_installed(),
+        running: run,
+        healthy,
+        version: stored_version().or_else(version),
+        port: current_port(),
+        workspace: launched_workspace(),
+        log_tail: log_tail(2000),
+    }
+}
+
+// ── Sesi & pesan ────────────────────────────────────────────────────────────
+
+pub fn mapped_session(arka_session: &str) -> Option<String> {
+    settings::get(&format!("oc_session_for_{arka_session}")).filter(|v| !v.trim().is_empty())
+}
+
+pub fn set_mapped_session(arka_session: &str, oc_session: &str) {
+    let _ = settings::set(&format!("oc_session_for_{arka_session}"), oc_session);
+}
+
+pub fn clear_mapped_session(arka_session: &str) {
+    let _ = settings::set(&format!("oc_session_for_{arka_session}"), "");
+}
+
+fn session_exists(oc_session: &str) -> bool {
+    http("GET", &format!("/api/session/{}", percent_encode(oc_session)), "", 10).is_ok()
+}
+
+pub fn create_session() -> Result<String, String> {
+    let raw = http("POST", "/api/session", "{}", 30)?;
+    let v = data_value(&raw)?;
+    let id = str_of(&v, "id");
+    if id.is_empty() {
+        return Err("Server tidak mengembalikan id sesi".to_string());
+    }
+    Ok(id)
+}
+
+/// Ambil sesi OpenCode yang terpetakan ke sesi Arka ini, buat baru kalau
+/// belum ada (atau peta-nya sudah tidak dikenal server).
+pub fn get_or_create_mapped_session(arka_session: &str) -> Result<String, String> {
+    if let Some(id) = mapped_session(arka_session) {
+        if session_exists(&id) {
+            return Ok(id);
+        }
+    }
+    let id = create_session()?;
+    set_mapped_session(arka_session, &id);
+    Ok(id)
+}
+
+/// Satu pesan dari server OpenCode: user/assistant/note + ringkasan tool.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcMessage {
+    pub id: String,
+    pub kind: String,
+    pub text: String,
+    pub tools: Vec<String>,
+}
+
+fn part_texts(parts: &[Value], ty: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in parts.iter().filter(|p| str_of(p, "type") == ty) {
+        let t = str_of(p, "text");
+        if !t.trim().is_empty() {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn parse_oc_message(item: &Value) -> Option<OcMessage> {
+    let info = item.get("info").unwrap_or(item);
+    let id = {
+        let a = str_of(info, "id");
+        if a.is_empty() {
+            str_of(item, "id")
+        } else {
+            a
+        }
+    };
+    if id.is_empty() {
+        return None;
+    }
+    let kind = {
+        let a = str_of(info, "type");
+        let b = if a.is_empty() { str_of(info, "role") } else { a };
+        if b.is_empty() {
+            str_of(item, "type")
+        } else {
+            b
+        }
+    };
+    let empty: Vec<Value> = Vec::new();
+    let parts: &Vec<Value> = item
+        .get("parts")
+        .and_then(Value::as_array)
+        .or_else(|| item.get("content").and_then(Value::as_array))
+        .or_else(|| info.get("parts").and_then(Value::as_array))
+        .or_else(|| info.get("content").and_then(Value::as_array))
+        .unwrap_or(&empty);
+
+    match kind.as_str() {
+        "user" => {
+            let mut text = str_of(info, "text");
+            if text.is_empty() {
+                text = str_of(item, "text");
+            }
+            if text.is_empty() {
+                text = part_texts(parts, "text").join("\n");
+            }
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(OcMessage {
+                    id,
+                    kind: "user".to_string(),
+                    text,
+                    tools: Vec::new(),
+                })
+            }
+        }
+        "assistant" => {
+            let texts = part_texts(parts, "text");
+            let mut tools = Vec::new();
+            for p in parts.iter().filter(|p| str_of(p, "type") == "tool") {
+                let st = p
+                    .get("state")
+                    .map(|s| str_of(s, "status"))
+                    .unwrap_or_default();
+                let nm = {
+                    let n = str_of(p, "name");
+                    if n.is_empty() {
+                        "tool".to_string()
+                    } else {
+                        n
+                    }
+                };
+                tools.push(if st.is_empty() { nm } else { format!("{nm} ({st})") });
+            }
+            let err = info
+                .get("error")
+                .map(|e| str_of(e, "message"))
+                .unwrap_or_default();
+            let body = texts.join("\n");
+            if body.trim().is_empty() && tools.is_empty() {
+                if err.trim().is_empty() {
+                    None
+                } else {
+                    Some(OcMessage {
+                        id,
+                        kind: "assistant".to_string(),
+                        text: format!("Error: {err}"),
+                        tools,
+                    })
+                }
+            } else {
+                Some(OcMessage {
+                    id,
+                    kind: "assistant".to_string(),
+                    text: body,
+                    tools,
+                })
+            }
+        }
+        "synthetic" | "system" => {
+            let mut text = str_of(info, "text");
+            if text.is_empty() {
+                text = str_of(info, "description");
+            }
+            if text.is_empty() {
+                text = str_of(item, "text");
+            }
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(OcMessage {
+                    id,
+                    kind: "note".to_string(),
+                    text,
+                    tools: Vec::new(),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Ambil pesan satu sesi OpenCode, terlama dulu (server mengembalikan
+/// terbaru dulu).
+pub fn fetch_messages(oc_session: &str) -> Result<Vec<OcMessage>, String> {
+    let raw = http(
+        "GET",
+        &format!(
+            "/api/session/{}/message?limit=200&order=desc",
+            percent_encode(oc_session)
+        ),
+        "",
+        30,
+    )?;
+    let desc = data_array(&raw)?;
+    let mut out = Vec::new();
+    for item in desc.iter().rev() {
+        if let Some(m) = parse_oc_message(item) {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+/// Sesi yang sedang aktif di server (untuk tahu turn selesai).
+pub fn fetch_active() -> Result<HashSet<String>, String> {
+    let raw = http("GET", "/api/session/active", "", 10)?;
+    let root = data_value(&raw)?;
+    let mut out = HashSet::new();
+    match &root {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let ty = str_of(v, "type");
+                if ty.is_empty() || ty == "running" || ty == "busy" {
+                    out.insert(k.clone());
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for o in arr {
+                let mut id = str_of(o, "id");
+                if id.is_empty() {
+                    id = str_of(o, "sessionID");
+                }
+                let mut ty = str_of(o, "type");
+                if ty.is_empty() {
+                    ty = str_of(o, "status");
+                }
+                if !id.is_empty() && (ty.is_empty() || ty == "running" || ty == "busy") {
+                    out.insert(id);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+pub struct OcPermission {
+    pub id: String,
+    pub oc_session: String,
+    pub summary: String,
+}
+
+/// Permintaan izin generatif pertama yang menunggu, kalau ada.
+pub fn fetch_permission(oc_session: &str) -> Result<Option<OcPermission>, String> {
+    let raw = http(
+        "GET",
+        &format!("/api/session/{}/permission", percent_encode(oc_session)),
+        "",
+        10,
+    )?;
+    let arr = data_array(&raw)?;
+    let Some(o) = arr.first() else {
+        return Ok(None);
+    };
+    let id = str_of(o, "id");
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let mut summary = String::new();
+    let action = str_of(o, "action");
+    if !action.is_empty() {
+        summary.push_str(&action);
+    }
+    let tool = str_of(o, "tool");
+    if !tool.is_empty() {
+        if !summary.is_empty() {
+            summary.push(' ');
+        }
+        summary.push_str(&tool);
+    }
+    if let Some(map) = o.as_object() {
+        let mut rest = Vec::new();
+        for (k, v) in map {
+            if k == "id" {
+                continue;
+            }
+            let s = v.to_string();
+            if s.chars().count() < 200 {
+                rest.push(format!("{k}={s}"));
+            }
+        }
+        if !rest.is_empty() {
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            summary.push_str(&rest.join(" ").chars().take(280).collect::<String>());
+        }
+    }
+    if summary.trim().is_empty() {
+        summary = "Permintaan persetujuan".to_string();
+    }
+    Ok(Some(OcPermission {
+        id,
+        oc_session: oc_session.to_string(),
+        summary,
+    }))
+}
+
+pub fn reply_permission(oc_session: &str, permission_id: &str, reply: &str) -> Result<(), String> {
+    let body = json!({ "reply": reply }).to_string();
+    http(
+        "POST",
+        &format!(
+            "/api/session/{}/permission/{}/reply",
+            percent_encode(oc_session),
+            percent_encode(permission_id)
+        ),
+        &body,
+        30,
+    )?;
+    Ok(())
+}
+
+// ── Form pertanyaan (question tool v2) ──────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct OcOption {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct OcField {
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub ftype: String,
+    pub options: Vec<OcOption>,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct OcForm {
+    pub id: String,
+    pub oc_session: String,
+    pub fields: Vec<OcField>,
+}
+
+/// Form pertanyaan pertama yang menunggu jawaban, kalau ada.
+pub fn fetch_form(oc_session: &str) -> Result<Option<OcForm>, String> {
+    let raw = http(
+        "GET",
+        &format!("/api/session/{}/form", percent_encode(oc_session)),
+        "",
+        10,
+    )?;
+    let arr = data_array(&raw)?;
+    let Some(o) = arr.first() else {
+        return Ok(None);
+    };
+    let id = str_of(o, "id");
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let Some(fields_arr) = o.get("fields").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut fields = Vec::new();
+    for f in fields_arr {
+        if f.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let key = str_of(f, "key");
+        if key.is_empty() {
+            continue;
+        }
+        let mut options = Vec::new();
+        if let Some(opts) = f.get("options").and_then(Value::as_array) {
+            for op in opts {
+                let v = str_of(op, "value");
+                if v.is_empty() {
+                    continue;
+                }
+                let label = {
+                    let l = str_of(op, "label");
+                    if l.is_empty() { v.clone() } else { l }
+                };
+                options.push(OcOption { label, value: v });
+            }
+        }
+        let title = {
+            let t = str_of(f, "title");
+            if t.is_empty() {
+                let d = str_of(f, "description");
+                if d.is_empty() { key.clone() } else { d }
+            } else {
+                t
+            }
+        };
+        fields.push(OcField {
+            key,
+            title,
+            description: str_of(f, "description"),
+            ftype: {
+                let t = str_of(f, "type");
+                if t.is_empty() { "string".to_string() } else { t }
+            },
+            options,
+            required: f.get("required").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(OcForm {
+        id,
+        oc_session: oc_session.to_string(),
+        fields,
+    }))
+}
+
+pub fn reply_form(oc_session: &str, form_id: &str, answer: &Value) -> Result<(), String> {
+    let body = json!({ "answer": answer }).to_string();
+    http(
+        "POST",
+        &format!(
+            "/api/session/{}/form/{}/reply",
+            percent_encode(oc_session),
+            percent_encode(form_id)
+        ),
+        &body,
+        30,
+    )?;
+    Ok(())
+}
+
+// ── Model ───────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OcModel {
+    pub id: String,
+    pub provider_id: String,
+    pub name: String,
+}
+
+impl OcModel {
+    /// Bentuk entri dropdown: `providerID/modelID`.
+    pub fn entry(&self) -> String {
+        format!("{}/{}", self.provider_id, self.id)
+    }
+}
+
+/// Ambil daftar model dari server (`GET /api/model`). Provider hasil
+/// sinkronisasi sendiri (`arka-*`) disaring keluar — sama seperti Android —
+/// supaya picker hanya menampilkan model asli server.
+pub fn fetch_models() -> Result<Vec<OcModel>, String> {
+    let raw = http("GET", "/api/model", "", 30)?;
+    let arr = data_array(&raw)?;
+    let mut out: Vec<OcModel> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for o in &arr {
+        let mid = str_of(o, "id");
+        let pid = str_of(o, "providerID");
+        if mid.is_empty() || pid.is_empty() || pid.starts_with("arka-") {
+            continue;
+        }
+        let m = OcModel {
+            id: mid,
+            provider_id: pid,
+            name: {
+                let n = str_of(o, "name");
+                if n.is_empty() {
+                    str_of(o, "id")
+                } else {
+                    n
+                }
+            },
+        };
+        if seen.insert(m.entry()) {
+            out.push(m);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.provider_id
+            .to_lowercase()
+            .cmp(&b.provider_id.to_lowercase())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+/// Terapkan model sesi di server (bentuk `providerID/modelID`).
+pub fn apply_model(oc_session: &str, entry: &str) -> Result<(), String> {
+    let Some((pid, mid)) = entry.split_once('/') else {
+        return Ok(());
+    };
+    let body = json!({ "model": { "id": mid, "providerID": pid } }).to_string();
+    http(
+        "POST",
+        &format!("/api/session/{}/model", percent_encode(oc_session)),
+        &body,
+        30,
+    )?;
+    Ok(())
+}
+
+// ── Chat ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct LocalAttachment {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalChatJob {
+    /// Sesi Arka asal (kunci pemetaan ke sesi OpenCode).
+    pub arka_session: String,
+    pub workspace: String,
+    pub text: String,
+    pub attachments: Vec<LocalAttachment>,
+    pub model_entry: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ChatEvent {
+    Messages(Vec<OcMessage>),
+    Permission(OcPermission),
+    Form(OcForm),
+    Progress(String),
+}
+
+fn mime_for(name: &str, kind: &str) -> String {
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "json" | "csv" => "text/plain",
+        _ => match kind {
+            "image" => "image/png",
+            "video" => "video/mp4",
+            "audio" => "audio/mpeg",
+            "text" => "text/plain",
+            _ => "application/octet-stream",
+        },
+    };
+    mime.to_string()
+}
+
+fn prepare_files(attachments: &[LocalAttachment], emit: &mut dyn FnMut(ChatEvent)) -> Vec<Value> {
+    const MAX_BYTES: u64 = 6 * 1024 * 1024;
+    let mut out = Vec::new();
+    for a in attachments {
+        let result = (|| -> Result<String, String> {
+            let meta = fs::metadata(&a.path).map_err(|e| e.to_string())?;
+            if meta.len() > MAX_BYTES {
+                return Err("berkas terlalu besar (>6 MiB)".to_string());
+            }
+            let bytes = fs::read(&a.path).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "data:{};base64,{}",
+                mime_for(&a.name, &a.kind),
+                B64.encode(bytes)
+            ))
+        })();
+        match result {
+            Ok(uri) => out.push(json!({ "uri": uri, "name": a.name })),
+            Err(e) => emit(ChatEvent::Progress(format!("Lampiran {} dilewati: {e}", a.name))),
+        }
+    }
+    out
+}
+
+/// Jalankan satu turn chat lewat server OpenCode dan teruskan snapshot pesan
+/// + kartu izin/form selagi berjalan. Dipanggil dari thread latar UI.
+pub fn run_chat(
+    job: &LocalChatJob,
+    cancelled: &AtomicBool,
+    emit: &mut dyn FnMut(ChatEvent),
+) -> Result<(), String> {
+    start_for_workspace(&job.workspace)?;
+    let oc_sid = get_or_create_mapped_session(&job.arka_session)?;
+    if let Some(entry) = job.model_entry.as_deref() {
+        let _ = apply_model(&oc_sid, entry);
+    }
+    let files = prepare_files(&job.attachments, emit);
+    let mut body = json!({ "text": job.text });
+    if !files.is_empty() {
+        body["files"] = Value::Array(files);
+    }
+    http(
+        "POST",
+        &format!("/api/session/{}/prompt", percent_encode(&oc_sid)),
+        &body.to_string(),
+        30,
+    )?;
+    emit(ChatEvent::Progress("OpenCode sedang bekerja…".to_string()));
+
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let mut last_perm: Option<String> = None;
+    let mut last_form: Option<String> = None;
+    let mut idle_streak = 0usize;
+    let mut active_fails = 0usize;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Ok(msgs) = fetch_messages(&oc_sid) {
+            emit(ChatEvent::Messages(msgs));
+        }
+        match fetch_permission(&oc_sid) {
+            Ok(Some(p)) => {
+                if last_perm.as_deref() != Some(p.id.as_str()) {
+                    last_perm = Some(p.id.clone());
+                    emit(ChatEvent::Permission(p));
+                }
+            }
+            Ok(None) => last_perm = None,
+            Err(_) => {}
+        }
+        match fetch_form(&oc_sid) {
+            Ok(Some(f)) => {
+                if last_form.as_deref() != Some(f.id.as_str()) {
+                    last_form = Some(f.id.clone());
+                    emit(ChatEvent::Form(f));
+                }
+            }
+            Ok(None) => last_form = None,
+            Err(_) => {}
+        }
+        let has_pending = last_perm.is_some() || last_form.is_some();
+        if !has_pending {
+            match fetch_active() {
+                Ok(active) => {
+                    active_fails = 0;
+                    if active.contains(&oc_sid) {
+                        idle_streak = 0;
+                    } else {
+                        idle_streak += 1;
+                        // Dua kali idle berturut-turut: prompt baru saja
+                        // dikirim bisa sesaat belum tercatat aktif.
+                        if idle_streak >= 2 {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
+                    active_fails += 1;
+                    if active_fails >= 4 {
+                        return Err("Server OpenCode tidak terjangkau".to_string());
+                    }
+                }
+            }
+        } else {
+            idle_streak = 0;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = http(
+            "POST",
+            &format!("/api/session/{}/interrupt", percent_encode(&oc_sid)),
+            "",
+            15,
+        );
+    }
+    if let Ok(msgs) = fetch_messages(&oc_sid) {
+        emit(ChatEvent::Messages(msgs));
+    }
+    Ok(())
+}
+
+fn last_assistant_text(messages: &[OcMessage]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.kind == "assistant")
+        .map(|m| {
+            let mut t = m.text.clone();
+            if t.trim().is_empty() && !m.tools.is_empty() {
+                t = m.tools.join("\n");
+            }
+            t
+        })
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// Tes chat langsung (kartu Setelan): satu prompt lewat sesi tes khusus.
+pub fn test_chat(prompt: &str, workspace: &str) -> Result<String, String> {
+    start_for_workspace(workspace)?;
+    let oc_sid = match settings::get("oc_test_session").filter(|v| !v.trim().is_empty()) {
+        Some(id) if session_exists(&id) => id,
+        _ => {
+            let id = create_session()?;
+            let _ = settings::set("oc_test_session", &id);
+            id
+        }
+    };
+    let body = json!({ "text": prompt }).to_string();
+    http(
+        "POST",
+        &format!("/api/session/{}/prompt", percent_encode(&oc_sid)),
+        &body,
+        30,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut idle_streak = 0usize;
+    loop {
+        match fetch_active() {
+            Ok(active) => {
+                if !active.contains(&oc_sid) {
+                    idle_streak += 1;
+                    if idle_streak >= 2 {
+                        break;
+                    }
+                } else {
+                    idle_streak = 0;
+                }
+            }
+            Err(_) => idle_streak += 1,
+        }
+        if idle_streak >= 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    let msgs = fetch_messages(&oc_sid)?;
+    last_assistant_text(&msgs).ok_or_else(|| "Balasan OpenCode kosong".to_string())
+}
+
+// ── Login browser (OpenCode Console saja) ───────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct Integration {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub oauth_method: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OAuthAttempt {
+    pub attempt_id: String,
+    pub url: String,
+    pub instructions: String,
+    pub mode: String,
+    pub integration_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum OAuthPoll {
+    Pending(String),
+    Complete,
+    Failed(String),
+}
+
+pub fn fetch_integrations() -> Result<Vec<Integration>, String> {
+    let raw = http("GET", "/api/integration", "", 30)?;
+    let arr = data_array(&raw)?;
+    let mut out = Vec::new();
+    for o in &arr {
+        let id = str_of(o, "id");
+        if id.is_empty() {
+            continue;
+        }
+        let mut oauth_method: Option<String> = None;
+        if let Some(methods) = o.get("methods").and_then(Value::as_array) {
+            for m in methods {
+                if str_of(m, "type") == "oauth" && oauth_method.is_none() {
+                    let mid = str_of(m, "id");
+                    if !mid.is_empty() {
+                        oauth_method = Some(mid);
+                    }
+                }
+            }
+        }
+        let connected = o
+            .get("connections")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        out.push(Integration {
+            id,
+            name: {
+                let n = str_of(o, "name");
+                if n.is_empty() {
+                    str_of(o, "id")
+                } else {
+                    n
+                }
+            },
+            connected,
+            oauth_method,
+        });
+    }
+    Ok(out)
+}
+
+/// Integrasi Console yang ditawarkan: hanya OpenCode Console. Utamakan id
+/// persis `opencode` — provider hasil sinkronisasi kita (`arka-*`) juga
+/// bernama OpenCode dan tidak punya OAuth.
+fn find_console_integration(list: &[Integration]) -> Option<&Integration> {
+    list.iter()
+        .find(|i| i.id.eq_ignore_ascii_case("opencode"))
+        .or_else(|| {
+            list.iter().find(|i| {
+                !i.id.starts_with("arka-")
+                    && (i.name.to_lowercase().contains("console")
+                        || i.id.to_lowercase().contains("zen")
+                        || i.name.to_lowercase().contains("zen"))
+            })
+        })
+        .or_else(|| {
+            list.iter().find(|i| {
+                !i.id.starts_with("arka-") && i.name.to_lowercase().contains("opencode")
+            })
+        })
+}
+
+/// Mulai login browser OpenCode Console di server yang sedang berjalan.
+pub fn begin_oauth() -> Result<OAuthAttempt, String> {
+    let list = fetch_integrations()?;
+    let integ = find_console_integration(&list)
+        .ok_or_else(|| "Integrasi OpenCode Console tidak ditemukan di server ini".to_string())?
+        .clone();
+    let method = integ
+        .oauth_method
+        .ok_or_else(|| "OAuth tidak tersedia untuk integrasi ini".to_string())?;
+    let body = json!({ "methodID": method, "answer": {} }).to_string();
+    let raw = http(
+        "POST",
+        &format!(
+            "/api/integration/{}/connect/oauth",
+            percent_encode(&integ.id)
+        ),
+        &body,
+        30,
+    )?;
+    let v = data_value(&raw)?;
+    let attempt_id = str_of(&v, "attemptID");
+    if attempt_id.is_empty() {
+        return Err("Server tidak mengembalikan attempt OAuth".to_string());
+    }
+    let mode = {
+        let m = str_of(&v, "mode");
+        if m.is_empty() { "auto".to_string() } else { m }
+    };
+    Ok(OAuthAttempt {
+        attempt_id,
+        url: str_of(&v, "url"),
+        instructions: str_of(&v, "instructions"),
+        mode,
+        integration_id: integ.id,
+    })
+}
+
+pub fn oauth_poll(attempt: &OAuthAttempt) -> Result<OAuthPoll, String> {
+    let raw = http(
+        "GET",
+        &format!(
+            "/api/integration/{}/connect/oauth/{}",
+            percent_encode(&attempt.integration_id),
+            percent_encode(&attempt.attempt_id)
+        ),
+        "",
+        15,
+    )?;
+    let v = data_value(&raw)?;
+    let st = str_of(&v, "status");
+    let msg = str_of(&v, "message");
+    Ok(match st.as_str() {
+        "complete" => OAuthPoll::Complete,
+        "failed" | "expired" => OAuthPoll::Failed(if msg.is_empty() {
+            format!("Login OAuth gagal ({st})")
+        } else {
+            msg
+        }),
+        _ => OAuthPoll::Pending(msg),
+    })
+}
+
+pub fn oauth_complete(attempt: &OAuthAttempt, code: &str) -> Result<(), String> {
+    let body = json!({ "code": code.trim() }).to_string();
+    http(
+        "POST",
+        &format!(
+            "/api/integration/{}/connect/oauth/{}/complete",
+            percent_encode(&attempt.integration_id),
+            percent_encode(&attempt.attempt_id)
+        ),
+        &body,
+        30,
+    )?;
+    Ok(())
+}
+
+pub fn oauth_cancel(attempt: &OAuthAttempt) -> Result<(), String> {
+    http(
+        "DELETE",
+        &format!(
+            "/api/integration/{}/connect/oauth/{}",
+            percent_encode(&attempt.integration_id),
+            percent_encode(&attempt.attempt_id)
+        ),
+        "",
+        15,
+    )?;
+    Ok(())
+}
+
+/// Selesaikan polling login: setelah `complete`, server di-restart agar
+/// kredensial baru termuat. Dipakai thread latar UI.
+pub fn oauth_poll_and_restart(attempt: &OAuthAttempt, workspace: &str) -> Result<OAuthPoll, String> {
+    let poll = oauth_poll(attempt)?;
+    if matches!(poll, OAuthPoll::Complete) {
+        let _ = stop();
+        start_for_workspace(workspace)?;
+    }
+    Ok(poll)
+}
+
+// ── Pekerjaan latar untuk UI ────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    Status,
+    Latest,
+    Install,
+    Update,
+    Start,
+    Stop,
+    Models,
+    Load,
+    TestChat,
+    OAuthBegin,
+    OAuthPoll,
+    OAuthComplete,
+    OAuthCancel,
+}
+
+/// Kejadian dari thread engine ke UI.
+#[derive(Clone, Debug)]
+pub enum JobEvent {
+    Progress(i32, String),
+    Finished(JobKind, Result<String, String>),
+    Status(Status),
+    Latest(Result<Latest, String>),
+    Models(Result<Vec<OcModel>, String>),
+    Loaded(String, Result<Vec<OcMessage>, String>),
+    TestChat(Result<String, String>),
+    OAuthBegin(Result<OAuthAttempt, String>),
+    OAuthPoll(Result<OAuthPoll, String>),
+    OAuthComplete(Result<(), String>),
+}
+
+pub type JobSender = mpsc::Sender<JobEvent>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_aman_untuk_path() {
+        assert_eq!(percent_encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(percent_encode("sesi-1_2.3~x"), "sesi-1_2.3~x");
+    }
+
+    #[test]
+    fn parse_versi_dari_output_binary() {
+        assert_eq!(parse_version_core("opencode v2.5.1\n").as_deref(), Some("2.5.1"));
+        assert_eq!(parse_version_core("2.0.31").as_deref(), Some("2.0.31"));
+        assert_eq!(parse_version_core("tanpa versi"), None);
+    }
+
+    #[test]
+    fn versi_baru_dikenali() {
+        assert!(is_newer("2.5.1", Some("2.0.31")));
+        assert!(!is_newer("2.0.31", Some("2.5.1")));
+        assert!(!is_newer("2.5.1", Some("2.5.1")));
+        assert!(is_newer("2.5.1", None));
+    }
+
+    #[test]
+    fn pin_hanya_untuk_versi_yang_disematkan() {
+        assert_eq!(pinned_for(PKG_X64, PINNED_VERSION), Some(PINNED_X64));
+        assert_eq!(pinned_for(PKG_X64, "9.9.9"), None);
+        assert_eq!(pinned_for(PKG_ARM64, PINNED_VERSION), Some(PINNED_ARM64));
+    }
+
+    #[test]
+    fn pesan_diparse_toleran_bentuk() {
+        let raw = r#"{"data":[
+          {"info":{"id":"m2","type":"assistant"},"parts":[{"type":"text","text":"halo"},{"type":"tool","name":"bash","state":{"status":"completed"}}]},
+          {"info":{"id":"m1","type":"user"},"parts":[{"type":"text","text":"hai"}]}
+        ]}"#;
+        let msgs = {
+            // parse lewat helper yang sama dengan fetch_messages, tanpa HTTP.
+            let v = data_array(raw).expect("array");
+            let mut out = Vec::new();
+            for item in v.iter().rev() {
+                if let Some(m) = parse_oc_message(item) {
+                    out.push(m);
+                }
+            }
+            out
+        };
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].kind, "user");
+        assert_eq!(msgs[0].text, "hai");
+        assert_eq!(msgs[1].kind, "assistant");
+        assert_eq!(msgs[1].text, "halo");
+        assert_eq!(msgs[1].tools, vec!["bash (completed)".to_string()]);
+    }
+
+    #[test]
+    fn model_tersaring_dari_provider_sinkron() {
+        let raw = r#"{"data":[
+          {"id":"gpt-x","providerID":"opencode","name":"GPT X"},
+          {"id":"gpt-x","providerID":"arka-abc","name":"arka-abc/gpt-x"},
+          {"id":"gpt-x","providerID":"opencode","name":"GPT X"}
+        ]}"#;
+        let arr = data_array(raw).expect("array");
+        let mut out: Vec<OcModel> = Vec::new();
+        let mut seen = HashSet::new();
+        for o in &arr {
+            let mid = str_of(o, "id");
+            let pid = str_of(o, "providerID");
+            if mid.is_empty() || pid.is_empty() || pid.starts_with("arka-") {
+                continue;
+            }
+            let m = OcModel {
+                id: mid,
+                provider_id: pid,
+                name: str_of(o, "name"),
+            };
+            if seen.insert(m.entry()) {
+                out.push(m);
+            }
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].entry(), "opencode/gpt-x");
+    }
+}

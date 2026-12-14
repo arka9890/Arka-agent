@@ -603,6 +603,8 @@ fn kartu_persetujuan_bisa_disetujui() {
         target: "ls -la".into(),
         detail: "menampilkan isi folder".into(),
         allow_session: false,
+        local: false,
+        oc_session: String::new(),
     }];
 
     // Satu frame untuk mengukur jendela (sama seperti dialog Tentang).
@@ -667,6 +669,8 @@ fn kejadian_agent_mengalir_ke_state_chat() {
             target: "ls".into(),
             detail: String::new(),
             allow_session: true,
+            local: false,
+            oc_session: String::new(),
         },
         &ctx,
     );

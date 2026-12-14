@@ -194,6 +194,11 @@ pub struct ApprovalCard {
     /// Tampilkan tombol "Izinkan untuk sesi ini" (`run_command`). Tool berkas
     /// tidak memakainya karena izinnya memang per operasi.
     pub allow_session: bool,
+    /// Dari engine OpenCode lokal: jawaban dikirim lewat HTTP ke server,
+    /// bukan ke registry approval core.
+    pub local: bool,
+    /// Id sesi di server OpenCode (hanya untuk kartu lokal).
+    pub oc_session: String,
 }
 
 /// Kartu pertanyaan pilihan ganda (`ask_user`).
@@ -226,6 +231,22 @@ impl ApprovalCard {
             .map(|s| s.title.as_str())
             .filter(|t| !t.trim().is_empty())
     }
+}
+
+/// Kartu form pertanyaan OpenCode (question tool v2) yang menunggu jawaban.
+///
+/// Beda dari [`QuestionCard`] core yang hanya satu pilihan: form OpenCode
+/// bisa banyak field (teks/pilihan/angka/boolean), jadi jawabannya dibangun
+/// sebagai objek `{key: value}` saat dikirim.
+#[derive(Clone, Debug)]
+pub struct OcFormCard {
+    /// Sesi Arka asal kartu.
+    pub session: String,
+    pub form: crate::ocengine::OcForm,
+    /// Isi field teks per key.
+    pub texts: HashMap<String, String>,
+    /// Pilihan terpilih per key (label pilihan).
+    pub selections: HashMap<String, Vec<String>>,
 }
 
 impl QuestionCard {
@@ -351,6 +372,15 @@ pub struct ChatState {
     pub unread: std::collections::HashSet<String>,
     /// Folder yang sedang dibuka di pemilih berkas lampiran.
     pub pick_dir: PathBuf,
+    /// Pesan sesi OpenCode lokal yang sedang dibuka. Dipisah dari
+    /// [`Self::messages`] (riwayat database Arka) karena sumber kebenaran
+    /// sesi lokal ada di server OpenCode — sama seperti Android yang
+    /// menampilkan daftar pesan server saat provider-nya lokal.
+    pub oc_messages: Vec<MsgView>,
+    /// Sesi Arka yang `oc_messages` di atas miliknya; `None` = belum dimuat.
+    pub oc_loaded_for: Option<String>,
+    /// Kartu form OpenCode yang menunggu jawaban, urut kedatangan.
+    pub oc_forms: Vec<OcFormCard>,
 }
 
 impl Default for ChatState {
@@ -382,6 +412,9 @@ impl Default for ChatState {
             focus_input: false,
             unread: std::collections::HashSet::new(),
             pick_dir: PathBuf::new(),
+            oc_messages: Vec::new(),
+            oc_loaded_for: None,
+            oc_forms: Vec::new(),
         }
     }
 }
@@ -767,6 +800,82 @@ impl Default for FilesUi {
     }
 }
 
+/// State kartu engine OpenCode di tab Setelan/Provider.
+///
+/// Satu saluran [`crate::ocengine::JobEvent`] dipakai semua pekerjaan latar
+/// engine (pasang/start/status/model/login/tes). `running` mencatat
+/// pekerjaan yang sedang berjalan supaya tombol yang sama tidak menumpuk
+/// thread — pola `NetJob`, tapi untuk banyak jenis pekerjaan sekaligus.
+pub struct OcUiState {
+    pub status: Option<crate::ocengine::Status>,
+    pub latest: Option<crate::ocengine::Latest>,
+    pub models: Vec<crate::ocengine::OcModel>,
+    pub running: HashSet<crate::ocengine::JobKind>,
+    pub progress: Option<(i32, String)>,
+    pub tx: std::sync::mpsc::Sender<crate::ocengine::JobEvent>,
+    pub rx: std::sync::mpsc::Receiver<crate::ocengine::JobEvent>,
+    /// Status login browser terakhir (instruksi server / hasil polling).
+    pub oauth_status: String,
+    pub oauth_attempt: Option<crate::ocengine::OAuthAttempt>,
+    /// Kode manual dari browser (mode OAuth `code`).
+    pub oauth_code: String,
+    /// Waktu (dtk egui) polling OAuth terakhir.
+    pub last_oauth_poll: f64,
+    /// Prompt tes chat di kartu Setelan.
+    pub test_prompt: String,
+    pub test_reply: String,
+    pub test_busy: bool,
+    /// Status + latest sudah pernah diminta sekali (tanpa itu kartu akan
+    /// men-spawn thread baru di setiap frame).
+    pub checked: bool,
+}
+
+impl Default for OcUiState {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            status: None,
+            latest: None,
+            models: Vec::new(),
+            running: HashSet::new(),
+            progress: None,
+            tx,
+            rx,
+            oauth_status: String::new(),
+            oauth_attempt: None,
+            oauth_code: String::new(),
+            last_oauth_poll: 0.0,
+            test_prompt: String::new(),
+            test_reply: String::new(),
+            test_busy: false,
+            checked: false,
+        }
+    }
+}
+
+impl OcUiState {
+    /// Mesin sedang sibuk dengan pekerjaan yang menonaktifkan tombol kartu.
+    pub fn busy(&self) -> bool {
+        self.running.iter().any(|k| {
+            matches!(
+                k,
+                crate::ocengine::JobKind::Install
+                    | crate::ocengine::JobKind::Update
+                    | crate::ocengine::JobKind::Start
+                    | crate::ocengine::JobKind::Stop
+                    | crate::ocengine::JobKind::OAuthBegin
+                    | crate::ocengine::JobKind::OAuthPoll
+                    | crate::ocengine::JobKind::OAuthComplete
+                    | crate::ocengine::JobKind::OAuthCancel
+            )
+        })
+    }
+
+    pub fn is_running(&self, kind: crate::ocengine::JobKind) -> bool {
+        self.running.contains(&kind)
+    }
+}
+
 pub struct AppState {
     pub tab: Tab,
     pub theme: ThemeMode,
@@ -826,6 +935,8 @@ pub struct AppState {
     pub mcp_draft: String,
     /// Hasil simpan/validasi MCP terakhir.
     pub mcp_status: Option<String>,
+    /// State engine OpenCode lokal (kartu Setelan/Provider + model lokal).
+    pub oc: OcUiState,
 }
 
 /// Status mesin yang diambil sekali lewat PowerShell (bukan tiap frame).
@@ -960,6 +1071,7 @@ impl AppState {
             compact_running: false,
             mcp_draft: arka_core::mcp::servers_json_pretty(),
             mcp_status: None,
+            oc: OcUiState::default(),
         }
     }
 
@@ -1035,6 +1147,14 @@ impl AppState {
             self.notify("Sesi tidak ditemukan.");
             return;
         };
+        if s.provider_id.as_deref() == Some(crate::ocengine::LOCAL_PROVIDER_ID) {
+            self.notify(self.tr(
+                "Ringkas konteks tidak tersedia untuk sesi OpenCode lokal; engine yang mengelola konteksnya.",
+                "Context summarization is not available for local OpenCode sessions; the engine manages their context.",
+                "ローカル OpenCode セッションではコンテキスト要約は利用できません。エンジンが管理します。",
+            ));
+            return;
+        }
         let p = s
             .provider_id
             .as_deref()
@@ -1501,6 +1621,27 @@ impl AppState {
             })
             .collect();
 
+        // Provider semu OpenCode (lokal): bukan baris database, sama seperti
+        // Android. Selalu ada supaya sesi lokal tetap terbuka walau engine
+        // belum terpasang; daftar modelnya diisi dari server saat dimuat.
+        let local_entries: Vec<String> =
+            self.oc.models.iter().map(|m| m.entry()).collect();
+        let local_model = local_entries.first().cloned().unwrap_or_default();
+        self.chat.providers.push(ProviderRow {
+            id: crate::ocengine::LOCAL_PROVIDER_ID.to_string(),
+            name: tr(
+                self.lang,
+                "OpenCode (lokal)",
+                "OpenCode (local)",
+                "OpenCode（ローカル）",
+            )
+            .to_string(),
+            model: local_model,
+            models: local_entries,
+            has_key: true,
+            is_default: false,
+        });
+
         if self
             .chat
             .providers
@@ -1527,6 +1668,11 @@ impl AppState {
         self.active_session = Some(id.clone());
         self.chat.streaming.clear();
         self.chat.unread.remove(&id);
+        // Pandangan OpenCode mengikuti sesi yang dibuka; form sesi lain
+        // tetap antre, form sesi ini dipertahankan.
+        self.chat.oc_messages.clear();
+        self.chat.oc_loaded_for = None;
+        self.chat.oc_forms.retain(|c| c.session == id);
         // Tab File mengikuti workspace sesi yang baru dibuka, bukan pilihan
         // manual dari sesi sebelumnya.
         self.files_ui.session_root = None;
@@ -1731,6 +1877,12 @@ impl AppState {
             self.chat.messages.clear();
             self.chat.streaming.clear();
         }
+        crate::ocengine::clear_mapped_session(id);
+        self.chat.oc_forms.retain(|c| c.session != id);
+        if self.chat.oc_loaded_for.as_deref() == Some(id) {
+            self.chat.oc_loaded_for = None;
+            self.chat.oc_messages.clear();
+        }
         self.refresh_sessions();
     }
 
@@ -1837,6 +1989,10 @@ impl AppState {
             ));
             return;
         };
+        if pid == crate::ocengine::LOCAL_PROVIDER_ID {
+            self.oc_refresh_models(ctx);
+            return;
+        }
         let p = match arka_core::provider::get(&pid) {
             Ok(p) => p,
             Err(e) => {
@@ -2039,6 +2195,544 @@ impl AppState {
                 )
             )),
             Ok(_) => {}
+        }
+    }
+}
+
+// ── Engine OpenCode lokal ───────────────────────────────────────────────────
+
+impl AppState {
+    /// Provider aktif adalah provider semu OpenCode lokal.
+    pub fn active_is_oc_local(&self) -> bool {
+        self.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID
+    }
+
+    /// Kosongkan pandangan OpenCode (pesan server + form antrean sesi ini).
+    pub fn reset_oc_view(&mut self) {
+        self.chat.oc_messages.clear();
+        self.chat.oc_loaded_for = None;
+        self.chat.oc_forms.clear();
+    }
+
+    fn oc_msg_view(m: &crate::ocengine::OcMessage) -> MsgView {
+        let tool_lines = m
+            .tools
+            .iter()
+            .map(|t| format!("[{t}]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = if m.text.trim().is_empty() {
+            tool_lines
+        } else if tool_lines.is_empty() {
+            m.text.clone()
+        } else {
+            format!("{}\n{tool_lines}", m.text)
+        };
+        MsgView {
+            id: m.id.clone(),
+            role: if m.kind == "user" {
+                "user".to_string()
+            } else {
+                "assistant".to_string()
+            },
+            content,
+            created_at: 0,
+            attachments: Vec::new(),
+            reply_to: None,
+            quote: None,
+            tokens: 0,
+        }
+    }
+
+    pub fn oc_convert(messages: &[crate::ocengine::OcMessage]) -> Vec<MsgView> {
+        let mut out: Vec<MsgView> = messages.iter().map(Self::oc_msg_view).collect();
+        fill_quotes(&mut out);
+        out
+    }
+
+    fn oc_begin(&mut self, kind: crate::ocengine::JobKind) -> bool {
+        if self.oc.running.contains(&kind) {
+            return false;
+        }
+        self.oc.running.insert(kind);
+        true
+    }
+
+    /// Jalankan pekerjaan engine yang hasilnya satu pesan teks (`Finished`).
+    fn oc_spawn_finished(
+        &mut self,
+        kind: crate::ocengine::JobKind,
+        ctx: &eframe::egui::Context,
+        job: impl FnOnce(crate::ocengine::JobSender) -> Result<String, String> + Send + 'static,
+    ) {
+        if !self.oc_begin(kind) {
+            return;
+        }
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = job(tx.clone());
+            let _ = tx.send(crate::ocengine::JobEvent::Finished(kind, result));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Minta status + versi terbaru sekali (atau paksa dengan `force`).
+    pub fn oc_refresh(&mut self, ctx: &eframe::egui::Context, force: bool) {
+        if !force && self.oc.checked {
+            return;
+        }
+        self.oc.checked = true;
+        self.oc_refresh_status(ctx);
+        self.oc_refresh_latest(ctx);
+    }
+
+    pub fn oc_refresh_status(&mut self, ctx: &eframe::egui::Context) {
+        if !self.oc_begin(crate::ocengine::JobKind::Status) {
+            return;
+        }
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ocengine::JobEvent::Status(crate::ocengine::status()));
+            ctx2.request_repaint();
+        });
+    }
+
+    pub fn oc_refresh_latest(&mut self, ctx: &eframe::egui::Context) {
+        if !self.oc_begin(crate::ocengine::JobKind::Latest) {
+            return;
+        }
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ocengine::JobEvent::Latest(
+                crate::ocengine::latest_status(),
+            ));
+            ctx2.request_repaint();
+        });
+    }
+
+    pub fn oc_install(&mut self, ctx: &eframe::egui::Context) {
+        self.oc_spawn_finished(crate::ocengine::JobKind::Install, ctx, |tx| {
+            let ptx = tx.clone();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            crate::ocengine::install(
+                move |pct, label| {
+                    let _ = ptx.send(crate::ocengine::JobEvent::Progress(
+                        pct,
+                        label.to_string(),
+                    ));
+                },
+                &cancel,
+            )
+        });
+    }
+
+    pub fn oc_update(&mut self, ctx: &eframe::egui::Context) {
+        self.oc_spawn_finished(crate::ocengine::JobKind::Update, ctx, |tx| {
+            let ptx = tx.clone();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            crate::ocengine::update(
+                move |pct, label| {
+                    let _ = ptx.send(crate::ocengine::JobEvent::Progress(
+                        pct,
+                        label.to_string(),
+                    ));
+                },
+                &cancel,
+            )
+        });
+    }
+
+    pub fn oc_start_server(&mut self, ctx: &eframe::egui::Context) {
+        let ws = self.session_workspace().to_string_lossy().to_string();
+        self.oc_spawn_finished(crate::ocengine::JobKind::Start, ctx, move |_| {
+            crate::ocengine::start_for_workspace(&ws)
+        });
+    }
+
+    pub fn oc_stop_server(&mut self, ctx: &eframe::egui::Context) {
+        self.oc_spawn_finished(crate::ocengine::JobKind::Stop, ctx, move |_| {
+            crate::ocengine::stop()
+        });
+    }
+
+    /// Ambil daftar model dari server lokal (menyalakan server dulu bila
+    /// perlu). Dipakai tombol "Ambil dari server" saat provider lokal aktif.
+    pub fn oc_refresh_models(&mut self, ctx: &eframe::egui::Context) {
+        if !self.oc_begin(crate::ocengine::JobKind::Models) {
+            return;
+        }
+        let ws = self.session_workspace().to_string_lossy().to_string();
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                crate::ocengine::start_for_workspace(&ws)?;
+                crate::ocengine::fetch_models()
+            })();
+            let _ = tx.send(crate::ocengine::JobEvent::Models(result));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Muat pesan sesi OpenCode yang terpetakan ke sesi Arka aktif, sekali
+    /// per sesi. Dipanggil dari `poll_oc` tiap frame; berhenti sendiri
+    /// setelah sesi termuat (atau gagal sekali) supaya UI tidak men-spawn
+    /// thread tiap frame.
+    pub fn oc_ensure_local_loaded(&mut self, ctx: &eframe::egui::Context) {
+        if !self.active_is_oc_local() {
+            return;
+        }
+        let Some(sid) = self.active_session.clone() else {
+            return;
+        };
+        if self.chat.oc_loaded_for.as_deref() == Some(sid.as_str()) {
+            return;
+        }
+        if self.oc.is_running(crate::ocengine::JobKind::Load)
+            || self.oc.is_running(crate::ocengine::JobKind::Models)
+        {
+            return;
+        }
+        if self.chat.engine.is_running(&sid) {
+            return;
+        }
+        if !self.oc_begin(crate::ocengine::JobKind::Load) {
+            return;
+        }
+        let ws = self.session_workspace().to_string_lossy().to_string();
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<crate::ocengine::OcMessage>, String> {
+                crate::ocengine::start_for_workspace(&ws)?;
+                if let Ok(models) = crate::ocengine::fetch_models() {
+                    let _ = tx.send(crate::ocengine::JobEvent::Models(Ok(models)));
+                }
+                match crate::ocengine::mapped_session(&sid) {
+                    Some(oc_sid) => crate::ocengine::fetch_messages(&oc_sid),
+                    None => Ok(Vec::new()),
+                }
+            })();
+            let _ = tx.send(crate::ocengine::JobEvent::Loaded(sid, result));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Tes chat langsung dari kartu Setelan.
+    pub fn oc_test_chat(&mut self, ctx: &eframe::egui::Context) {
+        let prompt = self.oc.test_prompt.trim().to_string();
+        if prompt.is_empty() || self.oc.test_busy {
+            return;
+        }
+        if !self.oc_begin(crate::ocengine::JobKind::TestChat) {
+            return;
+        }
+        self.oc.test_busy = true;
+        self.oc.test_reply.clear();
+        let ws = self.session_workspace().to_string_lossy().to_string();
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::ocengine::test_chat(&prompt, &ws);
+            let _ = tx.send(crate::ocengine::JobEvent::TestChat(result));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Mulai login browser OpenCode Console (satu-satunya integrasi yang
+    /// ditawarkan untuk provider lokal, sama seperti Android).
+    pub fn oc_begin_login(&mut self, ctx: &eframe::egui::Context) {
+        if self.oc.oauth_attempt.is_some() {
+            return;
+        }
+        if !self.oc_begin(crate::ocengine::JobKind::OAuthBegin) {
+            return;
+        }
+        self.oc.oauth_status = self.tr(
+            "Memulai login browser…",
+            "Starting browser login…",
+            "ブラウザログインを開始中…",
+        );
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ocengine::JobEvent::OAuthBegin(
+                crate::ocengine::begin_oauth(),
+            ));
+            ctx2.request_repaint();
+        });
+    }
+
+    pub fn oc_cancel_login(&mut self, ctx: &eframe::egui::Context) {
+        let Some(att) = self.oc.oauth_attempt.take() else {
+            return;
+        };
+        self.oc.oauth_code.clear();
+        self.oc_spawn_finished(crate::ocengine::JobKind::OAuthCancel, ctx, move |_| {
+            crate::ocengine::oauth_cancel(&att)?;
+            Ok("Login dibatalkan.".to_string())
+        });
+    }
+
+    pub fn oc_complete_login(&mut self, ctx: &eframe::egui::Context) {
+        let Some(att) = self.oc.oauth_attempt.clone() else {
+            return;
+        };
+        let code = self.oc.oauth_code.clone();
+        if code.trim().is_empty() {
+            return;
+        }
+        if !self.oc_begin(crate::ocengine::JobKind::OAuthComplete) {
+            return;
+        }
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ocengine::JobEvent::OAuthComplete(
+                crate::ocengine::oauth_complete(&att, &code),
+            ));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn oc_poll_oauth_now(&mut self, ctx: &eframe::egui::Context) {
+        let Some(att) = self.oc.oauth_attempt.clone() else {
+            return;
+        };
+        if !self.oc_begin(crate::ocengine::JobKind::OAuthPoll) {
+            return;
+        }
+        let ws = self.session_workspace().to_string_lossy().to_string();
+        let tx = self.oc.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ocengine::JobEvent::OAuthPoll(
+                crate::ocengine::oauth_poll_and_restart(&att, &ws),
+            ));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Ambil semua kejadian engine sejak frame lalu + polling login berkala.
+    /// Dipanggil sekali per frame dari `ArkaGui::poll_engine`.
+    pub fn poll_oc(&mut self, ctx: &eframe::egui::Context) {
+        let events: Vec<crate::ocengine::JobEvent> = self.oc.rx.try_iter().collect();
+        for ev in events {
+            match ev {
+                crate::ocengine::JobEvent::Progress(pct, label) => {
+                    self.oc.progress = Some((pct, label));
+                }
+                crate::ocengine::JobEvent::Finished(kind, result) => {
+                    self.oc.running.remove(&kind);
+                    if matches!(
+                        kind,
+                        crate::ocengine::JobKind::Install | crate::ocengine::JobKind::Update
+                    ) {
+                        self.oc.progress = None;
+                    }
+                    match result {
+                        Ok(msg) => {
+                            let text = match kind {
+                                crate::ocengine::JobKind::Install => self.tr(
+                                    &format!("Engine OpenCode terpasang (v{msg})."),
+                                    &format!("OpenCode engine installed (v{msg})."),
+                                    &format!("OpenCode エンジンをインストールしました (v{msg})。"),
+                                ),
+                                crate::ocengine::JobKind::Update => self.tr(
+                                    &format!("Engine OpenCode diperbarui (v{msg})."),
+                                    &format!("OpenCode engine updated (v{msg})."),
+                                    &format!("OpenCode エンジンを更新しました (v{msg})。"),
+                                ),
+                                _ => msg,
+                            };
+                            if !text.is_empty() {
+                                self.notify(text);
+                            }
+                            if matches!(
+                                kind,
+                                crate::ocengine::JobKind::Install
+                                    | crate::ocengine::JobKind::Update
+                                    | crate::ocengine::JobKind::Start
+                            ) {
+                                self.chat.oc_loaded_for = None;
+                            }
+                            self.refresh_providers();
+                            self.oc_refresh_status(ctx);
+                        }
+                        Err(e) => self.notify(e),
+                    }
+                }
+                crate::ocengine::JobEvent::Status(st) => {
+                    self.oc.running.remove(&crate::ocengine::JobKind::Status);
+                    self.oc.status = Some(st);
+                    self.refresh_providers();
+                }
+                crate::ocengine::JobEvent::Latest(result) => {
+                    self.oc.running.remove(&crate::ocengine::JobKind::Latest);
+                    match result {
+                        Ok(l) => self.oc.latest = Some(l),
+                        Err(e) => self.notify(e),
+                    }
+                }
+                crate::ocengine::JobEvent::Models(result) => {
+                    self.oc.running.remove(&crate::ocengine::JobKind::Models);
+                    match result {
+                        Ok(models) => {
+                            self.oc.models = models;
+                            self.refresh_providers();
+                            if self.active_is_oc_local()
+                                && self.chat.model.trim().is_empty()
+                            {
+                                if let Some(first) = self.oc.models.first() {
+                                    self.chat.model = first.entry();
+                                    self.persist_active_model();
+                                }
+                            }
+                            self.notify(format!(
+                                "{} {}",
+                                self.oc.models.len(),
+                                self.tr(
+                                    "model dari server OpenCode lokal tersedia.",
+                                    "models available from the local OpenCode server.",
+                                    "ローカル OpenCode サーバーのモデルが利用できます。",
+                                ),
+                            ));
+                        }
+                        Err(e) => self.notify(e),
+                    }
+                }
+                crate::ocengine::JobEvent::Loaded(sid, result) => {
+                    self.oc.running.remove(&crate::ocengine::JobKind::Load);
+                    if self.active_session.as_deref() != Some(sid.as_str()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(msgs) => {
+                            self.chat.oc_messages = Self::oc_convert(&msgs);
+                            self.chat.oc_loaded_for = Some(sid);
+                        }
+                        Err(e) => {
+                            self.chat.oc_loaded_for = Some(sid);
+                            self.notify(e);
+                        }
+                    }
+                }
+                crate::ocengine::JobEvent::TestChat(result) => {
+                    self.oc.running.remove(&crate::ocengine::JobKind::TestChat);
+                    self.oc.test_busy = false;
+                    match result {
+                        Ok(reply) => self.oc.test_reply = reply,
+                        Err(e) => self.oc.test_reply = e,
+                    }
+                }
+                crate::ocengine::JobEvent::OAuthBegin(result) => {
+                    self.oc.running.remove(&crate::ocengine::JobKind::OAuthBegin);
+                    match result {
+                        Ok(att) => {
+                            if !att.url.trim().is_empty() {
+                                let _ = crate::platform::open_url(&att.url);
+                            }
+                            self.oc.oauth_status = if att.instructions.trim().is_empty() {
+                                self.tr(
+                                    "Selesaikan login di browser yang terbuka…",
+                                    "Finish the login in the browser that opened…",
+                                    "開いたブラウザーでログインを完了してください…",
+                                )
+                            } else {
+                                att.instructions.clone()
+                            };
+                            self.oc.last_oauth_poll = ctx.input(|i| i.time);
+                            self.oc.oauth_attempt = Some(att);
+                            self.oc.oauth_code.clear();
+                        }
+                        Err(e) => {
+                            self.oc.oauth_status = e.clone();
+                            self.notify(e);
+                        }
+                    }
+                }
+                crate::ocengine::JobEvent::OAuthPoll(result) => {
+                    self.oc.running.remove(&crate::ocengine::JobKind::OAuthPoll);
+                    match result {
+                        Ok(crate::ocengine::OAuthPoll::Pending(msg)) => {
+                            self.oc.oauth_status = if msg.trim().is_empty() {
+                                self.tr(
+                                    "Menunggu login di browser…",
+                                    "Waiting for browser login…",
+                                    "ブラウザログインを待っています…",
+                                )
+                            } else {
+                                msg
+                            };
+                        }
+                        Ok(crate::ocengine::OAuthPoll::Complete) => {
+                            self.oc.oauth_attempt = None;
+                            self.oc.oauth_code.clear();
+                            self.oc.oauth_status = self.tr(
+                                "Login OpenCode selesai.",
+                                "OpenCode login complete.",
+                                "OpenCode ログインが完了しました。",
+                            );
+                            self.notify(self.oc.oauth_status.clone());
+                            self.chat.oc_loaded_for = None;
+                            self.oc_refresh_status(ctx);
+                            self.oc_refresh_models(ctx);
+                        }
+                        Ok(crate::ocengine::OAuthPoll::Failed(msg)) => {
+                            self.oc.oauth_attempt = None;
+                            self.oc.oauth_code.clear();
+                            self.oc.oauth_status = msg.clone();
+                            self.notify(msg);
+                        }
+                        Err(e) => {
+                            self.oc.oauth_status = e;
+                        }
+                    }
+                }
+                crate::ocengine::JobEvent::OAuthComplete(result) => {
+                    self.oc
+                        .running
+                        .remove(&crate::ocengine::JobKind::OAuthComplete);
+                    match result {
+                        Ok(()) => {
+                            self.oc.oauth_status = self.tr(
+                                "Kode diterima, menunggu login…",
+                                "Code accepted, waiting for login…",
+                                "コードを受け付けました。ログインを待っています…",
+                            );
+                            self.oc.last_oauth_poll = 0.0;
+                        }
+                        Err(e) => {
+                            self.oc.oauth_status = e.clone();
+                            self.notify(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Muat pesan sesi lokal yang sedang dibuka (sekali per sesi).
+        self.oc_ensure_local_loaded(ctx);
+
+        // Polling login browser tiap ~2,5 detik selama attempt berjalan
+        // (mode `code` diselesaikan manual lewat kotak kode).
+        let due = {
+            let now = ctx.input(|i| i.time);
+            match &self.oc.oauth_attempt {
+                Some(att) if att.mode != "code" => {
+                    !self.oc.is_running(crate::ocengine::JobKind::OAuthPoll)
+                        && !self.oc.is_running(crate::ocengine::JobKind::OAuthBegin)
+                        && now - self.oc.last_oauth_poll >= 2.5
+                }
+                _ => false,
+            }
+        };
+        if due {
+            self.oc.last_oauth_poll = ctx.input(|i| i.time);
+            self.oc_poll_oauth_now(ctx);
         }
     }
 }

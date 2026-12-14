@@ -74,15 +74,25 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         Action::NewSession => state.request_new_session(),
         Action::AttachViaDialog => attach_via_dialog(state),
         Action::SetProviderModel(pid, m) => {
+            let to_local = pid == crate::ocengine::LOCAL_PROVIDER_ID
+                && state.chat.provider_id != crate::ocengine::LOCAL_PROVIDER_ID;
             state.chat.provider_id = pid;
             state.chat.model = m.trim().to_string();
             // Pilihan sudah dipakai: kosongkan pencarian supaya dropdown
             // berikutnya menampilkan daftar penuh.
             state.chat.model_query.clear();
             state.persist_active_model();
+            if to_local {
+                state.reset_oc_view();
+            }
         }
         Action::SetProvider(pid) => {
+            let to_local = pid == crate::ocengine::LOCAL_PROVIDER_ID
+                && state.chat.provider_id != crate::ocengine::LOCAL_PROVIDER_ID;
             state.chat.provider_id = pid;
+            if to_local {
+                state.reset_oc_view();
+            }
             
             // Jangan selalu kosongkan model saat ganti provider
             // Hanya kosongkan jika model lama tidak tersedia di provider baru
@@ -209,6 +219,24 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
 fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
     let current = if state.chat.model.trim().is_empty() {
         state.tr("model", "model", "モデル")
+    } else if state.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID {
+        // Model lokal tersimpan sebagai entri `providerID/modelID`; tampilkan
+        // nama terbacanya dari server, bukan id mentahnya.
+        let entry = state.chat.model.trim().to_string();
+        state
+            .oc
+            .models
+            .iter()
+            .find(|m| m.entry() == entry)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| {
+                entry
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(entry.as_str())
+                    .to_string()
+            })
     } else {
         state.chat.model.clone()
     };
@@ -348,10 +376,28 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                         for m in models {
                             shown += 1;
                             let selected = p.id == cur_pid && m == cur_model;
+                            let label_text =
+                                if p.id == crate::ocengine::LOCAL_PROVIDER_ID {
+                                    state
+                                        .oc
+                                        .models
+                                        .iter()
+                                        .find(|mm| mm.entry() == m)
+                                        .map(|mm| mm.name.clone())
+                                        .unwrap_or_else(|| {
+                                            m.rsplit('/')
+                                                .next()
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or(m.as_str())
+                                                .to_string()
+                                        })
+                                } else {
+                                    m.clone()
+                                };
                             if ui
                                 .selectable_label(
                                     selected,
-                                    RichText::new(format!("   {m}")).size(fs(ui, 13.0)),
+                                    RichText::new(format!("   {label_text}")).size(fs(ui, 13.0)),
                                 )
                                 .clicked()
                             {
@@ -565,19 +611,31 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // Komposer sudah mengambil ruangnya sebagai panel bawah.
     let avail = ui.available_height().max(0.0);
     let stick = state.chat.auto_scroll;
+    let is_local = state.active_is_oc_local();
+    if is_local {
+        state.oc_ensure_local_loaded(ui.ctx());
+    }
 
     egui::ScrollArea::vertical()
         .max_height(avail)
         .auto_shrink([false, false])
         .stick_to_bottom(stick)
         .show(ui, |ui| {
-            if state.chat.messages.is_empty() && !running(state) {
-                empty_state(ui, state, colors);
+            // Sesi lokal menampilkan pesan server OpenCode; sesi biasa
+            // menampilkan riwayat database Arka.
+            let msgs = if is_local {
+                state.chat.oc_messages.clone()
+            } else {
+                state.chat.messages.clone()
+            };
+            if msgs.is_empty() && !running(state) {
+                if is_local {
+                    oc_empty_state(ui, state, colors);
+                } else {
+                    empty_state(ui, state, colors);
+                }
                 return;
             }
-
-            // Salinan ringan supaya `state` tidak dipinjam dua kali di closure.
-            let msgs = state.chat.messages.clone();
             let mut reply_to: Option<String> = None;
             for m in &msgs {
                 bubble::show(ui, colors, m, &mut reply_to);
@@ -777,8 +835,9 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
     if let Some(target) = state.chat.reply_target.clone() {
         let excerpt = state
             .chat
-            .messages
+            .oc_messages
             .iter()
+            .chain(state.chat.messages.iter())
             .find(|m| m.id == target)
             .map(|m| arka_core::agent::reply_excerpt(&m.content));
         ui.horizontal(|ui| {
@@ -952,6 +1011,28 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
     });
 }
 
+fn oc_empty_state(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
+    widgets::clay_card(ui, colors, None, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(state.tr("OpenCode (lokal)", "OpenCode (local)", "OpenCode（ローカル）"))
+                    .size(fs(ui, 18.0))
+                    .strong(),
+            );
+            ui.add_space(theme::SP_XS);
+            ui.label(
+                RichText::new(state.tr(
+                    "Kirim pesan untuk memulai sesi OpenCode. Server menyala otomatis; pasang engine dulu di Setelan → OpenCode (engine) kalau belum.",
+                    "Send a message to start an OpenCode session. The server starts automatically; install the engine first in Settings → OpenCode (engine) if needed.",
+                    "メッセージを送ると OpenCode セッションが始まります。サーバーは自動で起動します。未インストールなら設定 → OpenCode（エンジン）でインストールしてください。",
+                ))
+                .size(fs(ui, 13.0))
+                .color(colors.muted),
+            );
+        });
+    });
+}
+
 fn empty_state(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     ui.add_space(theme::SP_XL);
     widgets::clay_card(ui, colors, None, |ui| {
@@ -1020,6 +1101,122 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
     }
 
     let body = state.draft.trim().to_string();
+
+    // Provider lokal OpenCode: tidak lewat loop Arka dan tidak disimpan ke
+    // riwayat database — server-nya sendiri yang menyimpan percakapan.
+    // Sesi Arka ini dipetakan ke satu sesi OpenCode (lihat `ocengine`).
+    if state.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID {
+        if body.is_empty() && state.chat.attachments.is_empty() {
+            return;
+        }
+        let attachments = std::mem::take(&mut state.chat.attachments);
+        let reply_target = state.chat.reply_target.take();
+        let model_now = state.chat.model.clone();
+        let _ = arka_core::session::set_model(
+            &sid,
+            crate::ocengine::LOCAL_PROVIDER_ID,
+            &model_now,
+        );
+
+        let quote_excerpt: Option<String> = reply_target.as_ref().and_then(|target| {
+            state
+                .chat
+                .oc_messages
+                .iter()
+                .chain(state.chat.messages.iter())
+                .find(|m| &m.id == target)
+                .map(|m| arka_core::agent::reply_excerpt(&m.content))
+                .filter(|s| !s.trim().is_empty())
+        });
+        let prompt_body = if body.is_empty() {
+            "Lihat lampiran berikut.".to_string()
+        } else {
+            body.clone()
+        };
+        let mut final_text = if let Some(q) = &quote_excerpt {
+            let joined: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
+            let snippet: String = joined.chars().take(200).collect();
+            format!("> Kutipan pesan sebelumnya:\n> {snippet}\n\n{prompt_body}")
+        } else {
+            prompt_body
+        };
+        // Isi berkas teks ikut di prompt (bukan sebagai data URI), sama
+        // seperti jalur Arka biasa.
+        for a in &attachments {
+            if a.kind != "text" {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&a.path) {
+                let cuplikan: String = content.chars().take(20_000).collect();
+                final_text.push_str(&format!(
+                    "\n\nIsi file `{}`:\n```\n{}\n```",
+                    a.name, cuplikan
+                ));
+            }
+        }
+
+        // Bubble optimistis dari server; snapshot polling akan menimpanya
+        // dengan pesan asli server (termasuk bubble ini).
+        let att_names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        state.chat.oc_messages.push(MsgView {
+            id: format!("local-user-{nanos}"),
+            role: "user".to_string(),
+            content: body.clone(),
+            created_at: 0,
+            attachments: att_names,
+            reply_to: reply_target.clone(),
+            quote: quote_excerpt.clone(),
+            tokens: 0,
+        });
+
+        state.draft.clear();
+        let _ = arka_core::session::autotitle(&sid, &body);
+        state.refresh_sessions();
+        state.chat.streaming.clear();
+        state.chat.activity.clear();
+        state.chat.steps.remove(&sid);
+        state
+            .chat
+            .open_steps
+            .retain(|k| !k.starts_with(&format!("{sid}#")));
+        state.chat.unread.remove(&sid);
+
+        let model_entry = if model_now.contains('/') {
+            Some(model_now.clone())
+        } else if !model_now.trim().is_empty() {
+            state
+                .oc
+                .models
+                .iter()
+                .find(|m| m.id == model_now || m.name == model_now)
+                .map(|m| m.entry())
+        } else {
+            None
+        };
+        let local_atts: Vec<crate::ocengine::LocalAttachment> = attachments
+            .iter()
+            .filter(|a| a.kind != "text")
+            .map(|a| crate::ocengine::LocalAttachment {
+                path: std::path::PathBuf::from(&a.path),
+                name: a.name.clone(),
+                kind: a.kind.clone(),
+            })
+            .collect();
+        let job = crate::ocengine::LocalChatJob {
+            arka_session: sid.clone(),
+            workspace: state.session_workspace().to_string_lossy().to_string(),
+            text: final_text,
+            attachments: local_atts,
+            model_entry,
+        };
+        state.chat.engine.start_local_chat(job, ctx.clone());
+        return;
+    }
+
     let attachments = std::mem::take(&mut state.chat.attachments);
     let reply_target = state.chat.reply_target.take();
     if body.is_empty() && attachments.is_empty() {

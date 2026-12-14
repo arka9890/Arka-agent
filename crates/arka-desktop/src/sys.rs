@@ -117,17 +117,50 @@ mod imp {
                 .wait()
                 .map_err(|e| format!("gagal menunggu proses: {e}"))
         }
+
+        /// `Ok(None)` = masih berjalan.
+        pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, String> {
+            self.child
+                .try_wait()
+                .map_err(|e| format!("gagal memeriksa proses: {e}"))
+        }
     }
 
-    /// Buat proses PowerShell tersembunyi dengan cwd tertentu.
-    pub fn spawn(program: &Path, args: &[String], cwd: &Path) -> Result<Proc, String> {
+    /// Buat proses tersembunyi dengan cwd + env tambahan tertentu.
+    ///
+    /// `log`: bila diisi, stdout+stderr diarahkan (append) ke berkas itu —
+    /// untuk daemon yang hidup lama seperti server OpenCode.
+    pub fn spawn_env(
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        envs: &[(String, String)],
+        log: Option<&Path>,
+    ) -> Result<Proc, String> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if let Some(log_path) = log {
+            if let Some(parent) = log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+                .map_err(|e| format!("gagal membuka log serve: {e}"))?;
+            let stderr = file
+                .try_clone()
+                .map_err(|e| format!("gagal membuka log serve: {e}"))?;
+            cmd.stdout(Stdio::from(file)).stderr(Stdio::from(stderr));
+        } else {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
         let child = cmd
             .spawn()
             .map_err(|e| format!("gagal menjalankan {}: {e}", program.display()))?;
@@ -140,6 +173,11 @@ mod imp {
             job,
             attached,
         })
+    }
+
+    /// Buat proses tersembunyi dengan cwd tertentu (tanpa env/log tambahan).
+    pub fn spawn(program: &Path, args: &[String], cwd: &Path) -> Result<Proc, String> {
+        spawn_env(program, args, cwd, &[], None)
     }
 }
 
@@ -162,6 +200,9 @@ mod imp {
         pub fn wait(&mut self) -> Result<std::process::ExitStatus, String> {
             Err("platform ini tidak punya Windows API".into())
         }
+        pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
+            Err("platform ini tidak punya Windows API".into())
+        }
     }
 
     pub fn spawn(program: &Path, _args: &[String], _cwd: &Path) -> Result<Proc, String> {
@@ -170,9 +211,22 @@ mod imp {
             program.display()
         ))
     }
+
+    pub fn spawn_env(
+        program: &Path,
+        _args: &[String],
+        _cwd: &Path,
+        _envs: &[(String, String)],
+        _log: Option<&Path>,
+    ) -> Result<Proc, String> {
+        Err(format!(
+            "{} hanya bisa dijalankan di Windows (PowerShell tidak tersedia di sini)",
+            program.display()
+        ))
+    }
 }
 
-pub use imp::{spawn, Proc};
+pub use imp::{spawn, spawn_env, Proc};
 
 #[cfg(test)]
 mod tests {

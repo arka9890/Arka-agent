@@ -52,6 +52,11 @@ enum Action {
     Test,
     FetchModels,
     AddManualModel,
+    OcStart,
+    OcStop,
+    OcLogin,
+    OcCancelLogin,
+    OcCompleteLogin,
 }
 
 /// Ringkas angka besar: 1234567 → "1.2M". Sama seperti versi Android.
@@ -70,6 +75,7 @@ fn job_running(job: &Option<NetJob>) -> bool {
 pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // Hasil tes koneksi / daftar model dari thread latar masuk ke form.
     state.poll_provider_job();
+    state.oc_refresh(ui.ctx(), false);
 
     let mut action = Action::None;
     let mut form = state.provider.form.clone();
@@ -103,6 +109,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         }
         Action::Test => state.start_provider_job(JobKind::Test, ui.ctx()),
         Action::FetchModels => state.start_provider_job(JobKind::Models, ui.ctx()),
+        Action::OcStart => state.oc_start_server(ui.ctx()),
+        Action::OcStop => state.oc_stop_server(ui.ctx()),
+        Action::OcLogin => state.oc_begin_login(ui.ctx()),
+        Action::OcCancelLogin => state.oc_cancel_login(ui.ctx()),
+        Action::OcCompleteLogin => state.oc_complete_login(ui.ctx()),
         Action::AddManualModel => {
             if let Some(f) = state.provider.form.as_mut() {
                 let m = f.manual_model.trim().to_string();
@@ -179,7 +190,181 @@ fn header(
 
 // ── Daftar provider ────────────────────────────────────────────────────────
 
-fn list_ui(ui: &mut Ui, state: &AppState, colors: &ClayColors, action: &mut Action) {
+/// Kartu provider semu "OpenCode (lokal)" — hanya bila engine terpasang,
+/// sama seperti Android. Login Console-nya dari kartu ini.
+fn oc_local_card(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
+    let Some(st) = state.oc.status.clone() else {
+        return;
+    };
+    if !st.installed {
+        return;
+    }
+    let busy = state.oc.busy();
+    widgets::clay_card(ui, colors, None, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(state.tr("OpenCode (lokal)", "OpenCode (local)", "OpenCode（ローカル）"))
+                        .size(fs(ui, 15.0))
+                        .strong()
+                        .color(colors.on_surface),
+                );
+                let version = st.version.as_deref().unwrap_or("?");
+                let server = if st.healthy {
+                    state.tr("berjalan", "running", "実行中").to_string()
+                } else if st.running {
+                    state.tr("starting…", "starting…", "起動中…").to_string()
+                } else {
+                    state.tr("mati", "stopped", "停止中").to_string()
+                };
+                ui.label(
+                    RichText::new(format!("engine v{version} · server {server}"))
+                        .size(fs(ui, 12.0))
+                        .color(colors.muted),
+                );
+                ui.label(
+                    RichText::new(state.tr(
+                        "Pilih dari dropdown model di tab Chat untuk chat lewat engine ini.",
+                        "Pick it from the model dropdown in the Chat tab to chat through this engine.",
+                        "チャットタブのモデルから選んでこのエンジンでチャットします。",
+                    ))
+                    .size(fs(ui, 12.0))
+                    .color(colors.muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                let (label, color) = if st.healthy {
+                    (
+                        state.tr("siap", "ready", "準備完了").to_string(),
+                        colors.success,
+                    )
+                } else {
+                    (state.tr("mati", "off", "オフ").to_string(), colors.muted)
+                };
+                widgets::clay_pill(ui, colors, &label, color);
+            });
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if st.running {
+                if widgets::clay_pill_button(
+                    ui,
+                    colors,
+                    &state.tr("Matikan server", "Stop server", "サーバーを停止"),
+                    colors.danger,
+                )
+                .clicked()
+                {
+                    *action = Action::OcStop;
+                }
+            } else if widgets::clay_pill_button(
+                ui,
+                colors,
+                &state.tr("Mulai server", "Start server", "サーバーを開始"),
+                colors.accent,
+            )
+            .clicked()
+            {
+                *action = Action::OcStart;
+            }
+            if state.oc.oauth_attempt.is_none()
+                && widgets::clay_pill_button(
+                    ui,
+                    colors,
+                    &state.tr(
+                        "Login OpenCode Console",
+                        "OpenCode Console login",
+                        "OpenCode コンソールにログイン",
+                    ),
+                    colors.accent,
+                )
+                .clicked()
+            {
+                *action = Action::OcLogin;
+            }
+            let _ = busy;
+        });
+
+        if state.oc.oauth_attempt.is_some() {
+            if !state.oc.oauth_status.trim().is_empty() {
+                ui.label(
+                    RichText::new(state.oc.oauth_status.clone())
+                        .size(fs(ui, 12.0))
+                        .color(colors.accent),
+                );
+            }
+            let is_code_mode = state
+                .oc
+                .oauth_attempt
+                .as_ref()
+                .is_some_and(|a| a.mode == "code");
+            if is_code_mode {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.oc.oauth_code)
+                        .hint_text(state.tr(
+                            "Kode dari browser",
+                            "Code from the browser",
+                            "ブラウザのコード",
+                        ))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::clay_pill_button(
+                        ui,
+                        colors,
+                        &state.tr("Selesaikan login", "Finish login", "ログインを完了"),
+                        colors.accent,
+                    )
+                    .clicked()
+                    {
+                        *action = Action::OcCompleteLogin;
+                    }
+                    if widgets::clay_pill_button(
+                        ui,
+                        colors,
+                        &state.tr("Batal", "Cancel", "キャンセル"),
+                        colors.muted,
+                    )
+                    .clicked()
+                    {
+                        *action = Action::OcCancelLogin;
+                    }
+                });
+            } else if widgets::clay_pill_button(
+                ui,
+                colors,
+                &state.tr("Batal", "Cancel", "キャンセル"),
+                colors.muted,
+            )
+            .clicked()
+            {
+                *action = Action::OcCancelLogin;
+            }
+        } else {
+            if !st.healthy {
+                ui.label(
+                    RichText::new(state.tr(
+                        "Login butuh server berjalan.",
+                        "Login needs the server running.",
+                        "ログインにはサーバーの起動が必要です。",
+                    ))
+                    .size(fs(ui, 11.5))
+                    .color(colors.muted),
+                );
+            }
+            if !state.oc.oauth_status.trim().is_empty() {
+                ui.label(
+                    RichText::new(state.oc.oauth_status.clone())
+                        .size(fs(ui, 12.0))
+                        .color(colors.accent),
+                );
+            }
+        }
+    });
+    ui.add_space(theme::SP_SM);
+}
+
+fn list_ui(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
     if let Some((id, name)) = state.provider.confirm_delete.clone() {
         widgets::clay_card(ui, colors, Some(colors.surface_raised), |ui| {
             ui.label(
@@ -227,6 +412,10 @@ fn list_ui(ui: &mut Ui, state: &AppState, colors: &ClayColors, action: &mut Acti
         });
         ui.add_space(theme::SP_SM);
     }
+
+    // Provider semu OpenCode (lokal): muncul hanya bila engine terpasang.
+    // Dipilih dari dropdown model di tab Chat; login lewat kartu ini.
+    oc_local_card(ui, state, colors, action);
 
     if state.provider.rows.is_empty() {
         widgets::clay_card(ui, colors, None, |ui| {

@@ -11,7 +11,8 @@
 //! Channel membuat penulis tidak pernah menunggu UI, dan `try_iter` di UI
 //! mengambil semuanya sekaligus — satu repaint per frame, bukan per token.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +67,20 @@ pub enum Msg {
         detail: String,
         /// Tampilkan tombol "Izinkan untuk sesi ini".
         allow_session: bool,
+        /// Dari engine OpenCode lokal: jawab lewat HTTP server, bukan core.
+        local: bool,
+        /// Id sesi di server OpenCode (untuk kartu lokal).
+        oc_session: String,
+    },
+    /// Snapshot pesan sesi OpenCode lokal (hasil polling server).
+    OcMessages {
+        session: String,
+        messages: Vec<crate::ocengine::OcMessage>,
+    },
+    /// Form pertanyaan OpenCode yang menunggu jawaban.
+    OcForm {
+        session: String,
+        form: crate::ocengine::OcForm,
     },
     Question {
         /// Sesi asal pertanyaan (`ask_user` memblok thread sesi ini saja).
@@ -151,6 +166,8 @@ impl Events for ChanEvents {
             target: target.to_string(),
             detail: detail.to_string(),
             allow_session,
+            local: false,
+            oc_session: String::new(),
         });
     }
     fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) {
@@ -182,6 +199,8 @@ pub struct Engine {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     running: Arc<Mutex<HashSet<String>>>,
+    /// Flag batal per sesi untuk turn OpenCode lokal (HTTP polling).
+    oc_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl Default for Engine {
@@ -197,6 +216,7 @@ impl Engine {
             tx,
             rx,
             running: Arc::new(Mutex::new(HashSet::new())),
+            oc_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -236,6 +256,76 @@ impl Engine {
         });
     }
 
+    /// Mulai satu turn lewat engine OpenCode lokal di thread latar. Kembali
+    /// seketika; snapshot pesan, kartu izin, dan form datang lewat `Msg` yang
+    /// sama seperti jalur agent biasa supaya UI tidak perlu dua jalur poll.
+    pub fn start_local_chat(&mut self, job: crate::ocengine::LocalChatJob, ctx: Context) {
+        crate::keepawake::begin();
+        let sid = job.arka_session.clone();
+        if let Ok(mut g) = self.running.lock() {
+            g.insert(sid.clone());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut g) = self.oc_cancels.lock() {
+            g.insert(sid.clone(), Arc::clone(&cancel));
+        }
+
+        let tx = self.tx.clone();
+        let running = Arc::clone(&self.running);
+        let cancels = Arc::clone(&self.oc_cancels);
+        std::thread::spawn(move || {
+            let tx2 = tx.clone();
+            let ctx2 = ctx.clone();
+            let sid2 = sid.clone();
+            let mut emit = move |event: crate::ocengine::ChatEvent| {
+                let msg = match event {
+                    crate::ocengine::ChatEvent::Messages(messages) => Msg::OcMessages {
+                        session: sid2.clone(),
+                        messages,
+                    },
+                    crate::ocengine::ChatEvent::Permission(p) => Msg::Approval {
+                        session: sid2.clone(),
+                        id: p.id,
+                        action: "Izin diminta OpenCode".to_string(),
+                        target: p.summary,
+                        detail: String::new(),
+                        allow_session: true,
+                        local: true,
+                        oc_session: p.oc_session,
+                    },
+                    crate::ocengine::ChatEvent::Form(form) => Msg::OcForm {
+                        session: sid2.clone(),
+                        form,
+                    },
+                    crate::ocengine::ChatEvent::Progress(label) => Msg::Progress {
+                        session: sid2.clone(),
+                        percent: 50,
+                        label,
+                    },
+                };
+                let _ = tx2.send(msg);
+                ctx2.request_repaint();
+            };
+            let result = crate::ocengine::run_chat(&job, &cancel, &mut emit);
+            if let Err(e) = result {
+                let _ = tx.send(Msg::Error {
+                    session: sid.clone(),
+                    message: e,
+                });
+            }
+            let _ = tx.send(Msg::Finished {
+                session: sid.clone(),
+            });
+            if let Ok(mut g) = running.lock() {
+                g.remove(&sid);
+            }
+            if let Ok(mut g) = cancels.lock() {
+                g.remove(&sid);
+            }
+            ctx.request_repaint();
+        });
+    }
+
     /// Hanya untuk test: tandai sesi "sedang menjawab" tanpa thread sungguhan,
     /// supaya UI yang bergantung pada status itu bisa diperiksa.
     #[cfg(test)]
@@ -248,6 +338,11 @@ impl Engine {
     /// Hentikan sesi ini saja. Sesi lain tidak terpengaruh.
     pub fn cancel(&self, session: &str) {
         agent::request_cancel(session);
+        if let Ok(g) = self.oc_cancels.lock() {
+            if let Some(flag) = g.get(session) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Ambil semua kejadian sejak frame lalu (tidak memblok).

@@ -578,11 +578,26 @@ fun SettingsScreen(vm: MainViewModel) {
                     ) {
                         Text(tr("Segarkan", "Refresh", "更新"))
                     }
+                }
+                // Baris sendiri: empat TextButton dalam satu Row membuat
+                // label terakhir terdesak sampai patah per huruf di layar kecil.
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
                         onClick = { vm.updateOpenCode() },
                         enabled = !ocBusy && ocLatest?.updateAvailable == true,
                     ) {
                         Text(tr("Perbarui engine", "Update engine", "エンジンを更新"))
+                    }
+                    if (ocLatest?.updateAvailable == true) {
+                        Text(
+                            tr(
+                                "Unduh versi terbaru dari registry npm.",
+                                "Download the latest version from the npm registry.",
+                                "npm レジストリから最新版をダウンロードします。",
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = clay.muted,
+                        )
                     }
                 }
                 val tail = st?.logTail.orEmpty()

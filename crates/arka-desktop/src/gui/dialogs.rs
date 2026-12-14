@@ -20,6 +20,32 @@ pub fn apply_approval_choice(state: &mut AppState, choice: i32) {
         return;
     }
     let card = state.chat.approvals.remove(0);
+    if card.local {
+        // Kartu dari engine OpenCode: jawab lewat HTTP di thread latar
+        // supaya UI tidak membeku menunggu server.
+        let reply = match choice {
+            2 => "always",
+            1 => "once",
+            _ => "reject",
+        };
+        let oc_session = card.oc_session.clone();
+        let perm_id = card.id.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::ocengine::reply_permission(&oc_session, &perm_id, reply) {
+                eprintln!("gagal menjawab izin OpenCode: {e}");
+            }
+        });
+        state.notify(match choice {
+            2 => state.tr(
+                "Diizinkan selalu di OpenCode.",
+                "Always allowed in OpenCode.",
+                "OpenCode で常に許可しました。",
+            ),
+            1 => state.tr("Diizinkan sekali.", "Allowed once.", "1 回だけ許可しました。"),
+            _ => state.tr("Ditolak.", "Rejected.", "拒否しました。"),
+        });
+        return;
+    }
     ui::resolve_approval_choice(&card.id, choice);
     state.notify(match choice {
         2 => state.tr(
@@ -65,6 +91,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors) {
     if state.chat.approvals.is_empty() {
         if let Some(card) = state.chat.questions.first().cloned() {
             question_window(ctx, state, colors, &card);
+        }
+    }
+    if state.chat.approvals.is_empty() && state.chat.questions.is_empty() {
+        if state.chat.oc_forms.first().is_some() {
+            oc_form_window(ctx, state, colors);
         }
     }
 }
@@ -270,6 +301,207 @@ fn question_window(
     }
 }
 
+/// Nilai form OpenCode sebagai JSON sesuai tipe field-nya.
+fn oc_form_value(raw: &str, ftype: &str) -> serde_json::Value {
+    match ftype {
+        "boolean" => serde_json::json!(raw.trim().eq_ignore_ascii_case("true")),
+        "number" => serde_json::json!(raw.trim().parse::<f64>().unwrap_or(0.0)),
+        "integer" => serde_json::json!(raw.trim().parse::<i64>().unwrap_or(0)),
+        _ => serde_json::json!(raw),
+    }
+}
+
+/// Jendela form pertanyaan OpenCode (question tool v2). Field pilihan bisa
+/// tunggal/multi; field tanpa pilihan adalah kotak teks. Tombol "Jawab"
+/// mengirim objek jawaban ke server di thread latar.
+fn oc_form_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors) {
+    let Some(card) = state.chat.oc_forms.first().cloned() else {
+        return;
+    };
+    let session_label = state
+        .sessions
+        .iter()
+        .find(|s| s.id == card.session)
+        .map(|s| s.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            let id = card.session.trim();
+            (!id.is_empty()).then(|| {
+                id.chars()
+                    .skip(id.chars().count().saturating_sub(6))
+                    .collect()
+            })
+        });
+    let other_session = state.active_session.as_deref() != Some(card.session.as_str());
+
+    let mut texts = card.texts.clone();
+    let mut selections = card.selections.clone();
+    let mut answer = false;
+
+    egui::Window::new(state.tr("Pertanyaan OpenCode", "OpenCode question", "OpenCode の質問"))
+        .collapsible(false)
+        .resizable(true)
+        .default_width(420.0 * theme::scale_of(ctx))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_max_width(520.0 * theme::scale_of(ctx));
+            if let Some(label) = &session_label {
+                ui.horizontal(|ui| {
+                    let text = state.tr(
+                        &format!("Sesi: {label}"),
+                        &format!("Session: {label}"),
+                        &format!("セッション: {label}"),
+                    );
+                    widgets::clay_pill(ui, colors, &text, colors.accent);
+                    if other_session {
+                        ui.add_space(theme::SP_XS);
+                        let warn = state.tr(
+                            "Bukan sesi aktif",
+                            "Not the open session",
+                            "表示中のセッションではありません",
+                        );
+                        widgets::clay_pill(ui, colors, &warn, colors.muted);
+                    }
+                });
+                ui.add_space(theme::SP_XS);
+            }
+
+            egui::ScrollArea::vertical()
+                .max_height(320.0 * theme::scale_of(ctx))
+                .show(ui, |ui| {
+                    for field in &card.form.fields {
+                        ui.add_space(theme::SP_XS);
+                        ui.label(RichText::new(&field.title).size(fs(ui, 14.0)).strong());
+                        if !field.description.trim().is_empty()
+                            && field.description != field.title
+                        {
+                            ui.label(
+                                RichText::new(&field.description)
+                                    .size(fs(ui, 12.0))
+                                    .color(colors.muted),
+                            );
+                        }
+                        if !field.options.is_empty() {
+                            for opt in &field.options {
+                                let selected = selections
+                                    .get(&field.key)
+                                    .is_some_and(|v| v.iter().any(|x| x == &opt.label));
+                                let mark = if selected { "✓ " } else { "" };
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        RichText::new(format!("{mark}{}", opt.label))
+                                            .size(fs(ui, 13.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let entry =
+                                        selections.entry(field.key.clone()).or_default();
+                                    if field.ftype == "multiselect" {
+                                        if let Some(pos) =
+                                            entry.iter().position(|x| x == &opt.label)
+                                        {
+                                            entry.remove(pos);
+                                        } else {
+                                            entry.push(opt.label.clone());
+                                        }
+                                    } else {
+                                        *entry = vec![opt.label.clone()];
+                                    }
+                                }
+                            }
+                        } else {
+                            let entry = texts.entry(field.key.clone()).or_default();
+                            ui.add(
+                                egui::TextEdit::singleline(entry)
+                                    .hint_text(field.title.clone())
+                                    .desired_width(f32::INFINITY),
+                            );
+                        }
+                    }
+                });
+
+            ui.add_space(theme::SP_MD);
+            if widgets::clay_button(
+                ui,
+                colors,
+                &state.tr("Jawab", "Answer", "回答"),
+                true,
+            )
+            .clicked()
+            {
+                answer = true;
+            }
+        });
+
+    if answer {
+        let mut obj = serde_json::Map::new();
+        for field in &card.form.fields {
+            if !field.options.is_empty() {
+                let labels = selections.get(&field.key).cloned().unwrap_or_default();
+                let values: Vec<String> = labels
+                    .iter()
+                    .map(|label| {
+                        field
+                            .options
+                            .iter()
+                            .find(|o| &o.label == label)
+                            .map(|o| o.value.clone())
+                            .unwrap_or_else(|| label.clone())
+                    })
+                    .collect();
+                if field.ftype == "multiselect" {
+                    if !values.is_empty() {
+                        obj.insert(
+                            field.key.clone(),
+                            serde_json::Value::Array(
+                                values.iter().map(|v| serde_json::json!(v)).collect(),
+                            ),
+                        );
+                    }
+                } else if let Some(first) = values.first() {
+                    obj.insert(
+                        field.key.clone(),
+                        oc_form_value(first, &field.ftype),
+                    );
+                }
+            } else if let Some(text) = texts.get(&field.key) {
+                let t = text.trim();
+                if !t.is_empty() {
+                    obj.insert(field.key.clone(), oc_form_value(t, &field.ftype));
+                }
+            }
+        }
+        let answer_value = serde_json::Value::Object(obj);
+        let form = card.form.clone();
+        // Kartu ditutup sekarang; pengiriman berjalan di latar. Kalau gagal,
+        // form masih menunggu di server dan muncul lagi saat sesi dimuat ulang.
+        if state
+            .chat
+            .oc_forms
+            .first()
+            .is_some_and(|c| c.form.id == form.id)
+        {
+            state.chat.oc_forms.remove(0);
+        }
+        std::thread::spawn(move || {
+            if let Err(e) =
+                crate::ocengine::reply_form(&form.oc_session, &form.id, &answer_value)
+            {
+                eprintln!("gagal menjawab form OpenCode: {e}");
+            }
+        });
+    } else if state
+        .chat
+        .oc_forms
+        .first()
+        .is_some_and(|c| c.form.id == card.form.id)
+    {
+        state.chat.oc_forms[0].texts = texts;
+        state.chat.oc_forms[0].selections = selections;
+    }
+}
+
 /// Satu berkas di kartu `ask_user`.
 fn file_card(ui: &mut Ui, colors: &ClayColors, f: &serde_json::Value) {
     let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("?");
@@ -365,6 +597,8 @@ mod tests {
             target: "ls".into(),
             detail: String::new(),
             allow_session: true,
+            local: false,
+            oc_session: String::new(),
         }];
         apply_approval(&mut s, true);
         assert!(s.chat.approvals.is_empty());
@@ -397,6 +631,8 @@ mod tests {
             target: "b".into(),
             detail: String::new(),
             allow_session: false,
+            local: false,
+            oc_session: String::new(),
         }];
         s.chat.questions = vec![QuestionCard {
             session: "sesi-a".into(),

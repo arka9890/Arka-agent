@@ -408,6 +408,7 @@ impl ArkaGui {
             self.handle(m, ctx);
         }
         self.state.poll_compact();
+        self.state.poll_oc(ctx);
     }
 
     fn handle(&mut self, m: Msg, ctx: &egui::Context) {
@@ -491,6 +492,8 @@ impl ArkaGui {
                 target,
                 detail,
                 allow_session,
+                local,
+                oc_session,
             } => {
                 // Tambahkan, jangan timpa: sesi lain masih menunggu jawaban.
                 self.state.chat.approvals.push(state::ApprovalCard {
@@ -500,7 +503,32 @@ impl ArkaGui {
                     target,
                     detail,
                     allow_session,
+                    local,
+                    oc_session,
                 });
+            }
+            Msg::OcMessages { session, messages } => {
+                if active.as_deref() == Some(session.as_str()) && self.state.active_is_oc_local() {
+                    self.state.chat.oc_messages =
+                        state::AppState::oc_convert(&messages);
+                    self.state.chat.oc_loaded_for = Some(session);
+                }
+            }
+            Msg::OcForm { session, form } => {
+                let exists = self
+                    .state
+                    .chat
+                    .oc_forms
+                    .iter()
+                    .any(|c| c.session == session && c.form.id == form.id);
+                if !exists {
+                    self.state.chat.oc_forms.push(state::OcFormCard {
+                        session,
+                        form,
+                        texts: std::collections::HashMap::new(),
+                        selections: std::collections::HashMap::new(),
+                    });
+                }
             }
             Msg::Question {
                 session,
@@ -521,6 +549,13 @@ impl ArkaGui {
                 crate::keepawake::end();
                 self.state.chat.finish_all_steps(&session, now);
                 self.state.chat.activity.clear();
+                // Kartu izin/form lokal milik sesi yang baru selesai tidak
+                // boleh menggantung: turn-nya sudah berakhir.
+                self.state
+                    .chat
+                    .approvals
+                    .retain(|c| !(c.local && c.session == session));
+                self.state.chat.oc_forms.retain(|c| c.session != session);
                 // Muat ulang dari database: kebenaran ada di sana, bukan di
                 // buffer streaming.
                 if active.as_deref() == Some(session.as_str()) {

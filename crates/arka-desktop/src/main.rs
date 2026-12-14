@@ -20,6 +20,7 @@ mod dpapi;
 mod encode;
 mod gui;
 mod keepawake;
+mod ocengine;
 mod platform;
 mod preview;
 mod pump;
