@@ -176,7 +176,7 @@ fun ProvidersScreen(vm: MainViewModel) {
                                 },
                                 enabled = localSt.healthy,
                             ) {
-                                Text(tr("Login browser", "Browser login", "ブラウザでログイン"))
+                                Text(tr("Login OpenCode Console", "OpenCode Console login", "OpenCode コンソールにログイン"))
                             }
                         }
                         if (!localSt.healthy) {
@@ -338,7 +338,7 @@ fun ProvidersScreen(vm: MainViewModel) {
                 vm.cancelOpenCodeOAuth()
                 showOcLogin = false
             },
-            title = { Text(tr("Login OpenCode (browser)", "OpenCode login (browser)", "OpenCode ログイン（ブラウザ）")) },
+            title = { Text(tr("Login OpenCode Console", "OpenCode Console login", "OpenCode コンソールにログイン")) },
             text = {
                 Column {
                     val att = ocOAuthAttempt
@@ -354,18 +354,28 @@ fun ProvidersScreen(vm: MainViewModel) {
                                 color = clay.muted,
                             )
                         }
-                        ocIntegrations.forEach { integ ->
+                        // Hanya OpenCode Console yang ditawarkan: itu satu-satunya
+                        // login yang dibutuhkan untuk provider lokal ini.
+                        val consoleInteg = ocIntegrations.firstOrNull { integ ->
+                            integ.id.equals("opencode", ignoreCase = true) ||
+                                integ.id.contains("opencode", ignoreCase = true) ||
+                                integ.id.contains("zen", ignoreCase = true) ||
+                                integ.name.contains("opencode", ignoreCase = true) ||
+                                integ.name.contains("console", ignoreCase = true) ||
+                                integ.name.contains("zen", ignoreCase = true)
+                        }
+                        if (consoleInteg != null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    integ.name + if (integ.connected) " · " +
+                                    consoleInteg.name + if (consoleInteg.connected) " · " +
                                         tr("terhubung", "connected", "接続済み") else "",
                                     modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
-                                val methodId = integ.oauthMethodId
+                                val methodId = consoleInteg.oauthMethodId
                                 if (methodId != null) {
                                     TextButton(onClick = {
-                                        vm.beginOpenCodeOAuth(integ.id, methodId) { url ->
+                                        vm.beginOpenCodeOAuth(consoleInteg.id, methodId) { url ->
                                             runCatching {
                                                 context.startActivity(
                                                     Intent(Intent.ACTION_VIEW, Uri.parse(url))
@@ -376,8 +386,28 @@ fun ProvidersScreen(vm: MainViewModel) {
                                     }) {
                                         Text(tr("Login", "Login", "ログイン"))
                                     }
+                                } else {
+                                    Text(
+                                        tr(
+                                            "OAuth tidak tersedia",
+                                            "OAuth not available",
+                                            "OAuth は利用できません",
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = clay.muted,
+                                    )
                                 }
                             }
+                        } else if (ocIntegrations.isNotEmpty()) {
+                            Text(
+                                tr(
+                                    "Integrasi OpenCode Console tidak ditemukan di server ini.",
+                                    "The OpenCode Console integration was not found on this server.",
+                                    "このサーバーに OpenCode コンソールの統合が見つかりません。",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = clay.muted,
+                            )
                         }
                     } else {
                         Text(
