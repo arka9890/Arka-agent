@@ -160,6 +160,8 @@ data class OpenCodeEngineStatus(
     val healthy: Boolean = false,
     val version: String? = null,
     val port: Int = 4096,
+    /** Workspace host tempat server diluncurkan ("" = global). */
+    val workspace: String = "",
     @SerialName("logTail") val logTail: String = "",
 )
 

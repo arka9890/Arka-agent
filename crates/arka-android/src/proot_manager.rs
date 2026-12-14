@@ -954,8 +954,18 @@ fn tail_text(s: &str, n: usize) -> String {
 
 /// Jalankan satu daemon di proot tanpa `--kill-on-exit`.
 pub(crate) fn spawn_daemon(command: &str) -> Result<(std::process::Child, PathBuf), String> {
+    spawn_daemon_in(command, None)
+}
+
+/// Sama seperti [`spawn_daemon`], dengan workspace sesi tertentu yang
+/// di-bind ke `/root/storage` (dipakai server OpenCode agar foldernya sama
+/// dengan yang dipakai chat Arka sesi aktif).
+pub(crate) fn spawn_daemon_in(
+    command: &str,
+    workspace: Option<&std::path::Path>,
+) -> Result<(std::process::Child, PathBuf), String> {
     let tmp = proot_run_tmp_dir()?;
-    let mut argv = proot_argv(command, &tmp)?;
+    let mut argv = proot_argv_in(command, &tmp, workspace, false)?;
     argv.retain(|a| a != "--kill-on-exit");
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);

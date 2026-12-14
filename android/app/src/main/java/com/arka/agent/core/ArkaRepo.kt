@@ -565,7 +565,7 @@ class ArkaRepo(private val context: Context) {
         }
     }
 
-    suspend fun opencodeStart(): String = io { Arka.opencodeStart() }
+    suspend fun opencodeStart(workspace: String = ""): String = io { Arka.opencodeStart(workspace) }
 
     suspend fun opencodeStop(): String = io { Arka.opencodeStop() }
 

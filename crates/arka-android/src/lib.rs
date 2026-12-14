@@ -1173,8 +1173,10 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeInstall<'local>(
 pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeStart<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    workspace: JString<'local>,
 ) -> JString<'local> {
-    json_result(&mut env, || opencode_engine::start())
+    let workspace = ju::arg_str(&mut env, &workspace);
+    json_result(&mut env, || opencode_engine::start_for_workspace(&workspace))
 }
 
 #[no_mangle]

@@ -521,16 +521,43 @@ pub fn sync_providers() -> Result<Vec<(String, String)>, String> {
     Ok(env_pairs)
 }
 
-/// Nyalakan `opencode serve` di proot dan tunggu sehat (`/api/info` 2xx).
+/// Workspace host yang terakhir dipakai meluncurkan server ("" = global).
+/// Disimpan supaya start berikutnya bisa tahu apakah server yatim yang
+/// diadopsi berjalan di bind yang benar untuk sesi aktif.
+pub fn launched_workspace() -> String {
+    settings::get("opencode_workspace").unwrap_or_default()
+}
+
+fn set_launched_workspace(ws: &str) {
+    let _ = settings::set("opencode_workspace", ws);
+}
+
+/// Nyalakan `opencode serve` di workspace global.
 pub fn start() -> Result<String, String> {
+    start_inner(None)
+}
+
+/// Nyalakan di workspace sesi Arka tertentu ("" = global). Kalau server yang
+/// sehat sedang berjalan di workspace lain, ia di-restart dengan bind baru
+/// supaya folder yang dilihat OpenCode sama dengan sesi Arka aktif.
+pub fn start_for_workspace(workspace: &str) -> Result<String, String> {
+    start_inner(Some(workspace.trim()))
+}
+
+fn start_inner(desired: Option<&str>) -> Result<String, String> {
+    let desired_ws = desired.unwrap_or("");
     // Server dari sesi app sebelumnya bisa masih hidup sebagai proses yatim
     // (spawn_daemon sengaja tanpa --kill-on-exit). Kalau sehat dengan
-    // password kita, adopsi saja — jangan spawn kedua yang gagal "port in use".
+    // password kita DAN workspace-nya sama, adopsi saja — jangan spawn
+    // kedua yang gagal "port in use".
     if healthy_on(current_port()) {
-        return Ok(format!(
-            "Server sudah berjalan di port {}",
-            current_port()
-        ));
+        if desired_ws == launched_workspace() {
+            return Ok(format!(
+                "Server sudah berjalan di port {}",
+                current_port()
+            ));
+        }
+        stop()?;
     }
     if !is_installed() {
         return Err("Engine belum terpasang. Pasang dulu lewat Setelan → OpenCode.".to_string());
@@ -548,6 +575,13 @@ pub fn start() -> Result<String, String> {
         exports.push_str(&format!("{}={} ", k, shell_quote(v)));
     }
     let pw = server_password()?;
+    let ws_path: Option<PathBuf> = if desired_ws.is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(desired_ws);
+        let _ = fs::create_dir_all(&p);
+        Some(p)
+    };
     let preferred = current_port();
     let mut candidates: Vec<u16> = vec![preferred];
     for p in [PORT, 4097, 4098, 4099, 4100] {
@@ -563,7 +597,7 @@ pub fn start() -> Result<String, String> {
              exec /opt/arka/opencode serve --port {port} --hostname {HOST} \
              > /tmp/opencode-serve.log 2>&1"
         );
-        let (child, tmp) = proot_manager::spawn_daemon(&cmd)?;
+        let (child, tmp) = proot_manager::spawn_daemon_in(&cmd, ws_path.as_deref())?;
         if let Ok(mut guard) = child_slot().lock() {
             *guard = Some((child, tmp));
         }
@@ -571,6 +605,7 @@ pub fn start() -> Result<String, String> {
         loop {
             if healthy_on(port) {
                 set_current_port(port);
+                set_launched_workspace(desired_ws);
                 return Ok(format!(
                     "Server berjalan di port {port} ({synced} provider disinkronkan)"
                 ));
@@ -626,6 +661,7 @@ pub fn status_json() -> String {
         "healthy": healthy,
         "version": stored_version(),
         "port": current_port(),
+        "workspace": launched_workspace(),
         "logTail": log_tail(2000),
     })
     .to_string()

@@ -268,6 +268,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (on) {
             refreshOpenCode()
             refreshOpenCodeSessions()
+            ensureOpenCodeServer()
         }
     }
 
@@ -1001,11 +1002,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Pastikan server OpenCode jalan di workspace sesi Arka yang aktif.
+     * Tidak melakukan apa-apa bila engine belum terpasang atau server
+     * sudah sehat di workspace yang sama; bila workspace berganti,
+     * panggilan start di Rust yang me-restart server dengan bind baru.
+     */
+    fun ensureOpenCodeServer() = viewModelScope.launch {
+        if (_opencodeBusy.value) return@launch
+        val st = runCatching { repo.opencodeStatus() }.getOrNull() ?: return@launch
+        if (!st.installed) return@launch
+        val desired = currentWorkspace()
+        if (st.healthy && st.workspace == desired) return@launch
+        _opencodeBusy.value = true
+        try {
+            runCatching { repo.opencodeStart(desired) }
+                .onFailure { notify(it.message ?: "Gagal menyalakan server OpenCode") }
+        } finally {
+            _opencodeBusy.value = false
+            refreshOpenCode()
+        }
+    }
+
     fun startOpenCode() {
         if (_opencodeBusy.value) return
         _opencodeBusy.value = true
         viewModelScope.launch {
-            runCatching { repo.opencodeStart() }
+            runCatching { repo.opencodeStart(currentWorkspace()) }
                 .onSuccess { notify(it) }
                 .onFailure { notify(it.message ?: "Gagal menyalakan server OpenCode") }
             _opencodeBusy.value = false
