@@ -50,5 +50,8 @@ jobs:
                       count += 1
                       break
           print(f"diag annotations emitted: {count}")
+          # Cuplikan awal log sebagai annotation pasti-tampil.
+          snippet = " | ".join([l.strip() for l in lines if l.strip()][:12])[:1500]
+          print(f"::error file=.github/workflows/diag.yml,line=1::LOG {esc_msg(snippet)}")
           PY
           exit $code
