@@ -2408,9 +2408,6 @@ impl AppState {
         std::thread::spawn(move || {
             let result = (|| -> Result<Vec<crate::ocengine::OcMessage>, String> {
                 crate::ocengine::start_for_workspace(&ws)?;
-                if let Ok(models) = crate::ocengine::fetch_models() {
-                    let _ = tx.send(crate::ocengine::JobEvent::Models(Ok(models)));
-                }
                 match crate::ocengine::mapped_session(&sid) {
                     Some(oc_sid) => crate::ocengine::fetch_messages(&oc_sid),
                     None => Ok(Vec::new()),
@@ -2614,6 +2611,15 @@ impl AppState {
                         Ok(msgs) => {
                             self.chat.oc_messages = Self::oc_convert(&msgs);
                             self.chat.oc_loaded_for = Some(sid);
+                            // Server baru saja dipastikan menyala oleh job
+                            // load; sekarang ambil modelnya (fetch saat
+                            // warm-up bisa gagal/kosong bila dilakukan
+                            // terlalu dini, jadi dipisah dan dicoba di sini).
+                            if self.oc.models.is_empty()
+                                && !self.oc.is_running(crate::ocengine::JobKind::Models)
+                            {
+                                self.oc_refresh_models(ctx);
+                            }
                         }
                         Err(e) => {
                             self.chat.oc_loaded_for = Some(sid);

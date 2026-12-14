@@ -1405,43 +1405,66 @@ impl OcModel {
     }
 }
 
-/// Ambil daftar model dari server (`GET /api/model`). Provider hasil
-/// sinkronisasi sendiri (`arka-*`) disaring keluar — sama seperti Android —
-/// supaya picker hanya menampilkan model asli server.
-pub fn fetch_models() -> Result<Vec<OcModel>, String> {
-    let raw = http("GET", "/api/model", "", 30)?;
-    let arr = data_array(&raw)?;
-    let mut out: Vec<OcModel> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for o in &arr {
-        let mid = str_of(o, "id");
+/// Ubah daftar mentah `GET /api/model` menjadi daftar picker.
+///
+/// Model bawaan server (Console/builtin) didahulukan — sama seperti
+/// Android, provider hasil sinkronisasi sendiri (`arka-*`) tidak
+/// ditampilkan bila model bawaan ada. Bila model bawaan kosong (mis.
+/// belum login Console), model tersinkron dipakai sebagai cadangan supaya
+/// picker tidak kosong dan chat tetap bisa memilih model yang memang
+/// bisa dijalankan server.
+fn parse_models_list(arr: &[Value]) -> Vec<OcModel> {
+    let mut builtin: Vec<OcModel> = Vec::new();
+    let mut synced: Vec<OcModel> = Vec::new();
+    let mut seen_b: HashSet<String> = HashSet::new();
+    let mut seen_s: HashSet<String> = HashSet::new();
+    for o in arr {
+        let mut mid = str_of(o, "modelID");
+        if mid.is_empty() {
+            mid = str_of(o, "id");
+        }
         let pid = str_of(o, "providerID");
-        if mid.is_empty() || pid.is_empty() || pid.starts_with("arka-") {
+        if mid.is_empty() || pid.is_empty() {
             continue;
         }
-        let m = OcModel {
+        let mut m = OcModel {
             id: mid,
             provider_id: pid,
             name: {
                 let n = str_of(o, "name");
                 if n.is_empty() {
-                    str_of(o, "id")
+                    str_of(o, "modelID")
                 } else {
                     n
                 }
             },
         };
-        if seen.insert(m.entry()) {
-            out.push(m);
+        if m.name.is_empty() {
+            m.name = m.id.clone();
+        }
+        if m.provider_id.starts_with("arka-") {
+            if seen_s.insert(m.entry()) {
+                synced.push(m);
+            }
+        } else if seen_b.insert(m.entry()) {
+            builtin.push(m);
         }
     }
+    let mut out = if builtin.is_empty() { synced } else { builtin };
     out.sort_by(|a, b| {
         a.provider_id
             .to_lowercase()
             .cmp(&b.provider_id.to_lowercase())
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    Ok(out)
+    out
+}
+
+/// Ambil daftar model dari server (`GET /api/model`).
+pub fn fetch_models() -> Result<Vec<OcModel>, String> {
+    let raw = http("GET", "/api/model", "", 30)?;
+    let arr = data_array(&raw)?;
+    Ok(parse_models_list(&arr))
 }
 
 /// Terapkan model sesi di server (bentuk `providerID/modelID`).
@@ -2069,25 +2092,24 @@ mod tests {
           {"id":"gpt-x","providerID":"opencode","name":"GPT X"}
         ]}"#;
         let arr = data_array(raw).expect("array");
-        let mut out: Vec<OcModel> = Vec::new();
-        let mut seen = HashSet::new();
-        for o in &arr {
-            let mid = str_of(o, "id");
-            let pid = str_of(o, "providerID");
-            if mid.is_empty() || pid.is_empty() || pid.starts_with("arka-") {
-                continue;
-            }
-            let m = OcModel {
-                id: mid,
-                provider_id: pid,
-                name: str_of(o, "name"),
-            };
-            if seen.insert(m.entry()) {
-                out.push(m);
-            }
-        }
+        let out = parse_models_list(&arr);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].entry(), "opencode/gpt-x");
+    }
+
+    #[test]
+    fn model_sinkron_dipakai_bila_model_bawaan_kosong() {
+        // Tanpa login Console, server bisa hanya mengembalikan model
+        // provider tersinkron (`arka-*`). Picker tidak boleh kosong:
+        // model itulah cadangan yang bisa dijalankan server.
+        let raw = r#"{"data":[
+          {"modelID":"gpt-x","providerID":"arka-abc","name":"GPT X"}
+        ]}"#;
+        let arr = data_array(raw).expect("array");
+        let out = parse_models_list(&arr);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].entry(), "arka-abc/gpt-x");
+        assert_eq!(out[0].name, "GPT X");
     }
 
     #[test]
