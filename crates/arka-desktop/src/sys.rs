@@ -39,6 +39,11 @@ mod imp {
     /// Pembungkus handle Job Object; menutup handle = mematikan sisa proses.
     struct Job(HANDLE);
 
+    // HANDLE hanya integer kernel; memindahkannya antar-thread (mis. proses
+    // serve OpenCode yang disimpan di static `ocengine`) aman — CloseHandle
+    // memang thread-safe. Tanpa ini `Mutex<Option<Proc>>` statis tidak Sync.
+    unsafe impl Send for Job {}
+
     impl Job {
         fn create() -> Option<Job> {
             unsafe {
