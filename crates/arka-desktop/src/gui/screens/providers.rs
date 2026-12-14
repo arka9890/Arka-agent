@@ -299,13 +299,14 @@ fn oc_local_card(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action:
                 .as_ref()
                 .is_some_and(|a| a.mode == "code");
             if is_code_mode {
+                let code_hint = state.tr(
+                    "Kode dari browser",
+                    "Code from the browser",
+                    "ブラウザのコード",
+                );
                 ui.add(
                     egui::TextEdit::singleline(&mut state.oc.oauth_code)
-                        .hint_text(state.tr(
-                            "Kode dari browser",
-                            "Code from the browser",
-                            "ブラウザのコード",
-                        ))
+                        .hint_text(code_hint)
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal_wrapped(|ui| {
