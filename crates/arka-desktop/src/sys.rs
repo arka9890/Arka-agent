@@ -107,11 +107,13 @@ mod imp {
     }
 
     /// Apakah jalur pohon-proses perlu dipakai: hanya bila proses tidak
-    /// terikat Job **dan** masih hidup (pid yang sudah mati bisa saja
-    /// sudah dipakai ulang proses lain; `taskkill /T` pada pid semacam
-    /// itu bisa mematikan pohon yang tidak bersalah).
-    pub(super) fn tree_kill_needed(attached: bool, already_exited: bool) -> bool {
-        !attached && !already_exited
+    /// terikat Job **dan** terbukti masih hidup (`confirmed_alive` =
+    /// `try_wait` mengembalikan `Ok(None)`). Pid yang sudah mati bisa
+    /// saja sudah dipakai ulang proses lain, dan `Err` dari `try_wait`
+    /// berarti kelangsungan hidup tidak bisa dipastikan — keduanya
+    /// tidak boleh memanggil `taskkill /T` pada pid itu.
+    pub(super) fn tree_kill_needed(attached: bool, confirmed_alive: bool) -> bool {
+        !attached && confirmed_alive
     }
 
     /// Matikan seluruh pohon proses `pid` lewat `taskkill /T /F` dengan
@@ -125,6 +127,7 @@ mod imp {
         }
         let mut child = match Command::new("taskkill")
             .args(taskkill_args(pid))
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -192,8 +195,12 @@ mod imp {
                 let _ = self.child.kill();
                 return;
             }
-            let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
-            if tree_kill_needed(self.attached, already_exited) && tree_kill(self.pid()) {
+            // Hanya tree-kill bila hidupnya **terkonfirmasi** (`Ok(None)`
+            // = masih berjalan). Sudah keluar (`Ok(Some(_))`) atau
+            // `try_wait` gagal (`Err`) sama-sama tidak membenarkan
+            // taskkill atas pid ini — jatuh ke child.kill() saja.
+            let confirmed_alive = matches!(self.child.try_wait(), Ok(None));
+            if tree_kill_needed(self.attached, confirmed_alive) && tree_kill(self.pid()) {
                 return;
             }
             let _ = self.child.kill();
@@ -340,12 +347,13 @@ mod tests {
     #[test]
     fn tree_kill_hanya_bila_tidak_terikat_dan_masih_hidup() {
         // Terikat Job: jalur job yang dipakai, bukan taskkill.
-        assert!(!super::imp::tree_kill_needed(true, false));
-        // Sudah keluar: pid bisa terpakai ulang — jangan taskkill.
-        assert!(!super::imp::tree_kill_needed(false, true));
         assert!(!super::imp::tree_kill_needed(true, true));
-        // Tidak terikat dan masih hidup: inilah kasus tree-kill.
-        assert!(super::imp::tree_kill_needed(false, false));
+        assert!(!super::imp::tree_kill_needed(true, false));
+        // Hidupnya tidak terkonfirmasi (sudah keluar / try_wait Err):
+        // pid bisa terpakai ulang — jangan taskkill.
+        assert!(!super::imp::tree_kill_needed(false, false));
+        // Tidak terikat dan terbukti masih hidup: inilah kasus tree-kill.
+        assert!(super::imp::tree_kill_needed(false, true));
     }
 
     #[cfg(not(windows))]
