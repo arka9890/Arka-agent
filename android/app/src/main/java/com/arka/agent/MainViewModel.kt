@@ -338,6 +338,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val mid = o.optString("id")
                 val pid = o.optString("providerID")
                 if (mid.isBlank() || pid.isBlank()) continue
+                // Lewati provider kustom hasil sinkronisasi kita sendiri
+                // (id "arka-<uuid>"): namanya daftar mentah yang mengotori
+                // picker. Model Console/builtin tetap muncul dari server.
+                if (pid.startsWith("arka-")) continue
                 out.add(
                     OpenCodeModelUi(
                         id = mid,
@@ -346,9 +350,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     ),
                 )
             }
-            _ocModels.value = out.sortedWith(
-                compareBy({ it.providerID.lowercase() }, { it.name.lowercase() })
-            )
+            _ocModels.value = out
+                .distinctBy { it.entry }
+                .sortedWith(
+                    compareBy({ it.providerID.lowercase() }, { it.name.lowercase() })
+                )
         }
     }
 

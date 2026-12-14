@@ -213,9 +213,16 @@ fun ChatScreen(vm: MainViewModel) {
                     current?.title ?: "Arka Agent"
                 },
                 model = if (viaOpenCode) {
-                    current?.model?.takeIf { it.isNotBlank() } ?: "OpenCode"
+                    ocModels.firstOrNull { it.entry == current?.model }?.name
+                        ?: current?.model?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                        ?: "OpenCode"
                 } else {
                     current?.model
+                },
+                modelLabels = if (viaOpenCode) {
+                    ocModels.associate { it.entry to it.name.ifBlank { it.id } }
+                } else {
+                    emptyMap()
                 },
                 hasSession = viaOpenCode || current != null,
                 viaOpenCode = viaOpenCode,
@@ -664,6 +671,7 @@ private fun ChatTopBar(
     viaOpenCode: Boolean = false,
     engineInstalled: Boolean = false,
     onSelectLocalProvider: () -> Unit = {},
+    modelLabels: Map<String, String> = emptyMap(),
 ) {
     Row(
         Modifier
@@ -756,7 +764,12 @@ private fun ChatTopBar(
                             }
                             models.take(MAX_MODEL_ROWS).forEach { m ->
                                 DropdownMenuItem(
-                                    text = { Text(m, maxLines = 1) },
+                                    text = {
+                                        Text(
+                                            modelLabels[m] ?: m.substringAfterLast('/'),
+                                            maxLines = 1,
+                                        )
+                                    },
                                     onClick = { onSelectModel(m) },
                                 )
                             }
