@@ -11,6 +11,7 @@
 mod ctx;
 mod events;
 mod jni_util;
+mod opencode_engine;
 mod proot_manager;
 
 use arka_core::{
@@ -1134,6 +1135,73 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuDisable<'local>(
             let _ = child.wait();
         }
         Ok(())
+    })
+}
+
+// ------------------------------------------------------------- OpenCode engine
+
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeStatusJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    json_str(&mut env, &opencode_engine::status_json())
+}
+
+/// Unduh + pasang engine OpenCode (pinned). Progres lewat InstallCallback;
+/// batal lewat `cancelInstall` yang sama seperti instalasi Ubuntu.
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeInstall<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    cb: JObject<'local>,
+) {
+    install_cancel().store(false, Ordering::SeqCst);
+    let token = cancel_token(install_cancel());
+    let events = JniEvents::new(env, cb);
+    let result = opencode_engine::install(
+        |percent, label| events.progress(percent, label),
+        token.as_ref(),
+    );
+    token.store(true, Ordering::SeqCst);
+    if let Err(e) = result {
+        events.error(&e);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeStart<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    json_result(&mut env, || opencode_engine::start())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeStop<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    json_result(&mut env, || opencode_engine::stop())
+}
+
+/// Satu permintaan HTTP ke server OpenCode lokal (basic auth ditambahkan
+/// di Rust). Mengembalikan body apa adanya; error HTTP menjadi exception
+/// berisi status + cuplikan body dari server.
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeHttp<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    method: JString<'local>,
+    path: JString<'local>,
+    body: JString<'local>,
+    timeout_secs: jint,
+) -> JString<'local> {
+    let method = ju::arg_str(&mut env, &method);
+    let path = ju::arg_str(&mut env, &path);
+    let body = ju::arg_str(&mut env, &body);
+    json_result(&mut env, || {
+        opencode_engine::http(&method, &path, &body, timeout_secs.max(1) as u64)
     })
 }
 

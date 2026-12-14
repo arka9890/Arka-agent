@@ -89,6 +89,9 @@ fun SettingsScreen(vm: MainViewModel) {
     val distro by vm.distro.collectAsState()
     val diag by vm.diagnostic.collectAsState()
     val install by vm.installProgress.collectAsState()
+    val ocStatus by vm.opencodeStatus.collectAsState()
+    val ocProgress by vm.opencodeProgress.collectAsState()
+    val ocBusy by vm.opencodeBusy.collectAsState()
     val context = LocalContext.current
 
     var stats by remember { mutableStateOf<SystemStats?>(null) }
@@ -103,6 +106,11 @@ fun SettingsScreen(vm: MainViewModel) {
     var toolOutputDraft by remember { mutableStateOf("4000") }
     var showTimeoutDialog by remember { mutableStateOf(false) }
     var timeoutDraft by remember { mutableStateOf("900") }
+    var ocPrompt by remember { mutableStateOf("") }
+    var ocReply by remember { mutableStateOf("") }
+    var ocAsking by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) { vm.refreshOpenCode() }
 
     // Statistik dimuat ulang berkala supaya angka selalu real-time, bukan
     // hanya sekali saat layar dibuka. Loop berhenti otomatis begitu
@@ -462,6 +470,139 @@ fun SettingsScreen(vm: MainViewModel) {
                     style = MaterialTheme.typography.labelSmall,
                     color = clay.muted,
                 )
+            }
+        }
+
+        item {
+            SettingCard(tr("OpenCode (engine)", "OpenCode (engine)", "OpenCode（エンジン）")) {
+                // Engine OpenCode = binary `opencode serve` resmi yang berjalan
+                // di proot (port 4096). Chat Arka Biasa tidak lewat sini;
+                // kartu ini untuk memasang/menyalakan server dan tes prompt.
+                val st = ocStatus
+                Text(
+                    when {
+                        st == null -> tr("Memeriksa engine…", "Checking engine…", "エンジンを確認中…")
+                        st.installed -> tr(
+                            "Terpasang: v${st.version ?: "?"}",
+                            "Installed: v${st.version ?: "?"}",
+                            "インストール済み: v${st.version ?: "?"}",
+                        )
+                        else -> tr(
+                            "Belum terpasang (unduhan ~100 MB).",
+                            "Not installed (about 100 MB download).",
+                            "未インストール（約100 MB のダウンロード）。",
+                        )
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    when {
+                        st == null -> ""
+                        !st.running -> tr("Server: mati", "Server: stopped", "サーバー: 停止中")
+                        st.healthy -> tr(
+                            "Server: berjalan & sehat di port ${st.port}",
+                            "Server: running & healthy on port ${st.port}",
+                            "サーバー: ポート ${st.port} で実行中",
+                        )
+                        else -> tr(
+                            "Server: proses hidup, belum sehat di port ${st.port}",
+                            "Server: process alive, not healthy yet on port ${st.port}",
+                            "サーバー: プロセスは実行中ですが未応答です（ポート ${st.port}）",
+                        )
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = clay.muted,
+                )
+                ocProgress?.let { (pct, label) ->
+                    Text(
+                        "$label ($pct%)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = clay.accent,
+                    )
+                }
+                Spacer(Modifier.height(Space.xs))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = { vm.installOpenCode() },
+                        enabled = !ocBusy && st?.installed != true,
+                    ) { Text(tr("Pasang engine", "Install engine", "エンジンをインストール")) }
+                    if (st?.running == true) {
+                        TextButton(onClick = { vm.stopOpenCode() }, enabled = !ocBusy) {
+                            Text(tr("Matikan server", "Stop server", "サーバーを停止"))
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { vm.startOpenCode() },
+                            enabled = !ocBusy && st?.installed == true,
+                        ) { Text(tr("Mulai server", "Start server", "サーバーを開始")) }
+                    }
+                    TextButton(onClick = { vm.refreshOpenCode() }, enabled = !ocBusy) {
+                        Text(tr("Segarkan", "Refresh", "更新"))
+                    }
+                }
+                val tail = st?.logTail.orEmpty()
+                if (tail.isNotBlank()) {
+                    Text(
+                        tail,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = clay.muted,
+                    )
+                }
+                Spacer(Modifier.height(Space.sm))
+                Text(
+                    tr(
+                        "Tes chat langsung ke OpenCode:",
+                        "Test chat directly to OpenCode:",
+                        "OpenCode への直接チャットテスト:",
+                    ),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                OutlinedTextField(
+                    value = ocPrompt,
+                    onValueChange = { ocPrompt = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = {
+                        Text(tr("Tulis pesan tes…", "Type a test prompt…", "テストメッセージを入力…"))
+                    },
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = {
+                            val q = ocPrompt.trim()
+                            if (q.isBlank() || ocAsking) return@TextButton
+                            ocAsking = true
+                            ocReply = ""
+                            vm.askOpenCode(q) { result ->
+                                ocAsking = false
+                                ocReply = result.getOrElse { it.message ?: "Gagal" }
+                            }
+                        },
+                        enabled = !ocBusy && ocPrompt.isNotBlank() && st?.healthy == true,
+                    ) {
+                        Text(
+                            if (ocAsking) tr("Menunggu…", "Waiting…", "待機中…")
+                            else tr("Kirim ke OpenCode", "Send to OpenCode", "OpenCode に送信")
+                        )
+                    }
+                    if (st?.healthy != true) {
+                        Text(
+                            tr(
+                                "Nyalakan server dulu untuk tes chat.",
+                                "Start the server first to test chat.",
+                                "チャットテストには先にサーバーを起動してください。",
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = clay.muted,
+                        )
+                    }
+                }
+                if (ocReply.isNotBlank()) {
+                    Text(
+                        ocReply,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = clay.onSurface,
+                    )
+                }
             }
         }
 

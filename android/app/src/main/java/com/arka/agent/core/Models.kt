@@ -152,6 +152,17 @@ data class DesktopStatus(
     val height: Int = 640,
 )
 
+/** Status engine OpenCode (`opencode serve`) di dalam proot. */
+@Serializable
+data class OpenCodeEngineStatus(
+    val installed: Boolean = false,
+    val running: Boolean = false,
+    val healthy: Boolean = false,
+    val version: String? = null,
+    val port: Int = 4096,
+    @SerialName("logTail") val logTail: String = "",
+)
+
 @Serializable
 data class DesktopSession(
     val port: Int = 5901,

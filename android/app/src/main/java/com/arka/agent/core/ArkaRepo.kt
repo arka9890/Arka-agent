@@ -537,6 +537,46 @@ class ArkaRepo(private val context: Context) {
 
     suspend fun gpuDisable() = io { Arka.gpuDisable() }
 
+    // ------------------------------------------------------- OpenCode engine
+    //
+    // Engine = binary `opencode serve` resmi yang diunduh Rust ke rootfs
+    // proot dan dijalankan di 127.0.0.1:4096. Semua logika agent ada di
+    // server itu; dari sini hanya HTTP + siklus hidup engine.
+
+    suspend fun opencodeStatus(): OpenCodeEngineStatus = io {
+        json.decodeFromString(Arka.opencodeStatusJson())
+    }
+
+    suspend fun opencodeInstall(
+        onProgress: (Int, String) -> Unit,
+        onOutput: (String) -> Unit = {},
+    ): Result<Unit> = io {
+        runCatching {
+            var error: String? = null
+            Arka.opencodeInstall(object : Arka.InstallCallback {
+                override fun onProgress(percent: Int, label: String) = onProgress(percent, label)
+                override fun onOutput(chunk: String) = onOutput(chunk)
+                override fun onError(message: String) {
+                    error = message
+                }
+            })
+            error?.let { throw IllegalStateException(it) }
+            Unit
+        }
+    }
+
+    suspend fun opencodeStart(): String = io { Arka.opencodeStart() }
+
+    suspend fun opencodeStop(): String = io { Arka.opencodeStop() }
+
+    /** Satu permintaan ke server OpenCode lokal; body respons apa adanya. */
+    suspend fun opencodeHttp(
+        method: String,
+        path: String,
+        body: String = "",
+        timeoutSecs: Int = 30,
+    ): String = io { Arka.opencodeHttp(method, path, body, timeoutSecs) }
+
     /**
      * Jalankan perintah di Ubuntu. Output mengalir ke [onOutput]; nilai
      * kembalian adalah exit code (-1 kalau gagal/dihentikan).

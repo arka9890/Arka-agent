@@ -528,10 +528,19 @@ fn proot_argv_in(
         argv.push("-b".into());
         argv.push(format!("{}:/tmp", virgl_tmp_dir()?.to_string_lossy()));
     }
+    // Engine OpenCode (kalau sudah terpasang) di-bind selalu, supaya
+    // `/opt/arka/opencode` dan perintah `opencode` di terminal bisa jalan
+    // tanpa langkah tambahan.
+    if let Ok(engine_dir) = crate::opencode_engine::engine_dir_path() {
+        if engine_dir.is_dir() {
+            argv.push("-b".into());
+            argv.push(format!("{}:/opt/arka", engine_dir.to_string_lossy()));
+        }
+    }
     argv.push("/usr/bin/env".into());
     argv.push("-i".into());
     argv.push("HOME=/root".into());
-    argv.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    argv.push("PATH=/opt/arka:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
     argv.push("TERM=xterm-256color".into());
     argv.push("LANG=C.UTF-8".into());
     argv.push(format!("PROOT_LOADER={}", loader.to_string_lossy()));
@@ -944,7 +953,7 @@ fn tail_text(s: &str, n: usize) -> String {
 }
 
 /// Jalankan satu daemon di proot tanpa `--kill-on-exit`.
-fn spawn_daemon(command: &str) -> Result<(std::process::Child, PathBuf), String> {
+pub(crate) fn spawn_daemon(command: &str) -> Result<(std::process::Child, PathBuf), String> {
     let tmp = proot_run_tmp_dir()?;
     let mut argv = proot_argv(command, &tmp)?;
     argv.retain(|a| a != "--kill-on-exit");

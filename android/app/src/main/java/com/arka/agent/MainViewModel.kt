@@ -14,6 +14,7 @@ import com.arka.agent.core.DesktopStatus
 import com.arka.agent.core.DistroStatus
 import com.arka.agent.core.FileInfo
 import com.arka.agent.core.Message
+import com.arka.agent.core.OpenCodeEngineStatus
 import com.arka.agent.core.Provider
 import com.arka.agent.core.ProviderStats
 import com.arka.agent.core.QuestionRequest
@@ -216,6 +217,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _gpuStatus = MutableStateFlow("")
     val gpuStatus: StateFlow<String> = _gpuStatus.asStateFlow()
+
+    // --------------------------------------------------------- OpenCode engine
+
+    private val _opencodeStatus = MutableStateFlow<OpenCodeEngineStatus?>(null)
+    val opencodeStatus: StateFlow<OpenCodeEngineStatus?> = _opencodeStatus.asStateFlow()
+
+    private val _opencodeProgress = MutableStateFlow<Pair<Int, String>?>(null)
+    val opencodeProgress: StateFlow<Pair<Int, String>?> = _opencodeProgress.asStateFlow()
+
+    private val _opencodeBusy = MutableStateFlow(false)
+    val opencodeBusy: StateFlow<Boolean> = _opencodeBusy.asStateFlow()
+
+    /** Sesi OpenCode yang dipakai kartu tes di Setelan (dibuat sekali per proses). */
+    private var opencodeSessionId: String? = null
 
     /** Klien VNC dimiliki ViewModel supaya tidak putus saat tab berganti. */
     private var vncClient: VncClient? = null
@@ -920,6 +935,126 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _gpuProbe.value = hasil.getOrElse { "Gagal memeriksa GPU: ${it.message}" }
             _desktopBusy.value = false
         }
+    }
+
+    // --------------------------------------------------------- OpenCode engine
+
+    fun refreshOpenCode() = viewModelScope.launch {
+        runCatching { repo.opencodeStatus() }.onSuccess { _opencodeStatus.value = it }
+    }
+
+    fun installOpenCode() {
+        if (_opencodeBusy.value || _opencodeProgress.value != null) return
+        _opencodeBusy.value = true
+        _opencodeProgress.value = 0 to "Menyiapkan…"
+        viewModelScope.launch {
+            val result = repo.opencodeInstall(
+                onProgress = { percent, label -> _opencodeProgress.value = percent to label },
+            )
+            _opencodeProgress.value = null
+            _opencodeBusy.value = false
+            result
+                .onSuccess { notify("Engine OpenCode terpasang.") }
+                .onFailure { notify(it.message ?: "Pemasangan engine gagal") }
+            refreshOpenCode()
+        }
+    }
+
+    fun startOpenCode() {
+        if (_opencodeBusy.value) return
+        _opencodeBusy.value = true
+        viewModelScope.launch {
+            runCatching { repo.opencodeStart() }
+                .onSuccess { notify(it) }
+                .onFailure { notify(it.message ?: "Gagal menyalakan server OpenCode") }
+            _opencodeBusy.value = false
+            refreshOpenCode()
+        }
+    }
+
+    fun stopOpenCode() {
+        if (_opencodeBusy.value) return
+        _opencodeBusy.value = true
+        viewModelScope.launch {
+            runCatching { repo.opencodeStop() }
+                .onSuccess { notify(it) }
+                .onFailure { notify(it.message ?: "Gagal mematikan server OpenCode") }
+            _opencodeBusy.value = false
+            refreshOpenCode()
+        }
+    }
+
+    /**
+     * Tes chat langsung ke `opencode serve`: buat sesi (sekali), kirim prompt,
+     * tunggu idle, lalu ambil teks assistant terakhir. Ini jalur yang sama
+     * dengan yang akan dipakai panel chat OpenCode nanti.
+     */
+    fun askOpenCode(text: String, onDone: (Result<String>) -> Unit) {
+        if (_opencodeBusy.value) {
+            onDone(Result.failure(IllegalStateException("Engine OpenCode sedang sibuk")))
+            return
+        }
+        _opencodeBusy.value = true
+        viewModelScope.launch {
+            val result = runCatching {
+                val sid = opencodeSessionId ?: run {
+                    val raw = repo.opencodeHttp("POST", "/api/session", "{}", 30)
+                    val data = org.json.JSONObject(raw).optJSONObject("data")
+                    val id = data?.optString("id").orEmpty()
+                    if (id.isBlank()) throw IllegalStateException("Server tidak mengembalikan id sesi")
+                    id.also { opencodeSessionId = it }
+                }
+                val body = org.json.JSONObject().put("text", text).toString()
+                repo.opencodeHttp("POST", "/api/session/$sid/prompt", body, 30)
+                repo.opencodeHttp("POST", "/api/experimental/session/$sid/wait", "", 900)
+                val raw = repo.opencodeHttp(
+                    "GET",
+                    "/api/session/$sid/message?limit=50&order=desc",
+                    "",
+                    30,
+                )
+                latestAssistantText(raw)
+                    ?: throw IllegalStateException("Balasan OpenCode kosong")
+            }
+            _opencodeBusy.value = false
+            refreshOpenCode()
+            onDone(result)
+        }
+    }
+
+    /** Teks assistant terakhir dari respons daftar pesan OpenCode (toleran bentuk). */
+    private fun latestAssistantText(raw: String): String? {
+        val arr = try {
+            org.json.JSONArray(raw)
+        } catch (e: Exception) {
+            org.json.JSONObject(raw).optJSONArray("data")
+        } ?: return null
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val info = item.optJSONObject("info") ?: item
+            val kind = info.optString("type").ifBlank { info.optString("role") }
+            if (kind != "assistant") continue
+            val parts = when {
+                item.has("parts") -> item.optJSONArray("parts")
+                item.has("content") -> item.optJSONArray("content")
+                info.has("parts") -> info.optJSONArray("parts")
+                else -> info.optJSONArray("content")
+            }
+            val texts = mutableListOf<String>()
+            if (parts != null) {
+                for (j in 0 until parts.length()) {
+                    val p = parts.optJSONObject(j) ?: continue
+                    if (p.optString("type") == "text") {
+                        p.optString("text").takeIf { it.isNotBlank() }?.let { texts.add(it) }
+                    }
+                }
+            }
+            if (texts.isNotEmpty()) return texts.joinToString("\n")
+            val err = info.optJSONObject("error")?.optString("message").orEmpty()
+                .ifBlank { item.optJSONObject("error")?.optString("message").orEmpty() }
+            if (err.isNotBlank()) return "Error OpenCode: $err"
+        }
+        return null
     }
 
     /** Pasang Xvnc + XFCE (~ratusan MB). Output apt ditampilkan di kartu. */

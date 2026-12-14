@@ -143,6 +143,11 @@ object Arka {
     external fun gpuProbeText(): String
     external fun gpuEnableText(): String
     external fun gpuDisable()
+    external fun opencodeStatusJson(): String
+    external fun opencodeInstall(cb: InstallCallback)
+    external fun opencodeStart(): String
+    external fun opencodeStop(): String
+    external fun opencodeHttp(method: String, path: String, body: String, timeoutSecs: Int): String
 
     // --------------------------------------------------------- setting
     external fun settingsJson(): String
