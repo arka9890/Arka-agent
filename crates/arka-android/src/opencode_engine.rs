@@ -15,6 +15,7 @@ use crate::proot_manager;
 use arka_core::{paths, settings};
 use serde_json::json;
 use sha2::{Digest, Sha512};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -320,15 +321,58 @@ pub fn running() -> bool {
     }
 }
 
+/// Port server yang terakhir berhasil dipakai (tersimpan di settings).
+/// Default 4096; naik ke port berikut bila sudah terpakai proses lain
+/// (mis. server yatim dari sesi app sebelumnya, atau app Arkacode).
+pub fn current_port() -> u16 {
+    settings::get("opencode_port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| (1024..=65535).contains(p))
+        .unwrap_or(PORT)
+}
+
+fn set_current_port(port: u16) {
+    let _ = settings::set("opencode_port", &port.to_string());
+}
+
+fn healthy_on(port: u16) -> bool {
+    http_on_port(port, "GET", "/api/info", "", 2).is_ok()
+}
+
+/// Bunuh child yang tersimpan (kalau ada) dan bersihkan folder tmp-nya.
+fn stop_child_silent() {
+    let taken = child_slot()
+        .lock()
+        .map(|mut g| g.take())
+        .unwrap_or_default();
+    if let Some((mut child, tmp)) = taken {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
 /// Satu permintaan HTTP ke server lokal. Mengembalikan body teks.
 pub fn http(method: &str, path: &str, body: &str, timeout_secs: u64) -> Result<String, String> {
+    http_on_port(current_port(), method, path, body, timeout_secs)
+}
+
+fn http_on_port(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
     let pw = server_password()?;
     let path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
-    let url = format!("http://{HOST}:{PORT}{path}");
+    let url = format!("http://{HOST}:{port}{path}");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .build()
@@ -359,10 +403,134 @@ pub fn http(method: &str, path: &str, body: &str, timeout_secs: u64) -> Result<S
     }
 }
 
+fn slugify(name: &str, used: &mut HashSet<String>) -> String {
+    let mut base = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            base.push(c);
+        } else if !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() { "custom".to_string() } else { base };
+    let mut slug = base.clone();
+    let mut n = 2;
+    while used.contains(&slug) {
+        slug = format!("{base}-{n}");
+        n += 1;
+    }
+    used.insert(slug.clone());
+    slug
+}
+
+fn shell_quote(v: &str) -> String {
+    format!("'{}'", v.replace('\'', "'\\''"))
+}
+
+/// Tulis provider dari tab Provider Arka ke config OpenCode di rootfs.
+///
+/// Hanya subtree `provider` yang disentuh (merge, bukan timpa). API key
+/// tidak ditulis plaintext: config memakai `{env:VAR}` dan nilainya
+/// disuntik sebagai env saat serve dimulai — sama seperti Arkacode.
+/// Mengembalikan pasangan (env, key) untuk disuntikkan ke proses serve.
+/// Gagal di sini tidak fatal: pemanggil melanjutkan tanpa suntikan env.
+pub fn sync_providers() -> Result<Vec<(String, String)>, String> {
+    if !proot_manager::is_installed() {
+        return Err("Ubuntu 24 belum dipasang".to_string());
+    }
+    let providers = arka_core::provider::list()?;
+    let config = paths::rootfs()?.join("root/.config/opencode/opencode.json");
+    let mut root: serde_json::Map<String, serde_json::Value> = match fs::read_to_string(&config) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let value: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|_| "opencode.json tidak valid, tidak ditimpa".to_string())?;
+            value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "opencode.json bukan objek, tidak ditimpa".to_string())?
+        }
+        _ => serde_json::Map::new(),
+    };
+    let mut prov_map: serde_json::Map<String, serde_json::Value> = root
+        .get("provider")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut used: HashSet<String> = prov_map.keys().cloned().collect();
+    for b in ["opencode", "openai", "anthropic", "google", "groq", "openrouter", "mistral", "deepseek", "xai"] {
+        used.insert(b.to_string());
+    }
+
+    let mut env_pairs: Vec<(String, String)> = Vec::new();
+    for p in &providers {
+        if p.base_url.trim().is_empty() {
+            continue;
+        }
+        // Slug deterministik dari id provider Arka: sync berulang menimpa
+        // entri yang sama, bukan menumpuk duplikat baru tiap start.
+        let idchars: String = p
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let slug = if idchars.is_empty() {
+            slugify(&p.name, &mut used)
+        } else {
+            format!("arka-{idchars}")
+        };
+        let env_name = format!("ARKA_{}_API_KEY", slug.to_uppercase().replace('-', "_"));
+        let mut models = serde_json::Map::new();
+        for m in p.models.iter().chain(std::iter::once(&p.model)) {
+            let m = m.trim();
+            if !m.is_empty() && !models.contains_key(m) {
+                models.insert(m.to_string(), json!({ "name": m }));
+            }
+        }
+        let mut opts = serde_json::Map::new();
+        opts.insert("baseURL".to_string(), json!(p.base_url.trim()));
+        if !p.api_key.trim().is_empty() {
+            opts.insert("apiKey".to_string(), json!(format!("{{env:{env_name}}}")));
+            env_pairs.push((env_name, p.api_key.clone()));
+        }
+        let npm = if p.kind == "anthropic" {
+            "@ai-sdk/anthropic"
+        } else {
+            "@ai-sdk/openai-compatible"
+        };
+        prov_map.insert(
+            slug,
+            json!({
+                "npm": npm,
+                "name": p.name,
+                "options": serde_json::Value::Object(opts),
+                "models": serde_json::Value::Object(models),
+            }),
+        );
+    }
+
+    root.entry("$schema".to_string())
+        .or_insert_with(|| json!("https://opencode.ai/config.json"));
+    root.insert("provider".to_string(), serde_json::Value::Object(prov_map));
+    if let Some(parent) = config.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| e.to_string())?;
+    fs::write(&config, format!("{pretty}\n")).map_err(|e| e.to_string())?;
+    Ok(env_pairs)
+}
+
 /// Nyalakan `opencode serve` di proot dan tunggu sehat (`/api/info` 2xx).
 pub fn start() -> Result<String, String> {
-    if running() {
-        return Ok(format!("Server sudah berjalan di port {PORT}"));
+    // Server dari sesi app sebelumnya bisa masih hidup sebagai proses yatim
+    // (spawn_daemon sengaja tanpa --kill-on-exit). Kalau sehat dengan
+    // password kita, adopsi saja — jangan spawn kedua yang gagal "port in use".
+    if healthy_on(current_port()) {
+        return Ok(format!(
+            "Server sudah berjalan di port {}",
+            current_port()
+        ));
     }
     if !is_installed() {
         return Err("Engine belum terpasang. Pasang dulu lewat Setelan → OpenCode.".to_string());
@@ -370,61 +538,94 @@ pub fn start() -> Result<String, String> {
     if !proot_manager::is_installed() {
         return Err("Ubuntu 24 belum dipasang.".to_string());
     }
+    // Sinkronkan provider dari tab Provider Arka ke config OpenCode,
+    // lalu suntik kuncinya sebagai env ke proses serve. Best-effort:
+    // config yang rusak tidak boleh menggagalkan server yang sudah jalan.
+    let env_pairs = sync_providers().unwrap_or_default();
+    let synced = env_pairs.len();
+    let mut exports = String::new();
+    for (k, v) in &env_pairs {
+        exports.push_str(&format!("{}={} ", k, shell_quote(v)));
+    }
     let pw = server_password()?;
-    let cmd = format!(
-        "OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_SERVER_PASSWORD={pw} \
-         exec /opt/arka/opencode serve --port {PORT} --hostname {HOST} \
-         > /tmp/opencode-serve.log 2>&1"
-    );
-    let (child, tmp) = proot_manager::spawn_daemon(&cmd)?;
-    if let Ok(mut guard) = child_slot().lock() {
-        *guard = Some((child, tmp));
+    let preferred = current_port();
+    let mut candidates: Vec<u16> = vec![preferred];
+    for p in [PORT, 4097, 4098, 4099, 4100] {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
     }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if http("GET", "/api/info", "", 3).is_ok() {
-            return Ok(format!("Server berjalan di port {PORT}"));
+    let mut last_log = String::new();
+    for port in candidates {
+        stop_child_silent();
+        let cmd = format!(
+            "{exports}OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_SERVER_PASSWORD={pw} \
+             exec /opt/arka/opencode serve --port {port} --hostname {HOST} \
+             > /tmp/opencode-serve.log 2>&1"
+        );
+        let (child, tmp) = proot_manager::spawn_daemon(&cmd)?;
+        if let Ok(mut guard) = child_slot().lock() {
+            *guard = Some((child, tmp));
         }
-        if !running() {
-            break;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if healthy_on(port) {
+                set_current_port(port);
+                return Ok(format!(
+                    "Server berjalan di port {port} ({synced} provider disinkronkan)"
+                ));
+            }
+            if !running() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
+        last_log = log_tail(400);
+        stop_child_silent();
     }
-    let log = log_tail(600);
     Err(format!(
-        "Server tidak sehat dalam 30 detik. Log:\n{log}"
+        "Server gagal start di semua port percobaan. Log terakhir:\n{last_log}"
     ))
 }
 
 /// Matikan server (bunuh seluruh grup prosesnya).
 pub fn stop() -> Result<String, String> {
-    let taken = child_slot()
-        .lock()
-        .map(|mut g| g.take())
-        .unwrap_or_default();
-    if let Some((mut child, tmp)) = taken {
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.wait();
-        let _ = fs::remove_dir_all(&tmp);
+    if running() {
+        stop_child_silent();
+        return Ok("Server dimatikan".to_string());
     }
-    Ok("Server dimatikan".to_string())
+    // Tidak ada child milik proses ini (mis. app baru dibuka): kalau server
+    // yatim milik kita masih sehat di port sekarang, bunuh lewat guest
+    // dengan pola bertanda kurung agar shell pembungkusnya tidak ikut kena.
+    let port = current_port();
+    if healthy_on(port) {
+        let cancel = AtomicBool::new(false);
+        let _ = proot_manager::run_capture(
+            &format!("pkill -f '[o]pencode serve --port {port}' 2>/dev/null; true"),
+            &cancel,
+            &mut |_| {},
+            Some(Duration::from_secs(15)),
+        );
+        return Ok("Server dimatikan".to_string());
+    }
+    Ok("Server memang tidak berjalan".to_string())
 }
 
 /// Status engine sebagai JSON untuk UI.
 pub fn status_json() -> String {
-    let run = running();
-    let healthy = run && http("GET", "/api/info", "", 2).is_ok();
+    // Sehat dicek walau child tidak tercatat: server yatim dari sesi
+    // sebelumnya tetap status "berjalan" selama password kita cocok.
+    let healthy = healthy_on(current_port());
+    let run = running() || healthy;
     json!({
         "installed": is_installed(),
         "running": run,
         "healthy": healthy,
         "version": stored_version(),
-        "port": PORT,
+        "port": current_port(),
         "logTail": log_tail(2000),
     })
     .to_string()

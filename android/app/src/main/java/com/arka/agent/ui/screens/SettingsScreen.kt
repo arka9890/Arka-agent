@@ -514,6 +514,15 @@ fun SettingsScreen(vm: MainViewModel) {
                     style = MaterialTheme.typography.labelSmall,
                     color = clay.muted,
                 )
+                Text(
+                    tr(
+                        "Provider dari tab Provider disinkronkan otomatis ke OpenCode saat server dimulai.",
+                        "Providers from the Provider tab are synced to OpenCode automatically at server start.",
+                        "プロバイダータブのプロバイダーはサーバー起動時に自動で OpenCode に同期されます。",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = clay.muted,
+                )
                 ocProgress?.let { (pct, label) ->
                     Text(
                         "$label ($pct%)",
