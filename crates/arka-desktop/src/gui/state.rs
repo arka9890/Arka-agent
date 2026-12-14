@@ -821,6 +821,9 @@ pub struct OcUiState {
     pub oauth_code: String,
     /// Waktu (dtk egui) polling OAuth terakhir.
     pub last_oauth_poll: f64,
+    /// Terakhir pengambilan model lokal diminta (throttle auto-fetch
+    /// saat dropdown model dibuka).
+    pub last_models_try: f64,
     /// Prompt tes chat di kartu Setelan.
     pub test_prompt: String,
     pub test_reply: String,
@@ -845,6 +848,7 @@ impl Default for OcUiState {
             oauth_attempt: None,
             oauth_code: String::new(),
             last_oauth_poll: 0.0,
+            last_models_try: 0.0,
             test_prompt: String::new(),
             test_reply: String::new(),
             test_busy: false,
@@ -2364,6 +2368,7 @@ impl AppState {
         if !self.oc_begin(crate::ocengine::JobKind::Models) {
             return;
         }
+        self.oc.last_models_try = ctx.input(|i| i.time);
         let ws = self.session_workspace().to_string_lossy().to_string();
         let tx = self.oc.tx.clone();
         let ctx2 = ctx.clone();
@@ -2718,6 +2723,25 @@ impl AppState {
                         }
                     }
                 }
+            }
+        }
+
+        // Dropdown model sedang dibuka dan daftar model lokal masih
+        // kosong: ambil dari server lokal sekarang juga. Tanpa ini,
+        // bagian "OpenCode (lokal)" terlihat kosong sampai pengguna
+        // sempat mengaktifkan provider lokalnya — dan tombol
+        // "Ambil dari server" malah mengambil dari provider biasa
+        // yang aktif (kosong kuncinya). Dibatasi throttle supaya
+        // kegagalan fetch tidak men-spawn thread tiap frame.
+        if self.chat.model_menu_open
+            && self.oc.models.is_empty()
+            && crate::ocengine::is_installed()
+            && !self.oc.is_running(crate::ocengine::JobKind::Models)
+            && !self.oc.is_running(crate::ocengine::JobKind::Load)
+        {
+            let now = ctx.input(|i| i.time);
+            if now - self.oc.last_models_try >= 8.0 {
+                self.oc_refresh_models(ctx);
             }
         }
 
