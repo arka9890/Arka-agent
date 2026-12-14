@@ -337,13 +337,6 @@ pub struct ChatState {
     pub model_menu_focus: bool,
     /// Rect popup frame sebelumnya, untuk mendeteksi klik di luar popup.
     pub model_popup_rect: Option<eframe::egui::Rect>,
-    /// Provider yang daftar modelnya sedang diambil dari header chat.
-    ///
-    /// Pekerjaan jaringan tab Provider biasanya menulis hasilnya ke form yang
-    /// terbuka. Kalau tombolnya ditekan dari dropdown model chat, tidak ada
-    /// form — hasilnya disimpan langsung ke database, dan id ini yang memberi
-    /// tahu ke provider mana.
-    pub models_pid: Option<String>,
     /// Dialog "ketik nama model" yang sedang terbuka. `Some` = terbuka, isinya
     /// teks yang sedang diketik.
     ///
@@ -410,7 +403,6 @@ impl Default for ChatState {
             model_menu_open: false,
             model_menu_focus: false,
             model_popup_rect: None,
-            models_pid: None,
             model_input: None,
             auto_scroll: true,
             approvals: Vec::new(),
@@ -2110,10 +2102,12 @@ impl AppState {
             ));
             return;
         }
-        self.chat.models_pid = Some(pid.clone());
+        // Origin + pid target tertangkap di pekerjaan itu sendiri; hasil
+        // nanti dirutekan dari sini, bukan dari keadaan UI saat tiba.
         self.provider.job = Some(super::jobs::start(
             super::jobs::JobKind::Models,
             p,
+            super::jobs::JobOrigin::Chat { pid },
             ctx.clone(),
         ));
     }
@@ -2209,10 +2203,18 @@ impl AppState {
         };
         let mut p = form.to_provider();
         // Provider baru belum punya id; jangan sampai mengirim string kosong.
+        // Origin menangkap id form apa adanya ("" untuk draft baru) sebelum
+        // penggantian untuk panggilan jaringan ini.
+        let origin_pid = p.id.clone();
         if p.id.is_empty() {
             p.id = "draft".into();
         }
-        self.provider.job = Some(super::jobs::start(kind, p, ctx.clone()));
+        self.provider.job = Some(super::jobs::start(
+            kind,
+            p,
+            super::jobs::JobOrigin::ProviderForm { pid: origin_pid },
+            ctx.clone(),
+        ));
     }
 
     /// Periksa hasil pekerjaan jaringan (dipanggil sekali per frame).
@@ -2221,48 +2223,73 @@ impl AppState {
             return;
         };
         let kind = job.kind;
+        let origin = job.origin.clone();
         let Some(result) = job.poll() else {
             return;
         };
         self.provider.job = None;
-        let lang = self.lang;
-        // Pekerjaan dari dropdown model chat: tidak ada form, jadi hasilnya
-        // ditulis langsung ke provider di database.
-        if self.provider.form.is_none() {
-            self.finish_chat_model_job(result);
-            return;
-        }
-        let Some(form) = self.provider.form.as_mut() else {
-            return;
-        };
-        match (kind, result) {
-            (_, Err(e)) => form.test_result = Some(e),
-            (super::jobs::JobKind::Test, Ok(super::jobs::JobDone::Message(m))) => {
-                form.test_result = Some(m)
+        self.finish_provider_job(origin, kind, result);
+    }
+
+    /// Terapkan hasil pekerjaan jaringan menurut origin yang tertangkap
+    /// saat pekerjaan dimulai ([`super::jobs::JobOrigin`]) — tidak pernah
+    /// menurut form yang sedang terbuka saat hasil tiba.
+    fn finish_provider_job(
+        &mut self,
+        origin: super::jobs::JobOrigin,
+        kind: super::jobs::JobKind,
+        result: Result<super::jobs::JobDone, String>,
+    ) {
+        let form_pid = self.provider.form.as_ref().map(|f| f.id.clone());
+        match super::jobs::route(&origin, kind, form_pid.as_deref()) {
+            super::jobs::JobRoute::Chat => {
+                // Rute Chat hanya mungkin dari origin Chat; pid targetnya
+                // dibawa origin itu sejak pekerjaan dimulai.
+                if let super::jobs::JobOrigin::Chat { pid } = origin {
+                    self.finish_chat_model_job(pid, result);
+                }
             }
-            (super::jobs::JobKind::Models, Ok(super::jobs::JobDone::Models(models))) => {
-                // Model yang sudah dipilih tidak dibuang: daftar server hanya
-                // menambah pilihan.
-                form.available = models;
-                form.test_result = Some(
-                    tr(
-                        lang,
-                        "Daftar model diperbarui dari server.",
-                        "Model list refreshed from server.",
-                        "モデル一覧をサーバーから更新しました。",
-                    )
-                    .to_string(),
-                );
+            super::jobs::JobRoute::ProviderForm => {
+                let lang = self.lang;
+                let Some(form) = self.provider.form.as_mut() else {
+                    return;
+                };
+                match (kind, result) {
+                    (_, Err(e)) => form.test_result = Some(e),
+                    (super::jobs::JobKind::Test, Ok(super::jobs::JobDone::Message(m))) => {
+                        form.test_result = Some(m)
+                    }
+                    (super::jobs::JobKind::Models, Ok(super::jobs::JobDone::Models(models))) => {
+                        // Model yang sudah dipilih tidak dibuang: daftar server hanya
+                        // menambah pilihan.
+                        form.available = models;
+                        form.test_result = Some(
+                            tr(
+                                lang,
+                                "Daftar model diperbarui dari server.",
+                                "Model list refreshed from server.",
+                                "モデル一覧をサーバーから更新しました。",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    (_, Ok(_)) => {}
+                }
             }
-            (_, Ok(_)) => {}
+            // Pekerjaan asal-form yang formnya sudah ditutup/diganti:
+            // hasilnya dibuang tanpa disimpan ke provider mana pun.
+            // Sengaja tidak ada pemberitahuan — pengguna sudah menutup
+            // form itu; yang penting hasil ini tidak pernah jatuh ke
+            // jalur chat (menyimpan model provider lain / memakan state
+            // chat), termasuk untuk pekerjaan Test.
+            super::jobs::JobRoute::Drop => {}
         }
     }
 
     /// Terapkan hasil pengambilan model yang dimulai dari header chat.
-    fn finish_chat_model_job(&mut self, result: Result<super::jobs::JobDone, String>) {
-        let Some(pid) = self.chat.models_pid.take() else {
-            return;
-        };
+    /// `pid` adalah provider target yang tertangkap di origin pekerjaan
+    /// saat dimulai — bukan provider aktif saat ini.
+    fn finish_chat_model_job(&mut self, pid: String, result: Result<super::jobs::JobDone, String>) {
         match result {
             Ok(super::jobs::JobDone::Models(models)) => {
                 if let Err(e) = arka_core::provider::save_models(&pid, &models) {
@@ -2988,6 +3015,189 @@ mod tests {
         s.select_default_provider();
 
         assert_eq!(s.chat.provider_id, "def");
+    }
+
+    // ── T4c: rute hasil pekerjaan jaringan ditentukan origin tertangkap ──
+
+    fn form_provider_terbuka(id: &str) -> ProviderForm {
+        ProviderForm {
+            id: id.to_string(),
+            available: vec!["model-lama".to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn origin_chat(pid: &str) -> super::super::jobs::JobOrigin {
+        super::super::jobs::JobOrigin::Chat {
+            pid: pid.to_string(),
+        }
+    }
+
+    fn origin_form(pid: &str) -> super::super::jobs::JobOrigin {
+        super::super::jobs::JobOrigin::ProviderForm {
+            pid: pid.to_string(),
+        }
+    }
+
+    /// I-4/M10: pekerjaan asal-chat selesai saat form provider lain
+    /// terbuka → tetap jalur chat (pemberitahuan khas jalur chat untuk
+    /// hasil gagal), form tidak disentuh sama sekali.
+    #[test]
+    fn job_chat_gagal_tetap_jalur_chat_saat_form_terbuka() {
+        use super::super::jobs::JobKind;
+        let mut s = state_untuk_provider();
+        s.provider.form = Some(form_provider_terbuka("r"));
+        s.chat.provider_id = "p".to_string();
+        s.chat.model = String::new();
+
+        s.finish_provider_job(
+            origin_chat("p"),
+            JobKind::Models,
+            Err("server menolak".to_string()),
+        );
+
+        let notice = s.notice.clone().expect("jalur chat harus memberitahu");
+        assert!(notice.contains("server menolak"), "{notice}");
+        assert!(
+            notice.contains("ketik nama model secara manual"),
+            "{notice}"
+        );
+        let form = s.provider.form.as_ref().expect("form tetap terbuka");
+        assert_eq!(form.available, vec!["model-lama".to_string()]);
+        assert_eq!(form.test_result, None);
+        assert_eq!(s.chat.model, "");
+    }
+
+    /// I-4: pekerjaan Models asal-form selesai setelah form ditutup →
+    /// dibuang, TIDAK disimpan lewat jalur chat. Jalur chat akan
+    /// memanggil save_models (gagal tanpa DB di binary test) dan
+    /// memberitahu; notice kosong membuktikan jalur itu tidak diambil.
+    #[test]
+    fn job_form_models_tanpa_form_tidak_jatuh_ke_jalur_chat() {
+        use super::super::jobs::{JobDone, JobKind};
+        let mut s = state_untuk_provider();
+        s.provider.form = None;
+        s.chat.provider_id = "p".to_string();
+        s.chat.model = String::new();
+
+        s.finish_provider_job(
+            origin_form("r"),
+            JobKind::Models,
+            Ok(JobDone::Models(vec!["model-r".to_string()])),
+        );
+
+        assert_eq!(s.notice, None);
+        assert_eq!(s.chat.model, "");
+        assert_eq!(s.chat.provider_id, "p");
+    }
+
+    /// I-4: pekerjaan Test asal-form selesai setelah form ditutup →
+    /// penanganan form saja (dibuang). Jalur chat akan memberitahu
+    /// kegagalan dengan petunjuk ketik manual; tidak ada pemberitahuan
+    /// dan state chat utuh membuktikan ia tidak dikonsumsi jalur chat.
+    #[test]
+    fn job_form_test_setelah_form_tutup_tidak_menyentuh_chat() {
+        use super::super::jobs::JobKind;
+        let mut s = state_untuk_provider();
+        s.provider.form = None;
+        s.chat.provider_id = "p".to_string();
+        s.chat.model = "model-p".to_string();
+
+        s.finish_provider_job(
+            origin_form("r"),
+            JobKind::Test,
+            Err("jaringan gagal".to_string()),
+        );
+
+        assert_eq!(s.notice, None);
+        assert_eq!(s.chat.provider_id, "p");
+        assert_eq!(s.chat.model, "model-p");
+    }
+
+    /// Jalur form normal tetap bekerja: Models asal-form mengisi form
+    /// yang sama (available + test_result), state chat tidak berubah.
+    #[test]
+    fn job_form_models_mengisi_form_yang_sama() {
+        use super::super::jobs::{JobDone, JobKind};
+        let mut s = state_untuk_provider();
+        s.provider.form = Some(form_provider_terbuka("r"));
+        s.chat.provider_id = "p".to_string();
+        s.chat.model = "model-p".to_string();
+
+        s.finish_provider_job(
+            origin_form("r"),
+            JobKind::Models,
+            Ok(JobDone::Models(vec!["baru-1".to_string()])),
+        );
+
+        let form = s.provider.form.as_ref().expect("form tetap terbuka");
+        assert_eq!(form.available, vec!["baru-1".to_string()]);
+        assert!(form.test_result.is_some());
+        assert_eq!(s.notice, None);
+        assert_eq!(s.chat.model, "model-p");
+    }
+
+    /// Hasil untuk form yang sudah ditutup tidak boleh mendarat di form
+    /// provider lain yang dibuka sesudahnya.
+    #[test]
+    fn job_form_models_form_provider_lain_dibuang() {
+        use super::super::jobs::{JobDone, JobKind};
+        let mut s = state_untuk_provider();
+        s.provider.form = Some(form_provider_terbuka("p"));
+
+        s.finish_provider_job(
+            origin_form("r"),
+            JobKind::Models,
+            Ok(JobDone::Models(vec!["model-r".to_string()])),
+        );
+
+        let form = s.provider.form.as_ref().expect("form tetap terbuka");
+        assert_eq!(form.available, vec!["model-lama".to_string()]);
+        assert_eq!(form.test_result, None);
+        assert_eq!(s.notice, None);
+    }
+
+    /// Jalur chat dengan hasil Models: tanpa DB (`db::init` tidak pernah
+    /// dipanggil di binary test) `save_models` ke pid tertangkap gagal
+    /// dan kegagalan itu diberitahukan — form tak disentuh, model tidak
+    /// dipilihkan otomatis. Termasuk pid provider yang sudah dihapus:
+    /// tetap gagal-memberitahu ke pid itu, tidak menyimpan/memilih ke
+    /// provider aktif lain, tidak panic. (Jalur sukses save_models +
+    /// auto-select tidak bisa diasertakan tanpa DB; batas ini disengaja.)
+    #[test]
+    fn job_chat_models_gagal_simpan_ke_pid_tertangkap() {
+        use super::super::jobs::{JobDone, JobKind};
+        let mut s = state_untuk_provider();
+        s.provider.form = Some(form_provider_terbuka("r"));
+        s.chat.provider_id = "p".to_string();
+        s.chat.model = String::new();
+
+        s.finish_provider_job(
+            origin_chat("p"),
+            JobKind::Models,
+            Ok(JobDone::Models(vec!["m1".to_string()])),
+        );
+
+        assert!(s.notice.is_some(), "kegagalan simpan harus diberitahukan");
+        let form = s.provider.form.as_ref().expect("form tetap terbuka");
+        assert_eq!(form.available, vec!["model-lama".to_string()]);
+        assert_eq!(
+            s.chat.model, "",
+            "auto-select hanya setelah simpan berhasil"
+        );
+
+        // Provider tertangkap sudah dihapus selagi pekerjaan berjalan.
+        let mut s2 = state_untuk_provider();
+        s2.chat.provider_id = "provider-lain".to_string();
+        s2.chat.model = String::new();
+        s2.finish_provider_job(
+            origin_chat("pid-terhapus"),
+            JobKind::Models,
+            Ok(JobDone::Models(vec!["m1".to_string()])),
+        );
+        assert!(s2.notice.is_some());
+        assert_eq!(s2.chat.model, "");
+        assert_eq!(s2.chat.provider_id, "provider-lain");
     }
 
     fn kartu_form(session: &str, form_id: &str, typed: &str) -> OcFormCard {

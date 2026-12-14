@@ -73,7 +73,8 @@ fn job_running(job: &Option<NetJob>) -> bool {
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
-    // Hasil tes koneksi / daftar model dari thread latar masuk ke form.
+    // Hasil pekerjaan jaringan dari thread latar diterapkan menurut
+    // origin yang tertangkap saat pekerjaan dimulai (chat / form).
     state.poll_provider_job();
     state.oc_refresh(ui.ctx(), false);
 
