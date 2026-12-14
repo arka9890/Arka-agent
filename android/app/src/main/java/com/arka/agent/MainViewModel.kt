@@ -255,6 +255,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var ocInterrupt = false
 
+    /**
+     * Tab Chat memakai backend OpenCode lokal (bukan loop Arka) bila true.
+     * Disimpan di settings supaya pilihan bertahan antar start.
+     */
+    private val _chatViaOpenCode = MutableStateFlow(false)
+    val chatViaOpenCode: StateFlow<Boolean> = _chatViaOpenCode.asStateFlow()
+
+    fun setChatViaOpenCode(on: Boolean) {
+        _chatViaOpenCode.value = on
+        updateSetting("chat_via_opencode", on.toString())
+        if (on) {
+            refreshOpenCode()
+            refreshOpenCodeSessions()
+        }
+    }
+
     /** Klien VNC dimiliki ViewModel supaya tidak putus saat tab berganti. */
     private var vncClient: VncClient? = null
 
@@ -301,6 +317,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // Dimuat berurutan (bukan lewat refreshXxx yang melempar coroutine
             // baru) supaya state di bawah sudah terisi saat dipakai.
             _settings.value = runCatching { repo.settings() }.getOrDefault(emptyMap())
+            _chatViaOpenCode.value = _settings.value["chat_via_opencode"] == "true"
+            if (_chatViaOpenCode.value) refreshOpenCodeSessions()
             _providers.value = runCatching { repo.providers() }.getOrDefault(emptyList())
             _providerStats.value = runCatching { repo.providerStats() }.getOrDefault(emptyList())
             _sessions.value = runCatching { repo.sessions() }.getOrDefault(emptyList())

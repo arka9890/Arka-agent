@@ -110,14 +110,8 @@ fun SettingsScreen(vm: MainViewModel) {
     var ocPrompt by remember { mutableStateOf("") }
     var ocReply by remember { mutableStateOf("") }
     var ocAsking by remember { mutableStateOf(false) }
-    var showOcChat by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { vm.refreshOpenCode() }
-
-    if (showOcChat) {
-        OpenCodeChatScreen(vm, onClose = { showOcChat = false })
-        return
-    }
 
     // Statistik dimuat ulang berkala supaya angka selalu real-time, bukan
     // hanya sekali saat layar dibuka. Loop berhenti otomatis begitu
@@ -555,12 +549,6 @@ fun SettingsScreen(vm: MainViewModel) {
                     TextButton(onClick = { vm.refreshOpenCode() }, enabled = !ocBusy) {
                         Text(tr("Segarkan", "Refresh", "更新"))
                     }
-                }
-                TextButton(
-                    onClick = { showOcChat = true },
-                    enabled = st?.healthy == true,
-                ) {
-                    Text(tr("Buka chat OpenCode", "Open OpenCode chat", "OpenCode チャットを開く"))
                 }
                 val tail = st?.logTail.orEmpty()
                 if (tail.isNotBlank()) {

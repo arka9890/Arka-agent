@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -212,8 +213,38 @@ fun OpenCodeChatScreen(vm: MainViewModel, onClose: () -> Unit) {
     }
 }
 
+/** Daftar pesan OpenCode untuk disematkan di tab Chat utama Arka. */
 @Composable
-private fun OpenCodeBubble(item: OpenCodeChatItem) {
+fun OpenCodeMessageList(
+    messages: List<OpenCodeChatItem>,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(Space.md),
+        verticalArrangement = Arrangement.spacedBy(Space.sm),
+    ) {
+        if (messages.isEmpty()) {
+            item {
+                Text(
+                    tr(
+                        "Kirim pesan untuk memulai sesi OpenCode.",
+                        "Send a message to start an OpenCode session.",
+                        "OpenCode セッションを開始するにはメッセージを送信してください。",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = clay.muted,
+                )
+            }
+        }
+        items(messages, key = { it.id }) { item ->
+            OpenCodeBubble(item)
+        }
+    }
+}
+
+@Composable
+fun OpenCodeBubble(item: OpenCodeChatItem) {
     val isUser = item.kind == "user"
     Box(
         modifier = Modifier.fillMaxWidth(),

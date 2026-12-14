@@ -109,6 +109,14 @@ fun ChatScreen(vm: MainViewModel) {
     val approval by vm.approval.collectAsState()
     val questions by vm.questions.collectAsState()
     val skills by vm.skills.collectAsState()
+    // Backend OpenCode lokal: layar Chat yang sama, sumbernya engine.
+    val viaOpenCode by vm.chatViaOpenCode.collectAsState()
+    val ocMessages by vm.ocMessages.collectAsState()
+    val ocBusy by vm.ocBusy.collectAsState()
+    val ocPendingPermission by vm.ocPendingPermission.collectAsState()
+    val ocSessions by vm.ocSessions.collectAsState()
+    val ocSessionId by vm.ocSessionId.collectAsState()
+    val ocStatus by vm.opencodeStatus.collectAsState()
 
     var drawer by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
@@ -179,9 +187,18 @@ fun ChatScreen(vm: MainViewModel) {
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             ChatTopBar(
-                title = current?.title ?: "Arka Agent",
-                model = current?.model,
-                hasSession = current != null,
+                title = if (viaOpenCode) {
+                    ocSessions.firstOrNull { it.id == ocSessionId }?.title?.takeIf { it.isNotBlank() }
+                        ?: "OpenCode"
+                } else {
+                    current?.title ?: "Arka Agent"
+                },
+                model = if (viaOpenCode) "OpenCode" else current?.model,
+                hasSession = viaOpenCode || current != null,
+                viaOpenCode = viaOpenCode,
+                engineInstalled = ocStatus?.installed == true,
+                engineHealthy = ocStatus?.healthy == true,
+                onSelectBackend = { vm.setChatViaOpenCode(it) },
                 showModelMenu = showModelMenu,
                 models = filteredModels,
                 modelQuery = modelQuery,
@@ -211,7 +228,7 @@ fun ChatScreen(vm: MainViewModel) {
                 onManualModel = { modelInput = "" },
             )
 
-            if (current == null) {
+            if (!viaOpenCode && current == null) {
                 EmptyChat(onStart = { newSessionPicker = true })
             } else {
                 // Box dengan weight: tinggi daftar pesan dibatasi sisa ruang
@@ -224,6 +241,12 @@ fun ChatScreen(vm: MainViewModel) {
                         .weight(1f)
                         .fillMaxWidth(),
                 ) {
+                    if (viaOpenCode) {
+                        OpenCodeMessageList(
+                            messages = ocMessages,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
                     MessageList(
                         sessionId = currentId,
                         messages = messages,
@@ -275,27 +298,82 @@ fun ChatScreen(vm: MainViewModel) {
                         onJumpConsumed = { jumpRequest = null },
                         modifier = Modifier.fillMaxSize(),
                     )
+                    }
+                }
+                if (viaOpenCode) {
+                    ocPendingPermission?.let { perm ->
+                        ClayCard(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Space.md),
+                        ) {
+                            Text(
+                                tr("Izin diminta OpenCode", "OpenCode is asking for permission", "OpenCode が権限を求めています"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = clay.accent,
+                            )
+                            Text(
+                                perm.summary,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                ),
+                                color = clay.onSurface,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                                TextButton(onClick = { vm.replyOpenCodePermission("reject") }) {
+                                    Text(tr("Tolak", "Reject", "拒否"))
+                                }
+                                TextButton(onClick = { vm.replyOpenCodePermission("once") }) {
+                                    Text(tr("Izinkan sekali", "Allow once", "1回だけ許可"))
+                                }
+                                TextButton(onClick = { vm.replyOpenCodePermission("always") }) {
+                                    Text(tr("Selalu izinkan", "Always allow", "常に許可"))
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        tr(
+                            "Mode OpenCode: lampiran & reply belum didukung; server harus sehat (Setelan → OpenCode).",
+                            "OpenCode mode: attachments & replies are not supported here yet; the server must be healthy (Settings → OpenCode).",
+                            "OpenCode モード: 添付と返信は未対応です。サーバーを正常にしてください（設定 → OpenCode）。",
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = clay.muted,
+                        modifier = Modifier.padding(horizontal = Space.md),
+                    )
                 }
                 InputBar(
                     input = input,
-                    skills = skills,
-                    attachments = attachments,
-                    busy = busy,
-                    replyPreview = replyPreview,
+                    skills = if (viaOpenCode) emptyList() else skills,
+                    attachments = if (viaOpenCode) emptyList() else attachments,
+                    busy = if (viaOpenCode) ocBusy else busy,
+                    replyPreview = if (viaOpenCode) null else replyPreview,
                     onInputChange = { input = it },
-                    onAttach = { attachLauncher.launch(arrayOf("*/*")) },
-                    onRemoveAttachment = { ref -> attachments = attachments - ref },
+                    onAttach = {
+                        if (!viaOpenCode) attachLauncher.launch(arrayOf("*/*"))
+                    },
+                    onRemoveAttachment = { ref ->
+                        if (!viaOpenCode) attachments = attachments - ref
+                    },
                     onSend = {
                         val text = input
-                        val files = attachments
-                        val replyId = replyingTo?.id
-                        vm.send(text, files, replyId)
-                        input = ""
-                        attachments = emptyList()
-                        replyingTo = null
-                        replyPreview = null
+                        if (viaOpenCode) {
+                            if (text.isNotBlank()) vm.sendOpenCodeChat(text)
+                            input = ""
+                        } else {
+                            val files = attachments
+                            val replyId = replyingTo?.id
+                            vm.send(text, files, replyId)
+                            input = ""
+                            attachments = emptyList()
+                            replyingTo = null
+                            replyPreview = null
+                        }
                     },
-                    onStop = { vm.stopChat() },
+                    onStop = {
+                        if (viaOpenCode) vm.interruptOpenCode() else vm.stopChat()
+                    },
                     onCancelReply = {
                         replyingTo = null
                         replyPreview = null
@@ -304,7 +382,70 @@ fun ChatScreen(vm: MainViewModel) {
             }
         }
 
-        if (drawer) {
+        if (drawer && viaOpenCode) {
+            Box(Modifier.fillMaxSize()) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .clickable(onClick = { drawer = false }),
+                )
+                ClayCard(
+                    Modifier
+                        .widthIn(max = 320.dp)
+                        .fillMaxHeight()
+                        .padding(Space.sm),
+                    shape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp),
+                    contentPadding = Space.md,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            tr("Sesi OpenCode", "OpenCode sessions", "OpenCode セッション"),
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = {
+                            vm.newOpenCodeSession()
+                            drawer = false
+                        }) {
+                            Icon(Icons.Outlined.Add, tr("Sesi baru", "New session", "新しいセッション"), tint = clay.accent)
+                        }
+                    }
+                    if (ocSessions.isEmpty()) {
+                        Text(
+                            tr(
+                                "Belum ada sesi. Kirim pesan untuk membuat sesi pertama.",
+                                "No sessions yet. Send a message to create the first one.",
+                                "セッションはまだありません。メッセージを送信して作成します。",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = clay.muted,
+                        )
+                    }
+                    ocSessions.forEach { sess ->
+                        TextButton(onClick = {
+                            vm.selectOpenCodeSession(sess.id)
+                            drawer = false
+                        }) {
+                            Text(
+                                sess.title.ifBlank { sess.id.take(8) },
+                                color = if (sess.id == ocSessionId) clay.accent else clay.onSurface,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Text(
+                        tr(
+                            "Rename/hapus sesi OpenCode belum tersedia di sini.",
+                            "Renaming/deleting OpenCode sessions is not available here yet.",
+                            "OpenCode セッションの名前変更/削除はまだ利用できません。",
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = clay.muted,
+                    )
+                }
+            }
+        } else if (drawer) {
             SessionDrawer(
                 sessions = sessions,
                 currentId = currentId,
@@ -415,6 +556,10 @@ private fun ChatTopBar(
     onToggleModels: () -> Unit,
     onSelectModel: (String) -> Unit,
     onManualModel: () -> Unit,
+    viaOpenCode: Boolean = false,
+    engineInstalled: Boolean = false,
+    engineHealthy: Boolean = false,
+    onSelectBackend: (Boolean) -> Unit = {},
 ) {
     Row(
         Modifier
@@ -471,6 +616,48 @@ private fun ChatTopBar(
                             .heightIn(max = 320.dp)
                             .verticalScroll(rememberScrollState()),
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (!viaOpenCode) "✓ Arka (bawaan)" else "Arka (bawaan)")
+                            },
+                            onClick = {
+                                onSelectBackend(false)
+                                onToggleModels()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (viaOpenCode) "✓ OpenCode (lokal)" else "OpenCode (lokal)")
+                            },
+                            onClick = {
+                                onSelectBackend(true)
+                                onToggleModels()
+                            },
+                        )
+                        if (viaOpenCode) {
+                            Text(
+                                when {
+                                    !engineInstalled -> tr(
+                                        "Engine belum terpasang — pasang di Setelan → OpenCode (engine).",
+                                        "Engine is not installed yet — install it in Settings → OpenCode (engine).",
+                                        "エンジンが未インストールです。設定 → OpenCode（エンジン）でインストールしてください。",
+                                    )
+                                    engineHealthy -> tr(
+                                        "Server engine berjalan. Model mengikuti konfigurasi server OpenCode.",
+                                        "Engine server is running. The model follows the OpenCode server configuration.",
+                                        "エンジンサーバーが実行中です。モデルは OpenCode サーバーの設定に従います。",
+                                    )
+                                    else -> tr(
+                                        "Server mati — nyalakan di Setelan → OpenCode (engine).",
+                                        "Server is stopped — start it in Settings → OpenCode (engine).",
+                                        "サーバーが停止しています。設定 → OpenCode（エンジン）で起動してください。",
+                                    )
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = clay.muted,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                            )
+                        } else {
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -539,6 +726,7 @@ private fun ChatTopBar(
                             },
                             onClick = { onManualModel() },
                         )
+                        }
                     }
                 }
             }
