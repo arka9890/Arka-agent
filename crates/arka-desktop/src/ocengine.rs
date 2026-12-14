@@ -36,6 +36,28 @@ pub const LOCAL_PROVIDER_ID: &str = "__opencode_local__";
 pub const PORT: u16 = 4096;
 const HOST: &str = "127.0.0.1";
 
+/// Batas total `capture()` (`opencode --version`).
+///
+/// `--version` pada binary sehat selesai jauh di bawah 1 detik, tetapi
+/// pemindaian pertama Defender/antivirus terhadap `.exe` yang baru
+/// diekstrak bisa memakan beberapa detik. 20 detik memberi ruang lega
+/// untuk kasus itu sambil tetap menjamin thread Status/Latest/Install
+/// tidak menggantung selamanya pada binary rusak yang hang.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Batas total `kill_port_owner()` (spawn PowerShell, query TCP, stop).
+/// PowerShell dingin + penyimpanan profil bisa memakan detik-detik
+/// pertama; 20 detik tetap jauh lebih longgar dari itu, dan terutama
+/// menjamin pemegang `START_LOCK` tidak pernah menunggu tanpa batas.
+const KILL_PORT_OWNER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Grace menunggu proses mati setelah `kill()` (sesudah itu menyerah;
+/// Job ditutup lewat drop `Proc` tetap mematikan pohon yang terikat).
+/// Setelah job-terminate/taskkill, exit normalnya jauh di bawah 1
+/// detik, jadi 5 detik sudah longgar — dan berbatas, itulah intinya.
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_WAIT_POLL: Duration = Duration::from_millis(50);
+
 const PKG_X64: &str = "@opencode/cli-windows-x64";
 const PKG_X64_BASELINE: &str = "@opencode/cli-windows-x64-baseline";
 const PKG_ARM64: &str = "@opencode/cli-windows-arm64";
@@ -230,16 +252,111 @@ fn extract_binary(archive: &Path, target: &Path) -> Result<(), String> {
     Err("Arsip engine tidak berisi berkas `opencode.exe`".to_string())
 }
 
+/// Poll `probe` tiap `poll` sampai mengembalikan `true` atau `timeout`
+/// habis. Mengembalikan `false` bila tenggat tercapai lebih dulu.
+/// Logika murni (tanpa proses) supaya bisa diuji tanpa spawn apa pun.
+fn poll_until<F: FnMut() -> bool>(timeout: Duration, poll: Duration, mut probe: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if probe() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll.min(deadline - now));
+    }
+}
+
+/// Tunggu proses keluar sampai `timeout`, tidak lebih. `Ok(None)` =
+/// masih hidup saat tenggat habis (pemanggil memutuskan: kill lagi
+/// atau menyerah). Tidak pernah menunggu tanpa batas dan tidak panic.
+fn wait_bounded(
+    proc: &mut sys::Proc,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    poll_until(timeout, CHILD_WAIT_POLL, || {
+        matches!(proc.try_wait(), Ok(Some(_)))
+    });
+    proc.try_wait()
+}
+
+/// Keterikatan Job child yang **dimiliki proses ini**, bila ada yang
+/// masih hidup. `None` = tidak ada child milik kita (server diadopsi
+/// dari sesi sebelumnya, atau sedang tidak jalan).
+fn owned_child_attached() -> Option<bool> {
+    let Ok(mut guard) = child_slot().lock() else {
+        return None;
+    };
+    let Some(proc) = guard.as_mut() else {
+        return None;
+    };
+    match proc.try_wait() {
+        Ok(Some(_)) => {
+            *guard = None;
+            None
+        }
+        // Ok(None) = masih hidup; Err pun diperlakukan sama: laporkan
+        // apa adanya, jangan menyembunyikan kegagalan penempelan.
+        _ => Some(proc.attached),
+    }
+}
+
+/// Nilai `job_attached` untuk [`Status`]: tanpa child yang dimiliki
+/// (server adopsi / tidak jalan) tidak ada yang bisa bocor dari milik
+/// kita, jadi dianggap `true` — peringatan hanya untuk child sendiri
+/// yang hidup tapi tidak terikat Job.
+fn job_attached_status(owned: Option<bool>) -> bool {
+    owned.unwrap_or(true)
+}
+
 /// Jalankan proses pendek dan tangkap outputnya (untuk `--version`).
+///
+/// Kedua pipe dibaca **paralel** lewat [`crate::pump::collect`] (pola
+/// yang sama dengan jalur pwsh) dengan batas total [`CAPTURE_TIMEOUT`]:
+/// pembacaan sekuensial lama bisa deadlock di pipe-buffer dan hang
+/// selamanya bila child mengunci pipe. Saat timeout, child dimatikan
+/// (oleh collect, sekali) dan fungsi mengembalikan `Err` — kontrak
+/// pemanggilnya (`version()`) memang memperlakukan kegagalan capture
+/// sebagai "versi tidak diketahui".
 fn capture(program: &Path, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
     let mut proc = sys::spawn_env(program, args, cwd, &[], None)?;
     let pipes = proc.take_pipes();
-    let mut text = String::new();
-    for mut pipe in pipes {
-        let _ = pipe.read_to_string(&mut text);
+    let never_cancelled = AtomicBool::new(false);
+    let mut limits = crate::pump::Limits::default();
+    limits.timeout = Some(CAPTURE_TIMEOUT);
+    let collected = crate::pump::collect(
+        pipes,
+        &never_cancelled,
+        limits,
+        &mut |_| {},
+        &mut || proc.kill(),
+    );
+    if collected.timed_out {
+        let _ = wait_bounded(&mut proc, CHILD_WAIT_TIMEOUT);
+        return Err(format!(
+            "{} tidak selesai dalam {} detik (dimatikan)",
+            program.display(),
+            CAPTURE_TIMEOUT.as_secs()
+        ));
     }
-    let status = proc.wait()?;
-    Ok((status.code().unwrap_or(-1), text))
+    // Pipe sudah EOF; proses normalnya segera keluar. Tetap berbatas:
+    // proses yang menutup pipe tapi tidak mau mati tidak boleh
+    // menggantung pemanggil.
+    let status = match wait_bounded(&mut proc, CHILD_WAIT_TIMEOUT)? {
+        Some(s) => s,
+        None => {
+            proc.kill();
+            let _ = wait_bounded(&mut proc, CHILD_WAIT_TIMEOUT);
+            return Err(format!(
+                "{} tidak keluar dalam {} detik setelah output selesai (dimatikan)",
+                program.display(),
+                CHILD_WAIT_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    Ok((status.code().unwrap_or(-1), collected.output))
 }
 
 /// Versi dari output `opencode --version` ("opencode v2.5.1" / "2.5.1").
@@ -541,12 +658,19 @@ fn set_current_port(port: u16) {
     let _ = settings::set("opencode_port", &port.to_string());
 }
 
-/// Bunuh child yang tersimpan (kalau ada). Job Object ikut menutup pohonnya.
+/// Bunuh child yang tersimpan (kalau ada). Job Object ikut menutup
+/// pohonnya; child yang tidak terikat Job dimatikan pohonnya lewat
+/// `taskkill /T` di [`sys::Proc::kill`].
+///
+/// Penungguannya **berbatas** ([`CHILD_WAIT_TIMEOUT`]): dulu `wait()`
+/// tanpa batas di sini bisa menggantung pemegang `START_LOCK`
+/// selamanya. Setelah tenggat, fungsi menyerah diam-diam (drop `Proc`
+/// menutup handle Job bila ada) — tidak pernah panic, tidak pernah hang.
 fn stop_child_silent() {
     let taken = child_slot().lock().map(|mut g| g.take()).unwrap_or_default();
     if let Some(mut proc) = taken {
         proc.kill();
-        let _ = proc.wait();
+        let _ = wait_bounded(&mut proc, CHILD_WAIT_TIMEOUT);
     }
 }
 
@@ -944,7 +1068,10 @@ fn start_inner(desired_ws: &str) -> Result<String, String> {
             // bind karena port sudah dipakai proses lain, child keluar dan
             // running() false — server asing di port itu tidak boleh
             // diklaim sebagai server kita di workspace tujuan.
-            if running() && healthy_on(port) {
+            // running() dicek **setelah** healthy_on lolos (bukan
+            // sebelumnya) supaya klaim sukses tidak dibuat atas child
+            // yang keburu keluar di antara dua pemeriksaan itu.
+            if healthy_on(port) && running() {
                 set_current_port(port);
                 set_launched_workspace(desired_ws);
                 return Ok(format!(
@@ -986,13 +1113,49 @@ fn kill_port_owner(port: u16) -> Result<(), String> {
         script,
     ];
     let mut proc = sys::spawn_env(Path::new("powershell.exe"), &args, &data, &[], None)?;
-    let mut pipes = proc.take_pipes();
-    for pipe in pipes.drain(..) {
-        let mut p = pipe;
-        let mut sink = String::new();
-        let _ = p.read_to_string(&mut sink);
+    let pipes = proc.take_pipes();
+    // Kedua pipe dibaca paralel dengan batas total — pola yang sama
+    // dengan capture(). Dulu pembacaan sekuensial + wait() tanpa batas
+    // di sini bisa hang di dalam start_inner sambil memegang
+    // START_LOCK, membekukan semua start berikutnya selamanya.
+    let never_cancelled = AtomicBool::new(false);
+    let mut limits = crate::pump::Limits::default();
+    limits.timeout = Some(KILL_PORT_OWNER_TIMEOUT);
+    let collected = crate::pump::collect(
+        pipes,
+        &never_cancelled,
+        limits,
+        &mut |_| {},
+        &mut || proc.kill(),
+    );
+    if collected.timed_out {
+        let _ = wait_bounded(&mut proc, CHILD_WAIT_TIMEOUT);
+        return Err(format!(
+            "PowerShell untuk mematikan server yatim di port {port} melewati batas {} detik",
+            KILL_PORT_OWNER_TIMEOUT.as_secs()
+        ));
     }
-    let _ = proc.wait();
+    // Kegagalan kini dilaporkan sebagai Err (dulu selalu Ok apa pun
+    // hasil PowerShell). Pemanggilnya (stop(), dan start_inner lewat
+    // stop()) sudah menangani Err — ini tidak mengubah kontraknya,
+    // hanya berhenti berbohong soal keberhasilan.
+    let status = match wait_bounded(&mut proc, CHILD_WAIT_TIMEOUT)? {
+        Some(s) => s,
+        None => {
+            proc.kill();
+            return Err(format!(
+                "PowerShell untuk mematikan server yatim di port {port} tidak selesai dalam {} detik",
+                CHILD_WAIT_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    if !status.success() {
+        let snippet: String = collected.output.trim().chars().take(500).collect();
+        return Err(format!(
+            "PowerShell gagal mematikan server yatim di port {port} (exit {:?}): {snippet}",
+            status.code()
+        ));
+    }
     Ok(())
 }
 
@@ -1041,6 +1204,13 @@ pub struct Status {
     pub installed: bool,
     pub running: bool,
     pub healthy: bool,
+    /// Apakah child serve milik proses ini terikat Job Object.
+    /// `false` hanya bila kita punya child yang hidup tapi pembuatan
+    /// job/penempelannya gagal — UI menampilkan peringatan untuk itu
+    /// karena turunan proses bisa bertahan setelah Arka ditutup
+    /// (stop tetap memakai tree-kill). Tanpa child milik kita
+    /// (server adopsi / mati) nilainya `true`: tidak ada yang bocor.
+    pub job_attached: bool,
     pub version: Option<String>,
     pub port: u16,
     pub workspace: String,
@@ -1054,6 +1224,7 @@ pub fn status() -> Status {
         installed: is_installed(),
         running: run,
         healthy,
+        job_attached: job_attached_status(owned_child_attached()),
         version: stored_version().or_else(version),
         port: current_port(),
         workspace: launched_workspace(),
@@ -2276,6 +2447,55 @@ mod tests {
         assert!(!is_opencode_info_payload(
             r#"{"version":"2.5.1","pid":1234,"urls":["http://127.0.0.1:4096"],"paths":{"home":"/tmp"}}"#
         ));
+    }
+
+    #[test]
+    fn job_attached_status_default_true_tanpa_child() {
+        // Tanpa child milik kita (adopsi/mati): tidak ada peringatan.
+        assert!(job_attached_status(None));
+        assert!(job_attached_status(Some(true)));
+        // Child hidup tapi tidak terikat Job: harus terlihat false.
+        assert!(!job_attached_status(Some(false)));
+    }
+
+    #[test]
+    fn poll_until_berhenti_saat_probe_benar() {
+        let mut calls = 0;
+        let ok = poll_until(Duration::from_secs(5), Duration::from_millis(1), || {
+            calls += 1;
+            calls >= 3
+        });
+        assert!(ok);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn poll_until_berhenti_saat_timeout() {
+        let started = Instant::now();
+        let ok = poll_until(
+            Duration::from_millis(60),
+            Duration::from_millis(10),
+            || false,
+        );
+        assert!(!ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "poll_until harus berhenti di tenggatnya sendiri"
+        );
+    }
+
+    #[test]
+    fn batas_proses_selalu_terbatas_dan_masuk_akal() {
+        // Pengaman regresi: tidak ada batas proses yang boleh tak
+        // terbatas atau menyempit jadi tak berguna.
+        for budget in [CAPTURE_TIMEOUT, KILL_PORT_OWNER_TIMEOUT] {
+            assert!(
+                budget.as_secs() >= 10 && budget.as_secs() <= 60,
+                "budget proses di luar rentang wajar: {budget:?}"
+            );
+        }
+        assert!(CHILD_WAIT_TIMEOUT.as_secs() >= 1 && CHILD_WAIT_TIMEOUT.as_secs() <= 30);
+        assert!(CHILD_WAIT_POLL < CHILD_WAIT_TIMEOUT);
     }
 
     #[test]

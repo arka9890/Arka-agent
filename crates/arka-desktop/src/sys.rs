@@ -26,6 +26,7 @@ mod imp {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -88,6 +89,66 @@ mod imp {
         }
     }
 
+    /// Batas menunggu `taskkill` selesai. `taskkill /T /F` biasanya selesai
+    /// jauh di bawah 1 detik; batas ini hanya jaring pengaman supaya
+    /// `kill()` tidak pernah menggantung pemanggilnya (mis. pemegang
+    /// `START_LOCK` di ocengine).
+    const TREE_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+    const TREE_KILL_POLL: Duration = Duration::from_millis(50);
+
+    /// Argumen `taskkill` untuk mematikan pohon proses satu pid.
+    pub(super) fn taskkill_args(pid: u32) -> Vec<String> {
+        vec![
+            "/PID".to_string(),
+            pid.to_string(),
+            "/T".to_string(),
+            "/F".to_string(),
+        ]
+    }
+
+    /// Apakah jalur pohon-proses perlu dipakai: hanya bila proses tidak
+    /// terikat Job **dan** masih hidup (pid yang sudah mati bisa saja
+    /// sudah dipakai ulang proses lain; `taskkill /T` pada pid semacam
+    /// itu bisa mematikan pohon yang tidak bersalah).
+    pub(super) fn tree_kill_needed(attached: bool, already_exited: bool) -> bool {
+        !attached && !already_exited
+    }
+
+    /// Matikan seluruh pohon proses `pid` lewat `taskkill /T /F` dengan
+    /// batas waktu. Mengembalikan `true` bila taskkill selesai sukses.
+    /// Kegagalan apa pun (taskkill tidak ada, timeout, exit tak sukses)
+    /// menghasilkan `false` — pemanggil lalu jatuh ke `child.kill()`.
+    /// Tidak pernah panic dan tidak pernah menunggu tanpa batas.
+    fn tree_kill(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let mut child = match Command::new("taskkill")
+            .args(taskkill_args(pid))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let deadline = Instant::now() + TREE_KILL_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        return false;
+                    }
+                    std::thread::sleep(TREE_KILL_POLL);
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
     /// Proses yang sedang berjalan + job yang menaunginya.
     pub struct Proc {
         child: Child,
@@ -108,11 +169,32 @@ mod imp {
             pipes
         }
 
-        /// Matikan pohon proses: job dulu (anak-cucu), lalu child sebagai jaring
-        /// pengaman kalau job gagal dibuat.
+        /// Pid proses anak.
+        pub fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        /// Matikan pohon proses.
+        ///
+        /// Bila terikat Job (jalur normal): terminate job dulu (anak-cucu
+        /// ikut mati), lalu child sebagai jaring pengaman.
+        ///
+        /// Bila **tidak** terikat Job (pembuatan job atau penempelan
+        /// gagal — aturannya `child.kill()` saja menyisakan cucu yang
+        /// tetap hidup): bunuh seluruh pohon lewat `taskkill /T /F`
+        /// yang berbatas waktu, dan hanya bila itu gagal yang jatuh ke
+        /// `child.kill()`. Kegagalan di jalur mana pun tidak panic.
         pub fn kill(&mut self) {
-            if let Some(job) = &self.job {
-                job.terminate();
+            if self.attached {
+                if let Some(job) = &self.job {
+                    job.terminate();
+                }
+                let _ = self.child.kill();
+                return;
+            }
+            let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
+            if tree_kill_needed(self.attached, already_exited) && tree_kill(self.pid()) {
+                return;
             }
             let _ = self.child.kill();
         }
@@ -198,6 +280,9 @@ mod imp {
     }
 
     impl Proc {
+        pub fn pid(&self) -> u32 {
+            0
+        }
         pub fn take_pipes(&mut self) -> Vec<Box<dyn Read + Send>> {
             Vec::new()
         }
@@ -236,6 +321,32 @@ pub use imp::{spawn, spawn_env, Proc};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_args_menargetkan_pohon_pid() {
+        assert_eq!(
+            super::imp::taskkill_args(4242),
+            vec![
+                "/PID".to_string(),
+                "4242".to_string(),
+                "/T".to_string(),
+                "/F".to_string()
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tree_kill_hanya_bila_tidak_terikat_dan_masih_hidup() {
+        // Terikat Job: jalur job yang dipakai, bukan taskkill.
+        assert!(!super::imp::tree_kill_needed(true, false));
+        // Sudah keluar: pid bisa terpakai ulang — jangan taskkill.
+        assert!(!super::imp::tree_kill_needed(false, true));
+        assert!(!super::imp::tree_kill_needed(true, true));
+        // Tidak terikat dan masih hidup: inilah kasus tree-kill.
+        assert!(super::imp::tree_kill_needed(false, false));
+    }
 
     #[cfg(not(windows))]
     #[test]

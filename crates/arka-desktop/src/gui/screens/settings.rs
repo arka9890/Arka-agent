@@ -213,6 +213,24 @@ fn opencode_engine(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayC
         if !server_text.is_empty() {
             ui.label(RichText::new(server_text).size(fs(ui, 12.0)).color(colors.muted));
         }
+        // Child serve kita hidup tapi tidak terikat Job Object (C-2):
+        // tanpa peringatan ini kegagalan penempelan job tak terlihat,
+        // padahal proses turunannya bisa bertahan setelah Arka tutup.
+        // Stop tetap aman — pohonnya dimatikan lewat taskkill.
+        if let Some(s) = &st {
+            if s.running && !s.job_attached {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Peringatan: proses server tidak terikat Job Object; proses turunannya bisa bertahan setelah Arka ditutup. Mematikan server memakai taskkill pohon proses.",
+                        "Warning: the server process is not attached to a Job Object; its child processes may survive after Arka closes. Stopping uses a process-tree taskkill.",
+                        "警告: サーバープロセスが Job Object にアタッチされていません。子プロセスが Arka 終了後も残る可能性があります。停止時はプロセスツリーを taskkill で終了します。",
+                    ))
+                    .size(fs(ui, 12.0))
+                    .color(colors.danger),
+                );
+            }
+        }
         ui.label(
             RichText::new(tr(
                 lang,
