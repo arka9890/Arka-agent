@@ -1672,11 +1672,13 @@ impl AppState {
         self.active_session = Some(id.clone());
         self.chat.streaming.clear();
         self.chat.unread.remove(&id);
-        // Pandangan OpenCode mengikuti sesi yang dibuka; form sesi lain
-        // tetap antre, form sesi ini dipertahankan.
+        // Pandangan OpenCode mengikuti sesi yang dibuka, tapi kartu form
+        // SEMUA sesi tetap antre (termasuk teks jawaban yang sudah
+        // diketik): berpindah sesi tidak boleh membuang form sesi lain —
+        // sama seperti ApprovalCard/QuestionCard core yang memang
+        // dipertahankan lintas sesi.
         self.chat.oc_messages.clear();
         self.chat.oc_loaded_for = None;
-        self.chat.oc_forms.retain(|c| c.session == id);
         // Tab File mengikuti workspace sesi yang baru dibuka, bukan pilihan
         // manual dari sesi sebelumnya.
         self.files_ui.session_root = None;
@@ -1874,22 +1876,69 @@ impl AppState {
         out
     }
 
+    /// Bersihkan semua state runtime milik satu sesi yang sudah dihapus.
+    ///
+    /// Urutan penting: turn engine sesi dibatalkan DULUAN
+    /// (`chat.engine.cancel`) supaya waiter approval/pertanyaan di core
+    /// (yang polling flag cancel) dan turn OpenCode berhenti, BARU kartu
+    /// serta state per-sesi dibuang. Membuang kartu lebih dulu tanpa
+    /// cancel akan meninggalkan thread agent memblok menunggu jawaban
+    /// sampai timeout core.
+    ///
+    /// `cancel` sengaja tinggal di dalam helper (bukan di pemanggil)
+    /// supaya urutan cancel-sebelum-purge tidak bisa terlewat oleh
+    /// pemanggil mana pun; untuk sesi yang tidak sedang berjalan,
+    /// `cancel` tidak melakukan apa-apa. Hapus di database, mapping
+    /// sesi OpenCode (`ocengine::clear_mapped_session`, state global di
+    /// luar `AppState`), dan `refresh_sessions` tetap tugas
+    /// [`Self::delete_session`] — helper ini hanya menyentuh state
+    /// `AppState`/`ChatState` supaya bisa diuji tanpa database.
+    ///
+    /// `was_active` menentukan apakah label aktivitas global dibersihkan
+    /// dan pandangan sesi aktif (active_session/messages/streaming)
+    /// dikosongkan: label itu milik sesi aktif/terakhir yang berprogres,
+    /// jadi menghapus sesi LATAR tidak boleh memadamkannya.
+    pub fn purge_session_runtime(&mut self, id: &str, was_active: bool) {
+        // 1. Hentikan turn engine sesi ini (sesi lain tidak terpengaruh).
+        self.chat.engine.cancel(id);
+        // 2. Langkah aktivitas per sesi, termasuk kunci "#<indeks>" di
+        //    open_steps — pola yang sama dengan pembersihan awal turn
+        //    di send(). Kunci sub-agent ("<id>:subN") ikut dibuang.
+        self.chat.steps.remove(id);
+        let sub_prefix = format!("{id}:sub");
+        self.chat.steps.retain(|k, _| !k.starts_with(&sub_prefix));
+        let prefix = format!("{id}#");
+        self.chat
+            .open_steps
+            .retain(|k| k != id && !k.starts_with(&prefix) && !k.starts_with(&sub_prefix));
+        // 3. Kartu antrean milik sesi ini (termasuk sub-agent-nya) supaya
+        //    tidak menggantung di kepala dialog untuk sesi yang mati.
+        self.chat.approvals.retain(|c| c.root_session() != id);
+        self.chat.questions.retain(|c| c.root_session() != id);
+        self.chat.oc_forms.retain(|c| c.session != id);
+        // 4. Badge belum-dibaca sesi ini.
+        self.chat.unread.remove(id);
+        // 5. Pandangan OpenCode lokal hanya dibuang bila menunjuk sesi ini.
+        if self.chat.oc_loaded_for.as_deref() == Some(id) {
+            self.chat.oc_loaded_for = None;
+            self.chat.oc_messages.clear();
+        }
+        if was_active {
+            self.active_session = None;
+            self.chat.messages.clear();
+            self.chat.streaming.clear();
+            self.chat.activity.clear();
+        }
+    }
+
     pub fn delete_session(&mut self, id: &str) {
         if let Err(e) = arka_core::session::delete(id) {
             self.notify(e);
             return;
         }
-        if self.active_session.as_deref() == Some(id) {
-            self.active_session = None;
-            self.chat.messages.clear();
-            self.chat.streaming.clear();
-        }
+        let was_active = self.active_session.as_deref() == Some(id);
+        self.purge_session_runtime(id, was_active);
         crate::ocengine::clear_mapped_session(id);
-        self.chat.oc_forms.retain(|c| c.session != id);
-        if self.chat.oc_loaded_for.as_deref() == Some(id) {
-            self.chat.oc_loaded_for = None;
-            self.chat.oc_messages.clear();
-        }
         self.refresh_sessions();
     }
 
@@ -2214,11 +2263,23 @@ impl AppState {
         self.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID
     }
 
-    /// Kosongkan pandangan OpenCode (pesan server + form antrean sesi ini).
+    /// Kosongkan pandangan OpenCode lokal: pesan server yang sedang
+    /// ditampilkan dan penanda sesi yang sudah dimuat.
+    ///
+    /// Kartu form OpenCode SENGAJA tidak disentuh: form adalah antrean
+    /// menunggu jawaban per sesi (termasuk teks yang sudah diketik
+    /// pengguna), sama seperti kartu approval/pertanyaan core — reset
+    /// pandangan tidak boleh membuangnya. Form dibersihkan hanya saat
+    /// sesinya dihapus ([`Self::purge_session_runtime`]) atau turn-nya
+    /// selesai. Catatan: restart server OpenCode dapat membuat form yang
+    /// masih antre menjadi basi karena penanti servernya sudah mati;
+    /// kartu seperti itu hilang saat dijawab (pengiriman gagal di latar)
+    /// atau saat sesinya dihapus/diakhiri — risiko yang sama dengan
+    /// kartu approval core yang juga tidak dibersihkan saat restart, dan
+    /// tidak diperbaiki di sini.
     pub fn reset_oc_view(&mut self) {
         self.chat.oc_messages.clear();
         self.chat.oc_loaded_for = None;
-        self.chat.oc_forms.clear();
     }
 
     fn oc_msg_view(m: &crate::ocengine::OcMessage) -> MsgView {
@@ -2883,5 +2944,205 @@ mod tests {
         s.select_default_provider();
 
         assert_eq!(s.chat.provider_id, "def");
+    }
+
+    fn kartu_form(session: &str, form_id: &str, typed: &str) -> OcFormCard {
+        let mut texts = HashMap::new();
+        texts.insert("field-1".to_string(), typed.to_string());
+        OcFormCard {
+            session: session.to_string(),
+            form: crate::ocengine::OcForm {
+                id: form_id.to_string(),
+                oc_session: format!("oc-{session}"),
+                fields: Vec::new(),
+            },
+            texts,
+            selections: HashMap::new(),
+        }
+    }
+
+    fn pesan_view(id: &str) -> MsgView {
+        MsgView {
+            id: id.to_string(),
+            role: "user".to_string(),
+            content: "isi".to_string(),
+            created_at: 0,
+            attachments: Vec::new(),
+            reply_to: None,
+            quote: None,
+            tokens: 0,
+        }
+    }
+
+    /// I-3: membuka sesi A tidak boleh membuang form sesi B yang sedang
+    /// menunggu — termasuk teks jawaban yang sudah diketik di dalamnya.
+    /// Tanpa database, `open_session` menoleransi Err baca dengan
+    /// db_error + riwayat kosong; yang diuji di sini adalah antrean form.
+    #[test]
+    fn buka_sesi_menahan_form_sesi_lain_beserta_ketikannya() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![
+            kartu_form("sesi-a", "form-a", "jawaban a"),
+            kartu_form("sesi-b", "form-b", "jawaban b yang sudah diketik"),
+        ];
+        s.chat.oc_messages = vec![pesan_view("m-oc")];
+        s.chat.oc_loaded_for = Some("sesi-b".to_string());
+
+        s.open_session("sesi-a".to_string());
+
+        assert_eq!(s.active_session.as_deref(), Some("sesi-a"));
+        // Pandangan OpenCode tetap direset untuk sesi yang dibuka...
+        assert!(s.chat.oc_messages.is_empty());
+        assert_eq!(s.chat.oc_loaded_for, None);
+        // ...tetapi kedua form (dan ketikannya) tetap antre.
+        assert_eq!(s.chat.oc_forms.len(), 2);
+        assert_eq!(s.chat.oc_forms[0].session, "sesi-a");
+        assert_eq!(s.chat.oc_forms[1].session, "sesi-b");
+        assert_eq!(
+            s.chat.oc_forms[1].texts.get("field-1").map(String::as_str),
+            Some("jawaban b yang sudah diketik")
+        );
+    }
+
+    /// I-3: reset pandangan OpenCode hanya menyentuh pesan server +
+    /// penanda muat; form semua sesi harus utuh.
+    #[test]
+    fn reset_oc_view_tidak_membuang_form() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![
+            kartu_form("sesi-a", "form-a", "ketikan a"),
+            kartu_form("sesi-b", "form-b", "ketikan b"),
+        ];
+        s.chat.oc_messages = vec![pesan_view("m-oc")];
+        s.chat.oc_loaded_for = Some("sesi-a".to_string());
+
+        s.reset_oc_view();
+
+        assert!(s.chat.oc_messages.is_empty());
+        assert_eq!(s.chat.oc_loaded_for, None);
+        assert_eq!(s.chat.oc_forms.len(), 2);
+        assert_eq!(
+            s.chat.oc_forms[1].texts.get("field-1").map(String::as_str),
+            Some("ketikan b")
+        );
+    }
+
+    fn kartu_approval(session: &str, id: &str) -> ApprovalCard {
+        ApprovalCard {
+            session: session.to_string(),
+            id: id.to_string(),
+            action: "Jalankan".to_string(),
+            target: "ls".to_string(),
+            detail: String::new(),
+            allow_session: false,
+            local: false,
+            oc_session: String::new(),
+        }
+    }
+
+    fn kartu_pertanyaan(session: &str, id: &str) -> QuestionCard {
+        QuestionCard {
+            session: session.to_string(),
+            id: id.to_string(),
+            question: "Pilih".to_string(),
+            options: vec!["A".to_string()],
+            files: Vec::new(),
+        }
+    }
+
+    /// Isi state runtime dua sesi ("hapus" dan "tetap") untuk uji purge.
+    fn state_dua_sesi() -> AppState {
+        let mut s = state_untuk_provider();
+        for sid in ["hapus", "tetap"] {
+            s.chat.push_step(sid, "langkah", 1.0);
+            s.chat.open_steps.insert(format!("{sid}#0"));
+            s.chat.unread.insert(sid.to_string());
+        }
+        s.chat.approvals = vec![
+            kartu_approval("hapus", "apv-hapus"),
+            kartu_approval("hapus:sub1", "apv-sub"),
+            kartu_approval("tetap", "apv-tetap"),
+        ];
+        s.chat.questions = vec![
+            kartu_pertanyaan("hapus", "qst-hapus"),
+            kartu_pertanyaan("tetap", "qst-tetap"),
+        ];
+        s.chat.oc_forms = vec![
+            kartu_form("hapus", "form-hapus", ""),
+            kartu_form("tetap", "form-tetap", "ketikan tetap"),
+        ];
+        s
+    }
+
+    /// I-5: purge sesi aktif membersihkan seluruh runtime sesi itu
+    /// (langkah, kartu termasuk sub-agent, form, unread, label
+    /// aktivitas, pandangan aktif) tanpa menyentuh sesi lain.
+    #[test]
+    fn purge_sesi_aktif_membersihkan_runtime_sesinya() {
+        let mut s = state_dua_sesi();
+        s.active_session = Some("hapus".to_string());
+        s.chat.messages = vec![pesan_view("m-hapus")];
+        s.chat.streaming = "mengalir".to_string();
+        s.chat.activity = "sedang menjalankan ls".to_string();
+        s.chat.oc_messages = vec![pesan_view("m-oc")];
+        s.chat.oc_loaded_for = Some("hapus".to_string());
+
+        s.purge_session_runtime("hapus", true);
+
+        // Milik sesi yang dihapus: hilang semua.
+        assert_eq!(s.active_session, None);
+        assert!(s.chat.messages.is_empty());
+        assert!(s.chat.streaming.is_empty());
+        assert!(s.chat.activity.is_empty(), "label aktivitas sesi aktif ikut dibersihkan");
+        assert!(s.chat.steps_of("hapus").is_empty());
+        assert!(!s.chat.open_steps.contains("hapus#0"));
+        assert!(s.chat.approvals.iter().all(|c| c.id != "apv-hapus"));
+        assert!(s.chat.approvals.iter().all(|c| c.id != "apv-sub"), "kartu sub-agent ikut dibuang");
+        assert!(s.chat.questions.iter().all(|c| c.id != "qst-hapus"));
+        assert!(s.chat.oc_forms.iter().all(|c| c.session != "hapus"));
+        assert!(!s.chat.unread.contains("hapus"));
+        assert_eq!(s.chat.oc_loaded_for, None);
+        assert!(s.chat.oc_messages.is_empty());
+
+        // Milik sesi lain: utuh semua.
+        assert_eq!(s.chat.steps_of("tetap").len(), 1);
+        assert!(s.chat.open_steps.contains("tetap#0"));
+        assert_eq!(s.chat.approvals.len(), 1);
+        assert_eq!(s.chat.approvals[0].id, "apv-tetap");
+        assert_eq!(s.chat.questions.len(), 1);
+        assert_eq!(s.chat.oc_forms.len(), 1);
+        assert_eq!(s.chat.oc_forms[0].session, "tetap");
+        assert!(s.chat.unread.contains("tetap"));
+    }
+
+    /// I-5: purge sesi LATAR tidak boleh memadamkan label aktivitas /
+    /// pandangan sesi aktif, dan tidak menyentuh pandangan OpenCode yang
+    /// menunjuk sesi lain.
+    #[test]
+    fn purge_sesi_latar_tidak_membersihkan_sesi_aktif() {
+        let mut s = state_dua_sesi();
+        s.active_session = Some("tetap".to_string());
+        s.chat.messages = vec![pesan_view("m-tetap")];
+        s.chat.streaming = "tetap mengalir".to_string();
+        s.chat.activity = "label sesi aktif".to_string();
+        s.chat.oc_messages = vec![pesan_view("m-oc")];
+        s.chat.oc_loaded_for = Some("tetap".to_string());
+
+        s.purge_session_runtime("hapus", false);
+
+        assert_eq!(s.active_session.as_deref(), Some("tetap"));
+        assert_eq!(s.chat.messages.len(), 1);
+        assert_eq!(s.chat.streaming, "tetap mengalir");
+        assert_eq!(s.chat.activity, "label sesi aktif");
+        assert_eq!(s.chat.oc_loaded_for.as_deref(), Some("tetap"));
+        assert_eq!(s.chat.oc_messages.len(), 1);
+
+        assert!(s.chat.steps_of("hapus").is_empty());
+        assert!(!s.chat.open_steps.contains("hapus#0"));
+        assert!(s.chat.approvals.iter().all(|c| c.session != "hapus" && c.root_session() != "hapus"));
+        assert!(s.chat.questions.iter().all(|c| c.id != "qst-hapus"));
+        assert!(s.chat.oc_forms.iter().all(|c| c.session != "hapus"));
+        assert!(!s.chat.unread.contains("hapus"));
+        assert!(s.chat.unread.contains("tetap"));
     }
 }
