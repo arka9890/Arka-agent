@@ -26,6 +26,7 @@ jobs:
           python3 - <<'PY'
           import re
           text = open('/tmp/check.log', encoding='utf-8', errors='replace').read()
+          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
           def esc_prop(s):
               return s.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A').replace(':', '%3A').replace(',', '%2C')
           def esc_msg(s):
@@ -51,7 +52,7 @@ jobs:
                       break
           print(f"diag annotations emitted: {count}")
           # Cuplikan awal log sebagai annotation pasti-tampil.
-          snippet = " | ".join([l.strip() for l in lines if l.strip()][:12])[:1500]
+          snippet = " | ".join([l.strip() for l in lines if l.strip()][-14:])[:1500]
           print(f"::error file=.github/workflows/diag.yml,line=1::LOG {esc_msg(snippet)}")
           PY
           exit $code
