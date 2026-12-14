@@ -1724,45 +1724,78 @@ pub enum OAuthPoll {
     Failed(String),
 }
 
-pub fn fetch_integrations() -> Result<Vec<Integration>, String> {
-    let raw = http("GET", "/api/integration", "", 30)?;
-    let arr = data_array(&raw)?;
-    let mut out = Vec::new();
-    for o in &arr {
-        let id = str_of(o, "id");
-        if id.is_empty() {
-            continue;
-        }
-        let mut oauth_method: Option<String> = None;
-        if let Some(methods) = o.get("methods").and_then(Value::as_array) {
-            for m in methods {
-                if str_of(m, "type") == "oauth" && oauth_method.is_none() {
-                    let mid = str_of(m, "id");
-                    if !mid.is_empty() {
-                        oauth_method = Some(mid);
-                    }
+/// Parse satu `Integration.Info`. Toleran terhadap alias field
+/// (`integrationID`/`providerID`, `methodID`) supaya beda bentuk antar
+/// versi server tidak membuat daftar terlihat kosong.
+fn parse_integration(o: &Value) -> Option<Integration> {
+    let mut id = str_of(o, "id");
+    if id.is_empty() {
+        id = str_of(o, "integrationID");
+    }
+    if id.is_empty() {
+        id = str_of(o, "providerID");
+    }
+    if id.is_empty() {
+        return None;
+    }
+    let mut oauth_method: Option<String> = None;
+    if let Some(methods) = o.get("methods").and_then(Value::as_array) {
+        for m in methods {
+            if str_of(m, "type") == "oauth" && oauth_method.is_none() {
+                let mut mid = str_of(m, "id");
+                if mid.is_empty() {
+                    mid = str_of(m, "methodID");
+                }
+                if !mid.is_empty() {
+                    oauth_method = Some(mid);
                 }
             }
         }
-        let connected = o
-            .get("connections")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        out.push(Integration {
-            id,
-            name: {
-                let n = str_of(o, "name");
-                if n.is_empty() {
-                    str_of(o, "id")
-                } else {
-                    n
-                }
-            },
-            connected,
-            oauth_method,
-        });
     }
-    Ok(out)
+    let connected = match o.get("connections") {
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        _ => false,
+    };
+    let name = {
+        let n = str_of(o, "name");
+        if n.is_empty() {
+            let l = str_of(o, "label");
+            if l.is_empty() {
+                id.clone()
+            } else {
+                l
+            }
+        } else {
+            n
+        }
+    };
+    Some(Integration {
+        id,
+        name,
+        connected,
+        oauth_method,
+    })
+}
+
+pub fn fetch_integrations() -> Result<Vec<Integration>, String> {
+    let raw = http("GET", "/api/integration", "", 30)?;
+    let arr = data_array(&raw)?;
+    Ok(arr.iter().filter_map(parse_integration).collect())
+}
+
+/// Ambil satu integrasi langsung by id — dipakai sebagai jalan cadangan
+/// bila daftar integrasi tidak memuat Console (mis. daftar per-lokasi
+/// kosong di server Windows, sementara endpoint langsung tetap menjawab).
+pub fn fetch_integration(id: &str) -> Result<Integration, String> {
+    let raw = http(
+        "GET",
+        &format!("/api/integration/{}", percent_encode(id)),
+        "",
+        30,
+    )?;
+    let v = data_value(&raw)?;
+    parse_integration(&v).ok_or_else(|| format!("Integrasi {id} tidak ditemukan di server"))
 }
 
 /// Integrasi Console yang ditawarkan: hanya OpenCode Console. Utamakan id
@@ -1776,22 +1809,62 @@ fn find_console_integration(list: &[Integration]) -> Option<&Integration> {
                 !i.id.starts_with("arka-")
                     && (i.name.to_lowercase().contains("console")
                         || i.id.to_lowercase().contains("zen")
-                        || i.name.to_lowercase().contains("zen"))
+                        || i.name.to_lowercase().contains("zen")
+                        || i.id.to_lowercase().contains("console"))
             })
         })
         .or_else(|| {
             list.iter().find(|i| {
-                !i.id.starts_with("arka-") && i.name.to_lowercase().contains("opencode")
+                !i.id.starts_with("arka-")
+                    && (i.name.to_lowercase().contains("opencode")
+                        || i.id.to_lowercase().contains("opencode"))
             })
         })
 }
 
+fn summarize_integrations(list: &[Integration]) -> String {
+    if list.is_empty() {
+        return "tidak ada".to_string();
+    }
+    list.iter()
+        .take(12)
+        .map(|i| {
+            if i.oauth_method.is_some() {
+                format!("{} (OAuth)", i.id)
+            } else {
+                i.id.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Mulai login browser OpenCode Console di server yang sedang berjalan.
+///
+/// Urutan pencarian: (1) cocokkan di daftar integrasi, (2) probe langsung
+/// `GET /api/integration/{id}` untuk id Console yang dikenal — daftar
+/// per-lokasi di sebagian server Windows bisa kosong sementara endpoint
+/// langsung tetap menjawab.
 pub fn begin_oauth() -> Result<OAuthAttempt, String> {
-    let list = fetch_integrations()?;
+    let list = fetch_integrations().unwrap_or_default();
     let integ = find_console_integration(&list)
-        .ok_or_else(|| "Integrasi OpenCode Console tidak ditemukan di server ini".to_string())?
-        .clone();
+        .cloned()
+        .or_else(|| -> Option<Integration> {
+            for cand in ["opencode", "opencode-console", "opencode-zen", "zen"] {
+                if let Ok(info) = fetch_integration(cand) {
+                    if info.oauth_method.is_some() {
+                        return Some(info);
+                    }
+                }
+            }
+            None
+        })
+        .ok_or_else(|| {
+            format!(
+                "Integrasi OpenCode Console tidak ditemukan di server ini. Terlihat: {}",
+                summarize_integrations(&list)
+            )
+        })?;
     let method = integ
         .oauth_method
         .ok_or_else(|| "OAuth tidak tersedia untuk integrasi ini".to_string())?;
@@ -1821,6 +1894,13 @@ pub fn begin_oauth() -> Result<OAuthAttempt, String> {
         mode,
         integration_id: integ.id,
     })
+}
+
+/// Seperti [`begin_oauth`], tapi server dipastikan menyala lebih dulu di
+/// workspace sesi aktif supaya lokasi integrasinya benar.
+pub fn begin_oauth_for_workspace(workspace: &str) -> Result<OAuthAttempt, String> {
+    start_for_workspace(workspace)?;
+    begin_oauth()
 }
 
 pub fn oauth_poll(attempt: &OAuthAttempt) -> Result<OAuthPoll, String> {
@@ -2008,5 +2088,42 @@ mod tests {
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].entry(), "opencode/gpt-x");
+    }
+
+    #[test]
+    fn integrasi_diparse_toleran_alias_dan_console_dipilih() {
+        let v = json!({
+            "integrationID": "opencode",
+            "name": "OpenCode Zen",
+            "methods": [{ "type": "oauth", "methodID": "oauth-1" }],
+            "connections": []
+        });
+        let i = parse_integration(&v).expect("terparse");
+        assert_eq!(i.id, "opencode");
+        assert_eq!(i.oauth_method.as_deref(), Some("oauth-1"));
+        assert!(!i.connected);
+
+        let arka = Integration {
+            id: "arka-abc".to_string(),
+            name: "OpenCode".to_string(),
+            connected: false,
+            oauth_method: None,
+        };
+        let list = vec![arka, i];
+        let chosen = find_console_integration(&list).expect("console terpilih");
+        assert_eq!(chosen.id, "opencode");
+    }
+
+    #[test]
+    fn integrasi_hanya_arka_tidak_dipilih_sebagai_console() {
+        let list = vec![Integration {
+            id: "arka-abc".to_string(),
+            name: "OpenCode".to_string(),
+            connected: false,
+            oauth_method: None,
+        }];
+        assert!(find_console_integration(&list).is_none());
+        assert_eq!(summarize_integrations(&list), "arka-abc");
+        assert_eq!(summarize_integrations(&[]), "tidak ada");
     }
 }

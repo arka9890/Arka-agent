@@ -2458,9 +2458,10 @@ impl AppState {
         );
         let tx = self.oc.tx.clone();
         let ctx2 = ctx.clone();
+        let ws = self.session_workspace().to_string_lossy().to_string();
         std::thread::spawn(move || {
             let _ = tx.send(crate::ocengine::JobEvent::OAuthBegin(
-                crate::ocengine::begin_oauth(),
+                crate::ocengine::begin_oauth_for_workspace(&ws),
             ));
             ctx2.request_repaint();
         });
