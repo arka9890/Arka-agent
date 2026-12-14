@@ -1736,10 +1736,13 @@ impl AppState {
     /// default belum diisi kuncinya tetapi provider lain sudah, memilih
     /// provider berkunci membuat chat langsung bisa dipakai — dan itulah satu-
     /// satunya pilihan yang tidak berakhir di pesan "API key belum diisi".
+    ///
+    /// Pemilihan ini tanpa syarat: satu-satunya pemanggil adalah
+    /// [`Self::open_session`] saat provider tersimpan sesi yang dibuka tidak
+    /// ada lagi, dan provider yang sedang terpilih pada saat itu adalah
+    /// milik sesi SEBELUMNYA. Mempertahankannya hanya karena masih ada di
+    /// daftar akan mewariskan provider yang salah ke sesi ini.
     fn select_default_provider(&mut self) {
-        if self.chat.providers.iter().any(|p| p.id == self.chat.provider_id) {
-            return;
-        }
         let rows = &self.chat.providers;
         self.chat.provider_id = rows
             .iter()
@@ -2819,5 +2822,66 @@ mod tests {
         c.finish_all_steps("s", 4.0);
         assert!(c.steps_of("s").iter().all(|s| !s.running));
         assert_eq!(c.steps_of("s")[1].duration(9.0), 2.0);
+    }
+
+    fn state_untuk_provider() -> AppState {
+        let base = std::env::temp_dir().join("arka-state-test");
+        AppState::new(
+            arka_core::paths::AppPaths::windows(base.join("home"), base.join("data")),
+            Persisted::default(),
+        )
+    }
+
+    fn baris_provider(id: &str, is_default: bool, has_key: bool) -> ProviderRow {
+        ProviderRow {
+            id: id.to_string(),
+            name: id.to_string(),
+            model: format!("model-{id}"),
+            models: Vec::new(),
+            has_key,
+            is_default,
+        }
+    }
+
+    #[test]
+    fn pilih_default_tidak_mewariskan_provider_sesi_sebelumnya() {
+        let mut s = state_untuk_provider();
+        // Provider sesi sebelumnya: masih ada di daftar dan punya kunci,
+        // tetapi bukan provider default. Seleksi default harus tetap
+        // mengalahkannya — bukan mempertahankannya.
+        s.chat.providers = vec![
+            baris_provider("prev", false, true),
+            baris_provider("defkey", true, true),
+        ];
+        s.chat.provider_id = "prev".to_string();
+
+        s.select_default_provider();
+
+        assert_eq!(s.chat.provider_id, "defkey");
+    }
+
+    #[test]
+    fn pilih_default_tanpa_provider_mengosongkan_id() {
+        let mut s = state_untuk_provider();
+        s.chat.providers = Vec::new();
+        s.chat.provider_id = "prev".to_string();
+
+        s.select_default_provider();
+
+        assert_eq!(s.chat.provider_id, "");
+    }
+
+    #[test]
+    fn pilih_default_mendahulukan_default_argapun_daripada_berkunci() {
+        let mut s = state_untuk_provider();
+        s.chat.providers = vec![
+            baris_provider("keyed", false, true),
+            baris_provider("def", true, false),
+        ];
+        s.chat.provider_id = "keyed".to_string();
+
+        s.select_default_provider();
+
+        assert_eq!(s.chat.provider_id, "def");
     }
 }

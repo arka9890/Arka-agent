@@ -21,7 +21,8 @@ use arka_core::paths::AppPaths;
 use crate::gui::engine::Msg;
 use crate::gui::i18n::Lang;
 use crate::gui::state::{
-    AppState, ApprovalCard, Modal, MsgView, Persisted, ProvRow, ProviderForm, SessionRow, Tab,
+    AppState, ApprovalCard, Attachment, Modal, MsgView, Persisted, ProvRow, ProviderForm,
+    SessionRow, Tab,
 };
 use crate::gui::theme::{self, FontScale, ThemeMode};
 use crate::gui::ArkaGui;
@@ -1275,4 +1276,40 @@ fn pencarian_dropdown_model_bisa_diketik_dan_memilih() {
     h.click(item.0.center());
     assert_eq!(h.state().chat.model, "claude-sonet");
     assert!(!h.state().chat.model_menu_open, "popup harus tertutup setelah memilih");
+}
+
+/// Gagal membaca riwayat membatalkan pengiriman SEBELUM pesan disimpan:
+/// draft, lampiran, dan target balasan utuh, tidak ada bubble, engine
+/// tidak jalan, dan kegagalan tampil ke pengguna. Harness berjalan tanpa
+/// database (`db::init` tidak pernah dipanggil di binary test ini), jadi
+/// `session::messages` selalu gagal — persis jalur yang dulu diteruskan
+/// sebagai riwayat kosong ke engine lewat `unwrap_or_default()`.
+#[test]
+fn kirim_dibatalkan_kalau_riwayat_gagal_dibaca() {
+    let mut h = Harness::with_default_state();
+    let ctx = h.ctx.clone();
+    let s = h.state_mut();
+    s.active_session = Some("s1".to_string());
+    s.draft = "halo".to_string();
+    s.chat.provider_id = "p1".to_string();
+    s.chat.model = "m1".to_string();
+    s.chat.attachments.push(Attachment {
+        path: "x.txt".to_string(),
+        name: "x.txt".to_string(),
+        kind: "file".to_string(),
+    });
+    s.chat.reply_target = Some("m-target".to_string());
+
+    crate::gui::screens::chat::send(s, &ctx);
+
+    assert_eq!(
+        s.draft, "halo",
+        "draft harus utuh supaya bisa dikirim ulang"
+    );
+    assert_eq!(s.chat.attachments.len(), 1, "lampiran harus dikembalikan");
+    assert_eq!(s.chat.reply_target.as_deref(), Some("m-target"));
+    assert!(s.chat.messages.is_empty(), "tidak boleh ada bubble pesan");
+    assert!(s.db_error.is_some(), "kegagalan DB harus tampil");
+    assert!(s.notice.is_some(), "pengguna harus diberitahu");
+    assert!(!s.chat.engine.is_running("s1"), "engine tidak boleh jalan");
 }

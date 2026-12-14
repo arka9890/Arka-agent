@@ -1224,6 +1224,35 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
         return;
     }
 
+    // Riwayat dari database, bukan dari `state.chat.messages`: state UI bisa
+    // masih berisi pesan sesi lain kalau pengguna baru pindah lalu langsung
+    // mengirim. Riwayat dibaca SEBELUM pesan pengguna disimpan supaya
+    // kegagalan baca membatalkan pengiriman saat belum ada yang tersimpan —
+    // draft belum dibersihkan dan lampiran/target balasan dikembalikan utuh,
+    // sama seperti jalur gagal `add_message_reply` di bawah. Pesan yang baru
+    // disimpan kemudian ditambahkan dari nilai balikan `add_message_reply`:
+    // bentuk `Message` yang sama dengan yang dibaca `session::messages` dari
+    // baris yang sama, jadi tidak perlu pembacaan kedua. Pembacaan kedua yang
+    // lama memakai `unwrap_or_default()` — gagal baca berarti riwayat kosong
+    // tetap dikirim ke model.
+    let mut history = match arka_core::session::messages(&sid) {
+        Ok(v) => v,
+        Err(e) => {
+            state.chat.attachments = attachments;
+            state.chat.reply_target = reply_target;
+            state.db_error = Some(e.clone());
+            state.notify(format!(
+                "{}: {e}",
+                state.tr(
+                    "Pesan tidak terkirim karena riwayat sesi gagal dibaca",
+                    "Message not sent because the session history could not be read",
+                    "セッション履歴を読めなかったため、メッセージは送信されませんでした",
+                )
+            ));
+            return;
+        }
+    };
+
     let att_json =
         serde_json::Value::Array(attachments.iter().map(Attachment::to_json).collect()).to_string();
 
@@ -1243,7 +1272,7 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
         }
     };
     if state.active_session.as_deref() == Some(sid.as_str()) {
-        let mut view = MsgView::from_core(user_msg);
+        let mut view = MsgView::from_core(user_msg.clone());
         if let Some(target) = &reply_target {
             view.quote = state
                 .chat
@@ -1254,14 +1283,10 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
         }
         state.chat.messages.push(view);
     }
+    history.push(user_msg);
     state.draft.clear();
     let _ = arka_core::session::autotitle(&sid, &body);
     state.refresh_sessions();
-
-    // Riwayat dari database, bukan dari `state.chat.messages`: state UI bisa
-    // masih berisi pesan sesi lain kalau pengguna baru pindah lalu langsung
-    // mengirim.
-    let mut history = arka_core::session::messages(&sid).unwrap_or_default();
 
     // Konteks berkas teks: model "melihat" isinya tanpa tool tambahan.
     let mut file_ctx = String::new();
