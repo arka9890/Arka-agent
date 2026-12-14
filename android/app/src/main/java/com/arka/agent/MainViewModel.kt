@@ -14,7 +14,10 @@ import com.arka.agent.core.DesktopStatus
 import com.arka.agent.core.DistroStatus
 import com.arka.agent.core.FileInfo
 import com.arka.agent.core.Message
+import com.arka.agent.core.OpenCodeChatItem
 import com.arka.agent.core.OpenCodeEngineStatus
+import com.arka.agent.core.OpenCodePermissionUi
+import com.arka.agent.core.OpenCodeSessionUi
 import com.arka.agent.core.Provider
 import com.arka.agent.core.ProviderStats
 import com.arka.agent.core.QuestionRequest
@@ -231,6 +234,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Sesi OpenCode yang dipakai kartu tes di Setelan (dibuat sekali per proses). */
     private var opencodeSessionId: String? = null
+
+    // Panel chat engine OpenCode (terpisah dari chat Arka biasa di atas).
+    private val _ocSessions = MutableStateFlow<List<OpenCodeSessionUi>>(emptyList())
+    val ocSessions: StateFlow<List<OpenCodeSessionUi>> = _ocSessions.asStateFlow()
+
+    private val _ocSessionId = MutableStateFlow<String?>(null)
+    val ocSessionId: StateFlow<String?> = _ocSessionId.asStateFlow()
+
+    private val _ocMessages = MutableStateFlow<List<OpenCodeChatItem>>(emptyList())
+    val ocMessages: StateFlow<List<OpenCodeChatItem>> = _ocMessages.asStateFlow()
+
+    private val _ocBusy = MutableStateFlow(false)
+    val ocBusy: StateFlow<Boolean> = _ocBusy.asStateFlow()
+
+    private val _ocPendingPermission = MutableStateFlow<OpenCodePermissionUi?>(null)
+    val ocPendingPermission: StateFlow<OpenCodePermissionUi?> = _ocPendingPermission.asStateFlow()
+
+    /** Permintaan stop dari UI untuk loop kirim yang sedang berjalan. */
+    @Volatile
+    private var ocInterrupt = false
 
     /** Klien VNC dimiliki ViewModel supaya tidak putus saat tab berganti. */
     private var vncClient: VncClient? = null
@@ -1055,6 +1078,277 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (err.isNotBlank()) return "Error OpenCode: $err"
         }
         return null
+    }
+
+    // ------------------------------------------------- panel chat OpenCode
+    //
+    // Chat lewat server engine lokal (bukan loop Arka). Alurnya polling:
+    // kirim prompt (async di server) -> loop 1,5 dtk memeriksa izin yang
+    // menggantung + pesan terbaru + status aktif sesi, sampai sesi idle.
+    // Polling dipilih daripada SSE untuk potongan pertama ini karena jalur
+    // request/response yang sudah ada; UI tetap terasa live.
+
+    fun refreshOpenCodeSessions(selectFirst: Boolean = true) = viewModelScope.launch {
+        runCatching {
+            val raw = repo.opencodeHttp("GET", "/api/session?limit=50&order=desc", "", 30)
+            val parsed = parseOpenCodeSessions(raw)
+            _ocSessions.value = parsed
+            if (selectFirst && _ocSessionId.value == null) {
+                parsed.firstOrNull()?.id?.let { id ->
+                    _ocSessionId.value = id
+                    loadOpenCodeMessages()
+                }
+            }
+        }.onFailure { notify(it.message ?: "Gagal memuat sesi OpenCode") }
+    }
+
+    fun selectOpenCodeSession(id: String) {
+        _ocSessionId.value = id
+        _ocMessages.value = emptyList()
+        loadOpenCodeMessages()
+    }
+
+    fun newOpenCodeSession() = viewModelScope.launch {
+        runCatching { createOpenCodeSessionInternal() }
+            .onFailure { notify(it.message ?: "Gagal membuat sesi OpenCode") }
+    }
+
+    fun loadOpenCodeMessages() = viewModelScope.launch {
+        val sid = _ocSessionId.value ?: return@launch
+        runCatching { fetchOpenCodeMessages(sid) }
+            .onSuccess { _ocMessages.value = it }
+    }
+
+    fun sendOpenCodeChat(text: String) {
+        val q = text.trim()
+        if (q.isEmpty() || _ocBusy.value) return
+        _ocBusy.value = true
+        ocInterrupt = false
+        viewModelScope.launch {
+            var sid: String? = null
+            try {
+                sid = _ocSessionId.value ?: createOpenCodeSessionInternal()
+                val body = org.json.JSONObject().put("text", q).toString()
+                repo.opencodeHttp("POST", "/api/session/$sid/prompt", body, 30)
+                val deadline = System.currentTimeMillis() + 900_000
+                while (!ocInterrupt && System.currentTimeMillis() < deadline) {
+                    runCatching { fetchOpenCodeMessages(sid) }
+                        .onSuccess { _ocMessages.value = it }
+                    val perm = runCatching { fetchOpenCodePermission(sid) }.getOrNull()
+                    _ocPendingPermission.value = perm
+                    if (perm == null) {
+                        val active = runCatching { fetchOpenCodeActive() }
+                            .getOrDefault(emptySet())
+                        if (sid !in active) break
+                    }
+                    delay(1_500)
+                }
+                if (ocInterrupt) {
+                    runCatching {
+                        repo.opencodeHttp("POST", "/api/session/$sid/interrupt", "", 15)
+                    }
+                }
+                runCatching { fetchOpenCodeMessages(sid) }
+                    .onSuccess { _ocMessages.value = it }
+            } catch (e: Exception) {
+                notify(e.message ?: "Gagal mengirim ke OpenCode")
+            } finally {
+                _ocBusy.value = false
+                _ocPendingPermission.value = null
+                refreshOpenCodeSessions(selectFirst = false)
+            }
+        }
+    }
+
+    fun interruptOpenCode() {
+        ocInterrupt = true
+    }
+
+    /** Jawab kartu izin: "reject" | "once" | "always" (bawaan v2). */
+    fun replyOpenCodePermission(reply: String) = viewModelScope.launch {
+        val p = _ocPendingPermission.value ?: return@launch
+        runCatching {
+            val body = org.json.JSONObject().put("reply", reply).toString()
+            repo.opencodeHttp(
+                "POST",
+                "/api/session/${p.sessionId}/permission/${p.id}/reply",
+                body,
+                30,
+            )
+        }.onSuccess { _ocPendingPermission.value = null }
+            .onFailure { notify(it.message ?: "Gagal menjawab izin") }
+    }
+
+    private suspend fun createOpenCodeSessionInternal(): String {
+        val raw = repo.opencodeHttp("POST", "/api/session", "{}", 30)
+        val data = org.json.JSONObject(raw).optJSONObject("data")
+        val id = data?.optString("id").orEmpty()
+        if (id.isBlank()) throw IllegalStateException("Server tidak mengembalikan id sesi")
+        _ocSessionId.value = id
+        _ocMessages.value = emptyList()
+        _ocSessions.value = listOf(OpenCodeSessionUi(id = id, title = "Sesi baru")) +
+            _ocSessions.value.filter { it.id != id }
+        return id
+    }
+
+    private suspend fun fetchOpenCodeMessages(sessionId: String): List<OpenCodeChatItem> {
+        val raw = repo.opencodeHttp(
+            "GET",
+            "/api/session/$sessionId/message?limit=200&order=desc",
+            "",
+            30,
+        )
+        return parseOpenCodeMessages(raw)
+    }
+
+    private fun parseOpenCodeSessions(raw: String): List<OpenCodeSessionUi> {
+        val arr = dataArrayOf(raw) ?: return emptyList()
+        val out = mutableListOf<OpenCodeSessionUi>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            if (id.isBlank()) continue
+            out.add(OpenCodeSessionUi(id = id, title = o.optString("title")))
+        }
+        return out
+    }
+
+    private fun dataArrayOf(raw: String): org.json.JSONArray? {
+        return try {
+            org.json.JSONArray(raw)
+        } catch (e: Exception) {
+            org.json.JSONObject(raw).optJSONArray("data")
+        }
+    }
+
+    private fun parseOpenCodeMessages(raw: String): List<OpenCodeChatItem> {
+        val desc = dataArrayOf(raw) ?: return emptyList()
+        val out = mutableListOf<OpenCodeChatItem>()
+        // Server mengembalikan terbaru dulu; balik ke urutan tampil (lama->baru).
+        for (idx in desc.length() - 1 downTo 0) {
+            val item = desc.optJSONObject(idx) ?: continue
+            parseOpenCodeMessage(item)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun parseOpenCodeMessage(item: org.json.JSONObject): OpenCodeChatItem? {
+        val info = item.optJSONObject("info") ?: item
+        val id = info.optString("id").ifBlank { item.optString("id") }
+        if (id.isBlank()) return null
+        val kind = info.optString("type").ifBlank { info.optString("role") }
+            .ifBlank { item.optString("type") }
+        val parts = when {
+            item.has("parts") -> item.optJSONArray("parts")
+            item.has("content") -> item.optJSONArray("content")
+            info.has("parts") -> info.optJSONArray("parts")
+            else -> info.optJSONArray("content")
+        }
+        fun partTexts(type: String): List<String> {
+            if (parts == null) return emptyList()
+            val out = mutableListOf<String>()
+            for (j in 0 until parts.length()) {
+                val p = parts.optJSONObject(j) ?: continue
+                if (p.optString("type") == type) {
+                    p.optString("text").takeIf { it.isNotBlank() }?.let { out.add(it) }
+                }
+            }
+            return out
+        }
+        return when (kind) {
+            "user" -> {
+                val text = info.optString("text")
+                    .ifBlank { item.optString("text") }
+                    .ifBlank { partTexts("text").joinToString("\n") }
+                if (text.isBlank()) null else OpenCodeChatItem(id, "user", text)
+            }
+            "assistant" -> {
+                val texts = partTexts("text")
+                val tools = mutableListOf<String>()
+                if (parts != null) {
+                    for (j in 0 until parts.length()) {
+                        val p = parts.optJSONObject(j) ?: continue
+                        if (p.optString("type") == "tool") {
+                            val st = p.optJSONObject("state")?.optString("status").orEmpty()
+                            val nm = p.optString("name").ifBlank { "tool" }
+                            tools.add(if (st.isBlank()) nm else "$nm ($st)")
+                        }
+                    }
+                }
+                val err = info.optJSONObject("error")?.optString("message").orEmpty()
+                    .ifBlank { item.optJSONObject("error")?.optString("message").orEmpty() }
+                val body = texts.joinToString("\n")
+                when {
+                    body.isNotBlank() || tools.isNotEmpty() ->
+                        OpenCodeChatItem(id, "assistant", body, tools)
+                    err.isNotBlank() -> OpenCodeChatItem(id, "assistant", "Error: $err", tools)
+                    else -> null
+                }
+            }
+            "synthetic", "system" -> {
+                val text = info.optString("text").ifBlank { info.optString("description") }
+                    .ifBlank { item.optString("text") }
+                if (text.isBlank()) null else OpenCodeChatItem(id, "note", text)
+            }
+            else -> null
+        }
+    }
+
+    private suspend fun fetchOpenCodeActive(): Set<String> {
+        val raw = repo.opencodeHttp("GET", "/api/session/active", "", 10)
+        val root = org.json.JSONObject(raw)
+        val data: Any? = root.opt("data") ?: root
+        val out = mutableSetOf<String>()
+        when (data) {
+            is org.json.JSONObject -> {
+                val keys = data.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val type = data.optJSONObject(k)?.optString("type").orEmpty()
+                    if (type.isEmpty() || type == "running" || type == "busy") out.add(k)
+                }
+            }
+            is org.json.JSONArray -> {
+                for (i in 0 until data.length()) {
+                    val o = data.optJSONObject(i) ?: continue
+                    val id = o.optString("id").ifBlank { o.optString("sessionID") }
+                    val type = o.optString("type").ifBlank { o.optString("status") }
+                    if (id.isNotBlank() && (type.isEmpty() || type == "running" || type == "busy")) {
+                        out.add(id)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private suspend fun fetchOpenCodePermission(sessionId: String): OpenCodePermissionUi? {
+        val raw = repo.opencodeHttp("GET", "/api/session/$sessionId/permission", "", 10)
+        val arr = dataArrayOf(raw) ?: return null
+        if (arr.length() == 0) return null
+        val o = arr.optJSONObject(0) ?: return null
+        val id = o.optString("id")
+        if (id.isBlank()) return null
+        val summary = buildString {
+            o.optString("action").takeIf { it.isNotBlank() }?.let { append(it) }
+            o.optString("tool").takeIf { it.isNotBlank() }?.let {
+                if (isNotEmpty()) append(" ")
+                append(it)
+            }
+            val rest = mutableListOf<String>()
+            val keys = o.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k == "id") continue
+                val v = o.opt(k).toString()
+                if (v.length < 200) rest.add("$k=$v")
+            }
+            if (rest.isNotEmpty()) {
+                if (isNotEmpty()) append(" · ")
+                append(rest.joinToString(" ").take(280))
+            }
+        }.ifBlank { "Permintaan persetujuan" }
+        return OpenCodePermissionUi(id = id, sessionId = sessionId, summary = summary)
     }
 
     /** Pasang Xvnc + XFCE (~ratusan MB). Output apt ditampilkan di kartu. */

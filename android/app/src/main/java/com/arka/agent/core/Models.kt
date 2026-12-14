@@ -163,6 +163,27 @@ data class OpenCodeEngineStatus(
     @SerialName("logTail") val logTail: String = "",
 )
 
+/** Satu sesi di server OpenCode lokal (panel chat engine). */
+data class OpenCodeSessionUi(
+    val id: String,
+    val title: String = "",
+)
+
+/** Satu pesan di panel chat OpenCode: user/assistant/note + ringkasan tool. */
+data class OpenCodeChatItem(
+    val id: String,
+    val kind: String,
+    val text: String,
+    val tools: List<String> = emptyList(),
+)
+
+/** Permintaan izin generatif yang menunggu jawaban pengguna. */
+data class OpenCodePermissionUi(
+    val id: String,
+    val sessionId: String,
+    val summary: String,
+)
+
 @Serializable
 data class DesktopSession(
     val port: Int = 5901,
