@@ -355,15 +355,20 @@ fun ProvidersScreen(vm: MainViewModel) {
                             )
                         }
                         // Hanya OpenCode Console yang ditawarkan: itu satu-satunya
-                        // login yang dibutuhkan untuk provider lokal ini.
-                        val consoleInteg = ocIntegrations.firstOrNull { integ ->
-                            integ.id.equals("opencode", ignoreCase = true) ||
-                                integ.id.contains("opencode", ignoreCase = true) ||
-                                integ.id.contains("zen", ignoreCase = true) ||
-                                integ.name.contains("opencode", ignoreCase = true) ||
-                                integ.name.contains("console", ignoreCase = true) ||
-                                integ.name.contains("zen", ignoreCase = true)
-                        }
+                        // login yang dibutuhkan untuk provider lokal ini. Utamakan
+                        // id persis "opencode" — provider kustom hasil sinkronisasi
+                        // kita sendiri juga bernama OpenCode dan tidak punya OAuth.
+                        val consoleInteg =
+                            ocIntegrations.firstOrNull { it.id.equals("opencode", ignoreCase = true) }
+                                ?: ocIntegrations.firstOrNull { integ ->
+                                    !integ.id.startsWith("arka-") &&
+                                        (integ.name.contains("console", ignoreCase = true) ||
+                                            integ.id.contains("zen", ignoreCase = true))
+                                }
+                                ?: ocIntegrations.firstOrNull { integ ->
+                                    !integ.id.startsWith("arka-") &&
+                                        integ.name.contains("opencode", ignoreCase = true)
+                                }
                         if (consoleInteg != null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
