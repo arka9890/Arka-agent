@@ -116,6 +116,7 @@ fun ChatScreen(vm: MainViewModel) {
     val ocMessages by vm.ocMessages.collectAsState()
     val ocBusy by vm.ocBusy.collectAsState()
     val ocPendingPermission by vm.ocPendingPermission.collectAsState()
+    val ocPendingQuestion by vm.ocPendingQuestion.collectAsState()
     val ocSessions by vm.ocSessions.collectAsState()
     val ocSessionId by vm.ocSessionId.collectAsState()
     val ocStatus by vm.opencodeStatus.collectAsState()
@@ -135,6 +136,12 @@ fun ChatScreen(vm: MainViewModel) {
     // Reply state: pesan mana yang sedang dibalas, teksnya untuk preview.
     var replyingTo by remember { mutableStateOf<Message?>(null) }
     var replyPreview by remember { mutableStateOf<String?>(null) }
+    // Reply di mode OpenCode: pesan engine yang sedang dibalas.
+    var ocReplyingTo by remember { mutableStateOf<com.arka.agent.core.OpenCodeChatItem?>(null) }
+    var ocReplyPreview by remember { mutableStateOf<String?>(null) }
+    // Target rename/hapus sesi OpenCode di drawer.
+    var ocRenameTarget by remember { mutableStateOf<com.arka.agent.core.OpenCodeSessionUi?>(null) }
+    var ocDeleteTarget by remember { mutableStateOf<com.arka.agent.core.OpenCodeSessionUi?>(null) }
     // Target lompatan saat kutipan reply diketuk (diisi hasil jumpToMessage).
     var jumpRequest by remember { mutableStateOf<String?>(null) }
     val lang = LocalLanguage.current
@@ -268,6 +275,10 @@ fun ChatScreen(vm: MainViewModel) {
                         OpenCodeMessageList(
                             messages = ocMessages,
                             modifier = Modifier.fillMaxSize(),
+                            onReplyClick = { item ->
+                                ocReplyingTo = item
+                                ocReplyPreview = "Balas ke: " + item.text.take(100)
+                            },
                         )
                     } else {
                     MessageList(
@@ -355,35 +366,36 @@ fun ChatScreen(vm: MainViewModel) {
                             }
                         }
                     }
-                    Text(
-                        tr(
-                            "Mode OpenCode: lampiran & reply belum didukung; server harus sehat (Setelan → OpenCode).",
-                            "OpenCode mode: attachments & replies are not supported here yet; the server must be healthy (Settings → OpenCode).",
-                            "OpenCode モード: 添付と返信は未対応です。サーバーを正常にしてください（設定 → OpenCode）。",
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = clay.muted,
-                        modifier = Modifier.padding(horizontal = Space.md),
-                    )
+                    ocPendingQuestion?.let { form ->
+                        OpenCodeFormCard(
+                            form = form,
+                            onSubmit = { answers -> vm.answerOpenCodeQuestion(answers) },
+                        )
+                    }
                 }
                 InputBar(
                     input = input,
                     skills = if (viaOpenCode) emptyList() else skills,
-                    attachments = if (viaOpenCode) emptyList() else attachments,
+                    attachments = attachments,
                     busy = if (viaOpenCode) ocBusy else busy,
-                    replyPreview = if (viaOpenCode) null else replyPreview,
+                    replyPreview = if (viaOpenCode) ocReplyPreview else replyPreview,
                     onInputChange = { input = it },
-                    onAttach = {
-                        if (!viaOpenCode) attachLauncher.launch(arrayOf("*/*"))
-                    },
-                    onRemoveAttachment = { ref ->
-                        if (!viaOpenCode) attachments = attachments - ref
-                    },
+                    onAttach = { attachLauncher.launch(arrayOf("*/*")) },
+                    onRemoveAttachment = { ref -> attachments = attachments - ref },
                     onSend = {
                         val text = input
                         if (viaOpenCode) {
-                            if (text.isNotBlank()) vm.sendOpenCodeChat(text)
+                            if (text.isNotBlank() || attachments.isNotEmpty()) {
+                                vm.sendOpenCodeChat(
+                                    text,
+                                    attachments,
+                                    ocReplyingTo?.text,
+                                )
+                            }
                             input = ""
+                            attachments = emptyList()
+                            ocReplyingTo = null
+                            ocReplyPreview = null
                         } else {
                             val files = attachments
                             val replyId = replyingTo?.id
@@ -398,8 +410,13 @@ fun ChatScreen(vm: MainViewModel) {
                         if (viaOpenCode) vm.interruptOpenCode() else vm.stopChat()
                     },
                     onCancelReply = {
-                        replyingTo = null
-                        replyPreview = null
+                        if (viaOpenCode) {
+                            ocReplyingTo = null
+                            ocReplyPreview = null
+                        } else {
+                            replyingTo = null
+                            replyPreview = null
+                        }
                     },
                 )
             }
@@ -446,22 +463,33 @@ fun ChatScreen(vm: MainViewModel) {
                         )
                     }
                     ocSessions.forEach { sess ->
-                        TextButton(onClick = {
-                            vm.selectOpenCodeSession(sess.id)
-                            drawer = false
-                        }) {
-                            Text(
-                                sess.title.ifBlank { sess.id.take(8) },
-                                color = if (sess.id == ocSessionId) clay.accent else clay.onSurface,
-                                maxLines = 1,
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = {
+                                    vm.selectOpenCodeSession(sess.id)
+                                    drawer = false
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    sess.title.ifBlank { sess.id.take(8) },
+                                    color = if (sess.id == ocSessionId) clay.accent else clay.onSurface,
+                                    maxLines = 1,
+                                )
+                            }
+                            TextButton(onClick = { ocRenameTarget = sess }) {
+                                Text(tr("Nama", "Rename", "名前"))
+                            }
+                            TextButton(onClick = { ocDeleteTarget = sess }) {
+                                Text(tr("Hapus", "Delete", "削除"), color = clay.danger)
+                            }
                         }
                     }
                     Text(
                         tr(
-                            "Rename/hapus sesi OpenCode belum tersedia di sini.",
-                            "Renaming/deleting OpenCode sessions is not available here yet.",
-                            "OpenCode セッションの名前変更/削除はまだ利用できません。",
+                            "Hapus hanya menyembunyikan sesi dari perangkat ini.",
+                            "Delete only hides the session on this device.",
+                            "削除はこの端末からセッションを非表示にします。",
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = clay.muted,
@@ -526,6 +554,60 @@ fun ChatScreen(vm: MainViewModel) {
                 onAnswer = { choice -> vm.answerQuestion(request.id, choice) },
                 sessionTitle = questionSession?.title,
                 fromOtherSession = request.sessionId.isNotBlank() && request.sessionId != currentId,
+            )
+        }
+
+        ocRenameTarget?.let { target ->
+            var renameDraft by remember(target.id) { mutableStateOf(target.title) }
+            AlertDialog(
+                onDismissRequest = { ocRenameTarget = null },
+                title = { Text(tr("Ganti nama sesi", "Rename session", "セッション名を変更")) },
+                text = {
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it },
+                        label = { Text(tr("Nama", "Name", "名前")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        vm.renameOpenCodeSession(target.id, renameDraft)
+                        ocRenameTarget = null
+                    }) { Text(tr("Simpan", "Save", "保存")) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { ocRenameTarget = null }) {
+                        Text(tr("Batal", "Cancel", "キャンセル"))
+                    }
+                },
+            )
+        }
+
+        ocDeleteTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { ocDeleteTarget = null },
+                title = { Text(tr("Hapus sesi OpenCode?", "Delete OpenCode session?", "OpenCode セッションを削除しますか？")) },
+                text = {
+                    Text(tr(
+                        "Sesi hanya disembunyikan dari daftar di perangkat ini.",
+                        "The session is only hidden from the list on this device.",
+                        "セッションはこの端末の一覧から非表示になります。",
+                    ))
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        vm.hideOpenCodeSession(target.id)
+                        ocDeleteTarget = null
+                        drawer = false
+                    }) { Text(tr("Hapus", "Delete", "削除"), color = clay.danger) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { ocDeleteTarget = null }) {
+                        Text(tr("Batal", "Cancel", "キャンセル"))
+                    }
+                },
             )
         }
 

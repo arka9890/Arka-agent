@@ -2,8 +2,11 @@ package com.arka.agent
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
+import android.util.Base64
 import android.os.Build
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.arka.agent.core.ApprovalRequest
@@ -16,6 +19,9 @@ import com.arka.agent.core.FileInfo
 import com.arka.agent.core.Message
 import com.arka.agent.core.OpenCodeChatItem
 import com.arka.agent.core.OpenCodeEngineStatus
+import com.arka.agent.core.OpenCodeFormFieldUi
+import com.arka.agent.core.OpenCodeFormOptionUi
+import com.arka.agent.core.OpenCodeFormUi
 import com.arka.agent.core.OpenCodeIntegrationUi
 import com.arka.agent.core.OpenCodeModelUi
 import com.arka.agent.core.OpenCodeOAuthAttemptUi
@@ -26,6 +32,7 @@ import com.arka.agent.core.Provider
 import com.arka.agent.core.ProviderStats
 import com.arka.agent.core.QuestionRequest
 import com.arka.agent.core.Session
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.collect
@@ -254,6 +262,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _ocPendingPermission = MutableStateFlow<OpenCodePermissionUi?>(null)
     val ocPendingPermission: StateFlow<OpenCodePermissionUi?> = _ocPendingPermission.asStateFlow()
+
+    private val _ocPendingQuestion = MutableStateFlow<OpenCodeFormUi?>(null)
+    val ocPendingQuestion: StateFlow<OpenCodeFormUi?> = _ocPendingQuestion.asStateFlow()
+
+    /** Override judul sesi OpenCode (lokal perangkat, bukan dari server). */
+    private val _ocTitles = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** Sesi OpenCode yang disembunyikan dari daftar di perangkat ini. */
+    private val _ocHiddenIds = MutableStateFlow<Set<String>>(emptySet())
 
     /** Permintaan stop dari UI untuk loop kirim yang sedang berjalan. */
     @Volatile
@@ -1251,7 +1268,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .onSuccess { _ocMessages.value = it }
     }
 
-    fun sendOpenCodeChat(text: String) {
+    fun sendOpenCodeChat(
+        text: String,
+        attachments: List<AttachmentRef> = emptyList(),
+        replyText: String? = null,
+    ) {
         val q = text.trim()
         if (q.isEmpty() || _ocBusy.value) return
         _ocBusy.value = true
@@ -1285,15 +1306,44 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         repo.opencodeHttp("POST", "/api/session/$sid/model", body, 30)
                     }
                 }
-                val body = org.json.JSONObject().put("text", q).toString()
-                repo.opencodeHttp("POST", "/api/session/$sid/prompt", body, 30)
+                val quoted = replyText?.let { r ->
+                    r.split(' ', '\n', '\t', '\r')
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                        .take(200)
+                }?.takeIf { it.isNotBlank() }
+                val finalText = if (quoted != null) {
+                    "> Kutipan pesan sebelumnya:\n> $quoted\n\n$q"
+                } else {
+                    q
+                }
+                val filesJson = org.json.JSONArray()
+                for (ref in attachments) {
+                    runCatching {
+                        val bytes = withContext(Dispatchers.IO) { readAttachmentBytes(ref) }
+                            ?: throw IllegalStateException("tidak terbaca")
+                        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        filesJson.put(
+                            org.json.JSONObject()
+                                .put("uri", "data:${mimeForAttachment(ref)};base64,$b64")
+                                .put("name", ref.name),
+                        )
+                    }.onFailure {
+                        notify("Lampiran ${ref.name} dilewati: ${it.message}")
+                    }
+                }
+                val bodyObj = org.json.JSONObject().put("text", finalText)
+                if (filesJson.length() > 0) bodyObj.put("files", filesJson)
+                repo.opencodeHttp("POST", "/api/session/$sid/prompt", bodyObj.toString(), 30)
                 val deadline = System.currentTimeMillis() + 900_000
                 while (!ocInterrupt && System.currentTimeMillis() < deadline) {
                     runCatching { fetchOpenCodeMessages(sid) }
                         .onSuccess { _ocMessages.value = it }
                     val perm = runCatching { fetchOpenCodePermission(sid) }.getOrNull()
                     _ocPendingPermission.value = perm
-                    if (perm == null) {
+                    val form = runCatching { fetchOpenCodeForm(sid) }.getOrNull()
+                    _ocPendingQuestion.value = form
+                    if (perm == null && form == null) {
                         val active = runCatching { fetchOpenCodeActive() }
                             .getOrDefault(emptySet())
                         if (sid !in active) break
@@ -1312,6 +1362,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 _ocBusy.value = false
                 _ocPendingPermission.value = null
+                _ocPendingQuestion.value = null
                 refreshOpenCodeSessions(selectFirst = false)
             }
         }
@@ -1500,6 +1551,123 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return id
     }
 
+    private suspend fun fetchOpenCodeForm(sessionId: String): OpenCodeFormUi? {
+        val raw = repo.opencodeHttp("GET", "/api/session/$sessionId/form", "", 10)
+        val arr = dataArrayOf(raw) ?: return null
+        if (arr.length() == 0) return null
+        val o = arr.optJSONObject(0) ?: return null
+        val id = o.optString("id")
+        if (id.isBlank()) return null
+        val fieldsArr = o.optJSONArray("fields") ?: return null
+        val fields = mutableListOf<OpenCodeFormFieldUi>()
+        for (j in 0 until fieldsArr.length()) {
+            val f = fieldsArr.optJSONObject(j) ?: continue
+            if (f.optBoolean("hidden")) continue
+            val key = f.optString("key")
+            if (key.isBlank()) continue
+            val optsArr = f.optJSONArray("options")
+            val options = mutableListOf<OpenCodeFormOptionUi>()
+            if (optsArr != null) {
+                for (k in 0 until optsArr.length()) {
+                    val op = optsArr.optJSONObject(k) ?: continue
+                    val v = op.optString("value")
+                    if (v.isBlank()) continue
+                    options.add(
+                        OpenCodeFormOptionUi(
+                            label = op.optString("label").ifBlank { v },
+                            value = v,
+                        ),
+                    )
+                }
+            }
+            fields.add(
+                OpenCodeFormFieldUi(
+                    key = key,
+                    title = f.optString("title").ifBlank { f.optString("description") }
+                        .ifBlank { key },
+                    description = f.optString("description"),
+                    type = f.optString("type").ifBlank { "string" },
+                    options = options,
+                    required = f.optBoolean("required"),
+                ),
+            )
+        }
+        if (fields.isEmpty()) return null
+        return OpenCodeFormUi(id = id, sessionId = sessionId, fields = fields)
+    }
+
+    /** Jawab form question v2 yang sedang menunggu jawaban pengguna. */
+    fun answerOpenCodeQuestion(answers: Map<String, List<String>>) =
+        viewModelScope.launch {
+            val form = _ocPendingQuestion.value ?: return@launch
+            runCatching {
+                val answer = org.json.JSONObject()
+                for (field in form.fields) {
+                    val labels = answers[field.key].orEmpty().filter { it.isNotBlank() }
+                    val values = labels.map { lbl ->
+                        field.options.firstOrNull { it.label == lbl }?.value ?: lbl
+                    }
+                    when (field.type) {
+                        "multiselect" ->
+                            if (values.isNotEmpty()) {
+                                answer.put(field.key, org.json.JSONArray(values))
+                            }
+                        "boolean" ->
+                            answer.put(
+                                field.key,
+                                values.firstOrNull()?.toBooleanStrictOrNull() ?: false,
+                            )
+                        "number" ->
+                            answer.put(field.key, values.firstOrNull()?.toDoubleOrNull() ?: 0.0)
+                        "integer" ->
+                            answer.put(field.key, values.firstOrNull()?.toLongOrNull() ?: 0L)
+                        else -> values.firstOrNull()?.let { answer.put(field.key, it) }
+                    }
+                }
+                val body = org.json.JSONObject().put("answer", answer).toString()
+                repo.opencodeHttp(
+                    "POST",
+                    "/api/session/${form.sessionId}/form/${form.id}/reply",
+                    body,
+                    30,
+                )
+            }.onSuccess { _ocPendingQuestion.value = null }
+                .onFailure { notify(it.message ?: "Gagal menjawab pertanyaan") }
+        }
+
+    /** Baca bytes lampiran SAF dengan batas 6 MiB per berkas. */
+    private fun readAttachmentBytes(ref: AttachmentRef): ByteArray? {
+        val uri = Uri.parse(ref.uri)
+        val input = appContext.contentResolver.openInputStream(uri) ?: return null
+        input.use {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = it.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > 6L * 1024 * 1024) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private fun mimeForAttachment(ref: AttachmentRef): String {
+        val uri = Uri.parse(ref.uri)
+        appContext.contentResolver.getType(uri)?.let { return it }
+        val ext = ref.name.substringAfterLast('.', "").lowercase()
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        return when (ref.kind) {
+            "image" -> "image/png"
+            "video" -> "video/mp4"
+            "audio" -> "audio/mpeg"
+            "text" -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
+
     private suspend fun fetchOpenCodeMessages(sessionId: String): List<OpenCodeChatItem> {
         val raw = repo.opencodeHttp(
             "GET",
@@ -1512,14 +1680,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun parseOpenCodeSessions(raw: String): List<OpenCodeSessionUi> {
         val arr = dataArrayOf(raw) ?: return emptyList()
+        val saved = _settings.value
+        _ocTitles.value = saved.entries
+            .filter { it.key.startsWith("oc_title_") && it.value.isNotBlank() }
+            .associate { it.key.removePrefix("oc_title_") to it.value }
+        _ocHiddenIds.value = saved.entries
+            .filter { it.key.startsWith("oc_hidden_") && it.value == "1" }
+            .map { it.key.removePrefix("oc_hidden_") }
+            .toSet()
         val out = mutableListOf<OpenCodeSessionUi>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val id = o.optString("id")
-            if (id.isBlank()) continue
-            out.add(OpenCodeSessionUi(id = id, title = o.optString("title")))
+            if (id.isBlank() || id in _ocHiddenIds.value) continue
+            val title = _ocTitles.value[id] ?: o.optString("title")
+            out.add(OpenCodeSessionUi(id = id, title = title))
         }
         return out
+    }
+
+    /** Ganti nama sesi OpenCode (override lokal, sama seperti Arkacode). */
+    fun renameOpenCodeSession(sessionId: String, title: String) {
+        val clean = title.trim().take(80)
+        _ocTitles.value = if (clean.isEmpty()) {
+            _ocTitles.value - sessionId
+        } else {
+            _ocTitles.value + (sessionId to clean)
+        }
+        _ocSessions.value = _ocSessions.value.map {
+            if (it.id == sessionId) it.copy(title = clean) else it
+        }
+        updateSetting("oc_title_$sessionId", clean)
+    }
+
+    /** Sembunyikan sesi OpenCode dari daftar perangkat ini (bukan hapus server). */
+    fun hideOpenCodeSession(sessionId: String) {
+        _ocHiddenIds.value = _ocHiddenIds.value + sessionId
+        updateSetting("oc_hidden_$sessionId", "1")
+        if (_ocSessionId.value == sessionId) {
+            _ocSessionId.value = null
+            _ocMessages.value = emptyList()
+            _currentSessionId.value?.let { arkaId ->
+                if (_settings.value["oc_session_for_$arkaId"] == sessionId) {
+                    updateSetting("oc_session_for_$arkaId", "")
+                }
+            }
+        }
+        _ocSessions.value = _ocSessions.value.filter { it.id != sessionId }
     }
 
     private fun dataArrayOf(raw: String): org.json.JSONArray? {

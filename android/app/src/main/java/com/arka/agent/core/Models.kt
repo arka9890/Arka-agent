@@ -200,6 +200,28 @@ data class OpenCodeOAuthAttemptUi(
     val integrationId: String = "",
 )
 
+/** Satu field form pertanyaan (question tool v2) dari server OpenCode. */
+data class OpenCodeFormOptionUi(
+    val label: String,
+    val value: String,
+)
+
+data class OpenCodeFormFieldUi(
+    val key: String,
+    val title: String,
+    val description: String = "",
+    val type: String = "string",
+    val options: List<OpenCodeFormOptionUi> = emptyList(),
+    val required: Boolean = false,
+)
+
+/** Form pertanyaan yang menunggu jawaban pengguna di sesi OpenCode. */
+data class OpenCodeFormUi(
+    val id: String,
+    val sessionId: String,
+    val fields: List<OpenCodeFormFieldUi>,
+)
+
 /** Satu sesi di server OpenCode lokal (panel chat engine). */
 data class OpenCodeSessionUi(
     val id: String,

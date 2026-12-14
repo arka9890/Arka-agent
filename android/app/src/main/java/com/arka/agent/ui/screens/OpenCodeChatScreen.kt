@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.arka.agent.MainViewModel
 import com.arka.agent.core.OpenCodeChatItem
+import com.arka.agent.core.OpenCodeFormUi
 import com.arka.agent.ui.components.ClayCard
 import com.arka.agent.ui.theme.Space
 import com.arka.agent.ui.theme.clay
@@ -218,6 +221,7 @@ fun OpenCodeChatScreen(vm: MainViewModel, onClose: () -> Unit) {
 fun OpenCodeMessageList(
     messages: List<OpenCodeChatItem>,
     modifier: Modifier = Modifier,
+    onReplyClick: ((OpenCodeChatItem) -> Unit)? = null,
 ) {
     LazyColumn(
         modifier = modifier,
@@ -238,13 +242,82 @@ fun OpenCodeMessageList(
             }
         }
         items(messages, key = { it.id }) { item ->
-            OpenCodeBubble(item)
+            OpenCodeBubble(
+                item,
+                onReply = if (onReplyClick != null) ({ onReplyClick(item) }) else null,
+            )
+        }
+    }
+}
+
+/** Kartu form pertanyaan (question tool v2) yang menunggu jawaban. */
+@Composable
+fun OpenCodeFormCard(
+    form: OpenCodeFormUi,
+    onSubmit: (Map<String, List<String>>) -> Unit,
+) {
+    var texts by remember(form.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var selections by remember(form.id) { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    ClayCard(Modifier.fillMaxWidth()) {
+        Text(
+            tr("Pertanyaan OpenCode", "OpenCode question", "OpenCode の質問"),
+            style = MaterialTheme.typography.labelMedium,
+            color = clay.accent,
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 300.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            form.fields.forEach { field ->
+                Spacer(Modifier.height(Space.xs))
+                Text(field.title, style = MaterialTheme.typography.bodyMedium)
+                if (field.description.isNotBlank() && field.description != field.title) {
+                    Text(
+                        field.description,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = clay.muted,
+                    )
+                }
+                if (field.options.isNotEmpty()) {
+                    field.options.forEach { opt ->
+                        val selected = selections[field.key]?.contains(opt.label) == true
+                        TextButton(onClick = {
+                            val cur = selections[field.key].orEmpty()
+                            val next = if (field.type == "multiselect") {
+                                if (selected) cur - opt.label else cur + opt.label
+                            } else {
+                                listOf(opt.label)
+                            }
+                            selections = selections + (field.key to next)
+                        }) {
+                            Text((if (selected) "✓ " else "") + opt.label)
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = texts[field.key].orEmpty(),
+                        onValueChange = { texts = texts + (field.key to it) },
+                        label = { Text(field.title) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(Space.xs))
+        Button(onClick = {
+            val answers = selections + texts.mapValues { listOf(it.value) }
+            onSubmit(answers)
+        }) {
+            Text(tr("Jawab", "Answer", "回答"))
         }
     }
 }
 
 @Composable
-fun OpenCodeBubble(item: OpenCodeChatItem) {
+fun OpenCodeBubble(item: OpenCodeChatItem, onReply: (() -> Unit)? = null) {
     val isUser = item.kind == "user"
     Box(
         modifier = Modifier.fillMaxWidth(),
@@ -268,6 +341,15 @@ fun OpenCodeBubble(item: OpenCodeChatItem) {
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
                 )
+            }
+            if (onReply != null) {
+                TextButton(onClick = onReply) {
+                    Text(
+                        "↩ " + tr("Balas", "Reply", "返信"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                    )
+                }
             }
         }
     }
