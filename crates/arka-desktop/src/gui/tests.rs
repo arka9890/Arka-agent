@@ -686,6 +686,113 @@ fn kejadian_agent_mengalir_ke_state_chat() {
     assert!(h.state().chat.streaming.is_empty());
 }
 
+/// Kejadian susulan untuk sesi yang sudah dihapus (tombstone) tidak boleh
+/// menghidupkan lagi state runtime-nya (steps/kartu/unread) atau mengganggu
+/// sesi aktif. Finished sesi mati tetap memanggil `keepawake::end()`
+/// (pasangan `begin()` — dipastikan secara konstruksi karena `end()`
+/// dipanggil sebelum gate tombstone di arm Finished); hitungan keepawake
+/// yang proses-global sengaja TIDAK ditegaskan di sini karena test
+/// berjalan paralel.
+#[test]
+fn kejadian_sesi_mati_tidak_menghidupkan_state() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().active_session = Some("s1".into());
+    h.state_mut().chat.activity = "label s1".to_string();
+    h.state_mut().purge_session_runtime("s2");
+    let ctx = h.ctx.clone();
+    let log_awal = h.state().chat.terminal_log.clone();
+
+    // ToolStart/Tool sesi mati (akar + sub-agent): tidak ada langkah yang
+    // dibuat ulang, tidak ada tulisan terminal baru.
+    h.gui.handle(
+        Msg::ToolStart {
+            session: "s2".into(),
+            label: "ls".into(),
+        },
+        &ctx,
+    );
+    h.gui.handle(
+        Msg::Tool {
+            session: "s2:sub1".into(),
+            label: "ls".into(),
+            display: "a.txt".into(),
+        },
+        &ctx,
+    );
+    assert!(h.state().chat.steps_of("s2").is_empty());
+    assert!(h.state().chat.steps_of("s2:sub1").is_empty());
+    assert_eq!(h.state().chat.terminal_log, log_awal);
+
+    // Kartu dari sesi mati tidak masuk antrean dialog.
+    h.gui.handle(
+        Msg::Approval {
+            session: "s2".into(),
+            id: "apv-mati".into(),
+            action: "Jalankan".into(),
+            target: "ls".into(),
+            detail: String::new(),
+            allow_session: false,
+            local: false,
+            oc_session: String::new(),
+        },
+        &ctx,
+    );
+    h.gui.handle(
+        Msg::Question {
+            session: "s2".into(),
+            id: "qst-mati".into(),
+            question: "?".into(),
+            options: vec!["A".into()],
+            files: Vec::new(),
+        },
+        &ctx,
+    );
+    h.gui.handle(
+        Msg::OcForm {
+            session: "s2".into(),
+            form: crate::ocengine::OcForm {
+                id: "form-mati".into(),
+                oc_session: "oc-s2".into(),
+                fields: Vec::new(),
+            },
+        },
+        &ctx,
+    );
+    assert!(h.state().chat.approvals.is_empty());
+    assert!(h.state().chat.questions.is_empty());
+    assert!(h.state().chat.oc_forms.is_empty());
+
+    // Finished sesi mati: tidak ada unread, label sesi aktif utuh.
+    h.gui.handle(
+        Msg::Finished {
+            session: "s2".into(),
+        },
+        &ctx,
+    );
+    assert!(!h.state().chat.unread.contains("s2"));
+    assert_eq!(h.state().chat.activity, "label s1");
+
+    // Sesi latar yang HIDUP selesai: unread ditambahkan, label sesi
+    // aktif tetap tidak tersentuh (B-M1).
+    h.gui.handle(
+        Msg::Finished {
+            session: "s3".into(),
+        },
+        &ctx,
+    );
+    assert!(h.state().chat.unread.contains("s3"));
+    assert_eq!(h.state().chat.activity, "label s1");
+
+    // Sesi aktif selesai: label dibersihkan.
+    h.gui.handle(
+        Msg::Finished {
+            session: "s1".into(),
+        },
+        &ctx,
+    );
+    assert!(h.state().chat.activity.is_empty());
+}
+
 // ── Kriteria "selesai bila" M5 (tab Provider) ───────────────────────────────
 
 fn baris_provider(id: &str, nama: &str, has_key: bool, unreadable: bool) -> ProvRow {

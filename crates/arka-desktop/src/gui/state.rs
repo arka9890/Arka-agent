@@ -381,6 +381,17 @@ pub struct ChatState {
     pub oc_loaded_for: Option<String>,
     /// Kartu form OpenCode yang menunggu jawaban, urut kedatangan.
     pub oc_forms: Vec<OcFormCard>,
+    /// Sesi yang sudah dihapus (`purge_session_runtime`): turn-nya bisa
+    /// masih mengirim kejadian susulan (Delta/Tool/Finished/dll.) yang
+    /// harus dibuang di `handle()` supaya tidak menghidupkan lagi state
+    /// runtime sesi mati. Berisi id AKAR saja; sub-agent `induk:subN`
+    /// dicocokkan lewat [`Self::is_dead_session`].
+    ///
+    /// Tidak pernah dibersihkan: id sesi adalah UUID yang tidak dipakai
+    /// ulang, jadi entri ini tidak akan pernah menunjuk sesi hidup.
+    /// Pertumbuhannya satu entri per sesi yang dihapus selama aplikasi
+    /// berjalan — dapat diabaikan dibanding manfaatnya.
+    pub dead_sessions: HashSet<String>,
 }
 
 impl Default for ChatState {
@@ -415,6 +426,7 @@ impl Default for ChatState {
             oc_messages: Vec::new(),
             oc_loaded_for: None,
             oc_forms: Vec::new(),
+            dead_sessions: HashSet::new(),
         }
     }
 }
@@ -492,6 +504,22 @@ impl ChatState {
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
+
+    /// True bila sesi ini (atau induknya, untuk sub-agent `induk:subN`)
+    /// sudah dihapus. Dipakai `handle()` untuk membuang kejadian susulan
+    /// sesi mati sebelum kejadian itu menghidupkan lagi state runtime-nya.
+    pub fn is_dead_session(&self, session: &str) -> bool {
+        self.dead_sessions.contains(root_session_id(session))
+    }
+}
+
+/// Id sesi induk dari id sesi/sub-agent (`induk:subN` → `induk`), sama
+/// seperti `root_session()` pada kartu approval/pertanyaan.
+fn root_session_id(session: &str) -> &str {
+    session
+        .split_once(":sub")
+        .map(|(r, _)| r)
+        .unwrap_or(session)
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -1894,16 +1922,33 @@ impl AppState {
     /// [`Self::delete_session`] — helper ini hanya menyentuh state
     /// `AppState`/`ChatState` supaya bisa diuji tanpa database.
     ///
-    /// `was_active` menentukan apakah label aktivitas global dibersihkan
-    /// dan pandangan sesi aktif (active_session/messages/streaming)
-    /// dikosongkan: label itu milik sesi aktif/terakhir yang berprogres,
-    /// jadi menghapus sesi LATAR tidak boleh memadamkannya.
-    pub fn purge_session_runtime(&mut self, id: &str, was_active: bool) {
-        // 1. Hentikan turn engine sesi ini (sesi lain tidak terpengaruh).
+    /// Sesi juga ditandai mati di `chat.dead_sessions` (id AKAR) supaya
+    /// kejadian susulan dari turn yang dibatalkan — yang bisa tiba
+    /// sesudah purge — dibuang `handle()` alih-alih menghidupkan lagi
+    /// steps/kartu/unread sesi ini. Entri tidak pernah dihapus: id sesi
+    /// adalah UUID yang tidak dipakai ulang.
+    ///
+    /// Apakah sesi ini yang sedang aktif diturunkan dari
+    /// `active_session` di sini, bukan parameter pemanggil: hanya bila
+    /// sesi aktif label aktivitas global dibersihkan dan pandangan sesi
+    /// aktif (active_session/messages/streaming) dikosongkan — label itu
+    /// milik sesi aktif/terakhir yang berprogres, jadi menghapus sesi
+    /// LATAR tidak boleh memadamkannya.
+    pub fn purge_session_runtime(&mut self, id: &str) {
+        let was_active = self.active_session.as_deref() == Some(id);
+        // 1. Tandai mati (id akar) dulu: kejadian susulan turn ini dari
+        //    titik ini dibuang handle(). Tidak pernah dibersihkan
+        //    kembali — id sesi adalah UUID yang tidak dipakai ulang.
+        self.chat
+            .dead_sessions
+            .insert(root_session_id(id).to_string());
+        // 2. Hentikan turn engine sesi ini (sesi lain tidak terpengaruh).
         self.chat.engine.cancel(id);
-        // 2. Langkah aktivitas per sesi, termasuk kunci "#<indeks>" di
+        // 3. Langkah aktivitas per sesi, termasuk kunci "#<indeks>" di
         //    open_steps — pola yang sama dengan pembersihan awal turn
         //    di send(). Kunci sub-agent ("<id>:subN") ikut dibuang.
+        //    Prefix selalu menyertakan pemisah (`#`/`:sub`) sehingga id
+        //    yang menjadi awalan id lain ("a" vs "ab") tidak ikut terhapus.
         self.chat.steps.remove(id);
         let sub_prefix = format!("{id}:sub");
         self.chat.steps.retain(|k, _| !k.starts_with(&sub_prefix));
@@ -1911,14 +1956,14 @@ impl AppState {
         self.chat
             .open_steps
             .retain(|k| k != id && !k.starts_with(&prefix) && !k.starts_with(&sub_prefix));
-        // 3. Kartu antrean milik sesi ini (termasuk sub-agent-nya) supaya
+        // 4. Kartu antrean milik sesi ini (termasuk sub-agent-nya) supaya
         //    tidak menggantung di kepala dialog untuk sesi yang mati.
         self.chat.approvals.retain(|c| c.root_session() != id);
         self.chat.questions.retain(|c| c.root_session() != id);
         self.chat.oc_forms.retain(|c| c.session != id);
-        // 4. Badge belum-dibaca sesi ini.
+        // 5. Badge belum-dibaca sesi ini.
         self.chat.unread.remove(id);
-        // 5. Pandangan OpenCode lokal hanya dibuang bila menunjuk sesi ini.
+        // 6. Pandangan OpenCode lokal hanya dibuang bila menunjuk sesi ini.
         if self.chat.oc_loaded_for.as_deref() == Some(id) {
             self.chat.oc_loaded_for = None;
             self.chat.oc_messages.clear();
@@ -1936,8 +1981,7 @@ impl AppState {
             self.notify(e);
             return;
         }
-        let was_active = self.active_session.as_deref() == Some(id);
-        self.purge_session_runtime(id, was_active);
+        self.purge_session_runtime(id);
         crate::ocengine::clear_mapped_session(id);
         self.refresh_sessions();
     }
@@ -3087,7 +3131,7 @@ mod tests {
         s.chat.oc_messages = vec![pesan_view("m-oc")];
         s.chat.oc_loaded_for = Some("hapus".to_string());
 
-        s.purge_session_runtime("hapus", true);
+        s.purge_session_runtime("hapus");
 
         // Milik sesi yang dihapus: hilang semua.
         assert_eq!(s.active_session, None);
@@ -3103,6 +3147,12 @@ mod tests {
         assert!(!s.chat.unread.contains("hapus"));
         assert_eq!(s.chat.oc_loaded_for, None);
         assert!(s.chat.oc_messages.is_empty());
+        // Sesi ditandai mati (tombstone) supaya kejadian susulan dari
+        // turn yang dibatalkan dibuang handle(), bukan menghidupkan
+        // lagi state di atas.
+        assert!(s.chat.is_dead_session("hapus"));
+        assert!(s.chat.is_dead_session("hapus:sub2"));
+        assert!(!s.chat.is_dead_session("tetap"));
 
         // Milik sesi lain: utuh semua.
         assert_eq!(s.chat.steps_of("tetap").len(), 1);
@@ -3128,7 +3178,7 @@ mod tests {
         s.chat.oc_messages = vec![pesan_view("m-oc")];
         s.chat.oc_loaded_for = Some("tetap".to_string());
 
-        s.purge_session_runtime("hapus", false);
+        s.purge_session_runtime("hapus");
 
         assert_eq!(s.active_session.as_deref(), Some("tetap"));
         assert_eq!(s.chat.messages.len(), 1);
@@ -3144,5 +3194,46 @@ mod tests {
         assert!(s.chat.oc_forms.iter().all(|c| c.session != "hapus"));
         assert!(!s.chat.unread.contains("hapus"));
         assert!(s.chat.unread.contains("tetap"));
+        assert!(s.chat.is_dead_session("hapus"));
+        assert!(!s.chat.is_dead_session("tetap"));
+    }
+
+    /// Tabrakan awalan: menghapus sesi "a" tidak boleh ikut menghapus
+    /// sesi "ab" (termasuk sub-agent-nya), sementara kunci milik "a"
+    /// sendiri dan sub-agent-nya ("a:sub1") harus hilang semua.
+    #[test]
+    fn purge_tidak_tabrakan_awalan_id() {
+        let mut s = state_untuk_provider();
+        for sid in ["a", "a:sub1", "ab", "ab:sub1"] {
+            s.chat.push_step(sid, "langkah", 1.0);
+        }
+        for key in ["a", "a#0", "a:sub1#0", "ab", "ab#0", "ab:sub1#0"] {
+            s.chat.open_steps.insert(key.to_string());
+        }
+        // "ab" yang aktif: purge "a" harus menurunkan was_active=false.
+        s.active_session = Some("ab".to_string());
+
+        s.purge_session_runtime("a");
+
+        // Milik "a" dan sub-agent-nya: hilang.
+        assert!(s.chat.steps_of("a").is_empty());
+        assert!(s.chat.steps_of("a:sub1").is_empty());
+        assert!(!s.chat.open_steps.contains("a"));
+        assert!(!s.chat.open_steps.contains("a#0"));
+        assert!(!s.chat.open_steps.contains("a:sub1#0"));
+
+        // Milik "ab" dan sub-agent-nya: utuh.
+        assert_eq!(s.chat.steps_of("ab").len(), 1);
+        assert_eq!(s.chat.steps_of("ab:sub1").len(), 1);
+        assert!(s.chat.open_steps.contains("ab"));
+        assert!(s.chat.open_steps.contains("ab#0"));
+        assert!(s.chat.open_steps.contains("ab:sub1#0"));
+
+        // Tombstone hanya untuk "a" (akar); "ab" tetap hidup.
+        assert!(s.chat.is_dead_session("a"));
+        assert!(s.chat.is_dead_session("a:sub9"));
+        assert!(!s.chat.is_dead_session("ab"));
+        assert!(!s.chat.is_dead_session("ab:sub1"));
+        assert_eq!(s.active_session.as_deref(), Some("ab"));
     }
 }

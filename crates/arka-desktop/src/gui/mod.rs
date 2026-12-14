@@ -414,6 +414,33 @@ impl ArkaGui {
     fn handle(&mut self, m: Msg, ctx: &egui::Context) {
         let active = self.state.active_session.clone();
         let now = ctx.input(|i| i.time);
+        // Sesi mati (sudah dihapus, lihat `purge_session_runtime`): turn
+        // yang dibatalkan masih bisa mengirim kejadian susulan. Semua
+        // kejadian untuk sesi mati dibuang di sini supaya tidak
+        // menghidupkan lagi steps/kartu/unread sesi itu atau mengganggu
+        // sesi aktif — KECUALI Finished, yang harus tetap sampai ke
+        // arm-nya agar `keepawake::end()` terpanggil tepat sekali
+        // (turn itu sudah `begin()`; melewatkannya membocorkan refcount
+        // penjaga selamanya).
+        let event_session = match &m {
+            Msg::Delta { session, .. }
+            | Msg::Done { session, .. }
+            | Msg::Error { session, .. }
+            | Msg::Tool { session, .. }
+            | Msg::ToolStart { session, .. }
+            | Msg::Progress { session, .. }
+            | Msg::Output { session, .. }
+            | Msg::Approval { session, .. }
+            | Msg::OcMessages { session, .. }
+            | Msg::OcForm { session, .. }
+            | Msg::Question { session, .. }
+            | Msg::Finished { session } => Some(session.as_str()),
+        };
+        if event_session.is_some_and(|s| self.state.chat.is_dead_session(s))
+            && !matches!(&m, Msg::Finished { .. })
+        {
+            return;
+        }
         match m {
             Msg::Delta { session, text } => {
                 if active.as_deref() == Some(session.as_str()) {
@@ -546,9 +573,28 @@ impl ArkaGui {
                 });
             }
             Msg::Finished { session } => {
+                // `end()` TIDAK bergantung pada status sesi: turn ini sudah
+                // `begin()` sebelum sesi sempat dihapus, jadi pasangan
+                // refcount penjaga harus ditutup tepat sekali di sini —
+                // termasuk untuk sesi mati (tombstone). Semua efek lain
+                // di bawah hanya untuk sesi hidup.
                 crate::keepawake::end();
+                if self.state.chat.is_dead_session(&session) {
+                    // Sesi sudah dihapus di tengah turn: tidak ada efek
+                    // lain. Jangan hidupkan unread, jangan kosongkan
+                    // label aktivitas sesi aktif, jangan muat ulang
+                    // pesan, jangan sentuh antrean kartu (sudah
+                    // dibersihkan `purge_session_runtime`).
+                    return;
+                }
                 self.state.chat.finish_all_steps(&session, now);
-                self.state.chat.activity.clear();
+                // Label aktivitas global hanya milik sesi aktif (sama
+                // seperti guard Delta/Done di atas): sesi LATAR yang
+                // selesai lebih dulu tidak boleh memadamkan label sesi
+                // yang sedang dibuka.
+                if active.as_deref() == Some(session.as_str()) {
+                    self.state.chat.activity.clear();
+                }
                 // Kartu izin/form lokal milik sesi yang baru selesai tidak
                 // boleh menggantung: turn-nya sudah berakhir.
                 self.state
