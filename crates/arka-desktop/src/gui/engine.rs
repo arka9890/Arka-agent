@@ -217,18 +217,27 @@ struct OcCancelSlot {
 /// (satu-satunya pemicu `keepawake::end()` di `gui/mod.rs`), pencabutan dari
 /// `running`, dan pencabutan flag OpenCode lokal selalu terjadi persis
 /// sekali per `keepawake::begin()` — termasuk saat badan thread panic.
+/// `Finished` hanya dikirim bila `begin()` sudah dipanggil (`began`): drop
+/// sebelum itu (kegagalan di jalur start sebelum begin) tetap mencabut entri
+/// state, tetapi tidak mengirim `Finished` yatim yang di `mod.rs` akan
+/// memanggil `keepawake::end()` milik hitungan putaran lain.
 ///
 /// Urutan di dalam cleanup (M-9a): `Finished` dikirim *saat memegang* kunci
 /// `running` (dan `oc_cancels`), baru entri dicabut, kunci dilepas terakhir.
 /// Pengamat tidak bisa melihat keadaan setengah jalan: `is_running`/start
 /// berikutnya memblok sebentar di kunci itu, lalu melihat sesi sudah bebas
-/// *dengan* `Finished` sudah terantre. Channel mpsc adalah FIFO per
-/// pengirim, jadi `Finished` putaran N pasti ter-drain sebelum pesan
-/// putaran N+1 mana pun — handler `Finished` di `mod.rs` (tanpa diskriminasi
-/// generasi putaran) tidak pernah menimpa state N+1 yang sudah terbentuk
-/// dari pesan-pesannya. Melepas `running` sebelum mengirim `Finished`
-/// justru membuka jendela di mana N+1 bisa mulai dan pesannya terantre
-/// *sebelum* `Finished`-N yang tertunda.
+/// *dengan* `Finished` sudah terantre. Invariant urutannya adalah urutan
+/// enqueue channel, bukan waktu drain UI: karena `Finished` putaran N
+/// terantre saat kunci `running` masih dipegang, pendaftaran putaran N+1
+/// (yang membutuhkan kunci itu) — dan karenanya setiap pesan N+1 — terantre
+/// *setelah* `Finished`-N. Channel mpsc mempertahankan urutan FIFO itu saat
+/// drain kapan pun UI melakukannya, termasuk bila send N+1 terjadi di
+/// tengah frame sebelum poll berikutnya; jadi handler `Finished` di
+/// `mod.rs` memproses cleanup N sebelum pesan mana pun dari N+1 dalam
+/// urutan channel, dan tidak menimpa state yang terbentuk dari pesan-pesan
+/// N+1 itu. Melepas `running` sebelum mengirim `Finished` justru membuka
+/// jendela di mana N+1 bisa mulai dan pesannya terantre *sebelum*
+/// `Finished`-N yang tertunda.
 struct TurnGuard {
     session: String,
     tx: Sender<Msg>,
@@ -236,6 +245,7 @@ struct TurnGuard {
     running: Arc<Mutex<HashSet<String>>>,
     oc_cancels: Option<OcCancelSlot>,
     done: bool,
+    began: bool,
 }
 
 impl TurnGuard {
@@ -253,6 +263,7 @@ impl TurnGuard {
             running,
             oc_cancels,
             done: false,
+            began: false,
         }
     }
 
@@ -266,7 +277,7 @@ impl TurnGuard {
         // lalu `Finished` tetap dikirim supaya keepawake seimbang. Di jalur
         // normal thread ini tidak panic (panic internal yang sudah ditangkap
         // pemanggil membuat `panicking()` false lagi di sini).
-        if std::thread::panicking() {
+        if std::thread::panicking() && self.began {
             let _ = self.tx.send(Msg::Error {
                 session: self.session.clone(),
                 message:
@@ -282,9 +293,13 @@ impl TurnGuard {
             let mut oc_g = self.oc_cancels.as_ref().map(|slot| lock_recover(&slot.map));
             // Channel-nya unbounded: send tidak memblokir penerima, jadi
             // aman dilakukan sambil memegang kunci (lihat dok. struct).
-            let _ = self.tx.send(Msg::Finished {
-                session: self.session.clone(),
-            });
+            // Hanya bila begin() sudah dipanggil: `Finished` adalah pasangan
+            // satu-satunya untuk end() keepawake di mod.rs.
+            if self.began {
+                let _ = self.tx.send(Msg::Finished {
+                    session: self.session.clone(),
+                });
+            }
             running_g.remove(&self.session);
             if let Some(slot) = &self.oc_cancels {
                 if let Some(oc_g) = oc_g.as_mut() {
@@ -366,7 +381,7 @@ impl Engine {
         // Guard dibuat sebelum begin(): kalau spawn gagal, closure yang
         // gagal dibuat ikut ter-drop dan guard tetap mengirim tepat satu
         // `Finished` — pasangan begin() yang selalu ada.
-        let guard = TurnGuard::new(
+        let mut guard = TurnGuard::new(
             sid.clone(),
             self.tx.clone(),
             ctx.clone(),
@@ -375,11 +390,15 @@ impl Engine {
         );
         // Cegah Windows tidur selama balasan mengalir. Reference-counted,
         // jadi beberapa sesi paralel aman; pasangannya ada di `Msg::Finished`
-        // yang dikirim `TurnGuard` tepat sekali.
+        // yang dikirim `TurnGuard` tepat sekali. `began` disetel tepat
+        // sebelum begin() agar guard hanya mengirim Finished sebagai
+        // pasangannya.
+        guard.began = true;
         crate::keepawake::begin();
 
         let tx = self.tx.clone();
-        let _ = std::thread::Builder::new()
+        let err_session = sid.clone();
+        let spawn_result = std::thread::Builder::new()
             .name("arka-chat".into())
             .spawn(move || {
                 // Hidup sampai akhir closure: jatuh di sini pada jalur
@@ -392,6 +411,19 @@ impl Engine {
                 // di Drop `_guard`.
                 let _ = agent::chat(req, &ev);
             });
+        if let Err(e) = spawn_result {
+            // Closure yang tidak sempat berjalan sudah ter-drop di pemanggil
+            // sini, jadi guard-nya sudah mengantrekan tepat satu `Finished`
+            // (pasangan begin di atas). Error ini terantre setelahnya;
+            // handler `Msg::Error` di mod.rs tetap memprosesnya sesudah
+            // `Finished` (finish_all_steps + notify/clear bila sesi aktif),
+            // sehingga kegagalan spawn tidak tampil sebagai putaran kosong
+            // yang diam. Repaint sudah diminta cleanup guard saat drop.
+            let _ = self.tx.send(Msg::Error {
+                session: err_session,
+                message: format!("Putaran chat tidak dapat dimulai: {e}. Silakan coba lagi."),
+            });
+        }
     }
 
     /// Mulai satu turn lewat engine OpenCode lokal di thread latar. Kembali
@@ -410,7 +442,7 @@ impl Engine {
         // kegagalan apa pun setelah registrasi running tetap dibersihkan
         // Drop guard. Sisip flag aman sesudah guard karena gate duplikat
         // (`running`) sudah terpasang di atas.
-        let guard = TurnGuard::new(
+        let mut guard = TurnGuard::new(
             sid.clone(),
             self.tx.clone(),
             ctx.clone(),
@@ -421,10 +453,14 @@ impl Engine {
             }),
         );
         lock_recover(&self.oc_cancels).insert(sid.clone(), Arc::clone(&cancel));
+        // Sama seperti `start`: `began` tepat sebelum begin(), supaya drop
+        // guard sebelum titik ini tidak mengirim Finished yatim.
+        guard.began = true;
         crate::keepawake::begin();
 
         let tx = self.tx.clone();
-        let _ = std::thread::Builder::new()
+        let err_session = sid.clone();
+        let spawn_result = std::thread::Builder::new()
             .name("arka-chat-local".into())
             .spawn(move || {
                 // Cleanup terminal (`Finished` + cabut running/oc_cancels)
@@ -473,6 +509,16 @@ impl Engine {
                 }
                 // `Finished`/pencabutan state: Drop `_guard` tepat setelah ini.
             });
+        if let Err(e) = spawn_result {
+            // Sama seperti `start`: closure yang gagal spawn sudah ter-drop
+            // di pemanggil, guard-nya sudah mengantrekan satu `Finished`;
+            // Error berikut terantre setelahnya dan tetap ditampilkan
+            // handler `Msg::Error` di mod.rs (notify + clear bila aktif).
+            let _ = self.tx.send(Msg::Error {
+                session: err_session,
+                message: format!("Putaran chat tidak dapat dimulai: {e}. Silakan coba lagi."),
+            });
+        }
     }
 
     /// Hanya untuk test: tandai sesi "sedang menjawab" tanpa thread sungguhan,
@@ -569,7 +615,7 @@ mod tests {
             "s1".to_string(),
             Arc::clone(&flag),
         )])));
-        let guard = TurnGuard::new(
+        let mut guard = TurnGuard::new(
             "s1".into(),
             tx,
             Context::default(),
@@ -579,6 +625,10 @@ mod tests {
                 flag: Arc::clone(&flag),
             }),
         );
+        // Helper mensimulasikan titik setelah keepawake::begin() di jalur
+        // start sungguhan, supaya perilaku guard yang sudah mulai sama
+        // seperti sebelumnya. Test khusus pre-begin menyetelnya false lagi.
+        guard.began = true;
         (guard, rx, running, cancels, flag)
     }
 
@@ -600,6 +650,27 @@ mod tests {
         assert!(
             msgs.iter().all(|m| !matches!(m, Msg::Error { .. })),
             "jalur normal tidak boleh mengirim Error: {msgs:?}"
+        );
+        assert!(lock_recover(&running).is_empty());
+        assert!(lock_recover(&cancels).is_empty());
+    }
+
+    #[test]
+    fn guard_tanpa_began_mencabut_entri_tanpa_finished_atau_error() {
+        let (mut guard, rx, running, cancels, _flag) = buat_guard();
+        guard.began = false;
+        // Drop saat unwind pula: tanpa began tidak ada putaran yang perlu
+        // diberi tahu, dan tidak ada begin() yang perlu dipasangkan.
+        let handle = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("panic sebelum began");
+        });
+        assert!(handle.join().is_err(), "thread memang harus panic");
+
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert!(
+            msgs.is_empty(),
+            "pre-begin tidak boleh mengirim Finished/Error yatim: {msgs:?}"
         );
         assert!(lock_recover(&running).is_empty());
         assert!(lock_recover(&cancels).is_empty());
