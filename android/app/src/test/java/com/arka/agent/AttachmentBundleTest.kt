@@ -179,6 +179,14 @@ class AttachmentBundleTest {
     }
 
     @Test
+    fun sanitizeStripsDotSpaceDotSequences() {
+        // Fix round 1 / M-5: trim dan strip titik-depan berselang sampai
+        // stabil — ". .hidden" dulu lolos sebagai ".hidden".
+        assertEquals("hidden", ArkaRepo.sanitizeDisplayName(". .hidden"))
+        assertEquals("foo", ArkaRepo.sanitizeDisplayName(" . ..foo "))
+    }
+
+    @Test
     fun sanitizeKeepsNormalNamesAndStripsControls() {
         assertEquals("normal name.pdf", ArkaRepo.sanitizeDisplayName("normal name.pdf"))
         assertEquals("ab.txt", ArkaRepo.sanitizeDisplayName("a\u0001b.txt"))

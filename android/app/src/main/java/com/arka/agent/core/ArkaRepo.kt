@@ -37,8 +37,10 @@ class ArkaRepo(private val context: Context) {
          * nama berkas aman untuk dipakai sebagai komponen path tunggal.
          *
          * Semantik: ambil komponen terakhir setelah `/` maupun `\`, buang
-         * karakter kontrol, trim spasi ujung dan titik ujung, lalu buang
-         * SEMUA titik di depan. Hasil kosong (input null/kosong/blank,
+         * karakter kontrol, lalu ulangi {trim; buang titik di depan}
+         * sampai stabil (supaya pola campur titik-spasi seperti
+         * `. .hidden` ikut bersih), baru strip titik/spasi ujung dan
+         * trim akhir. Hasil kosong (input null/kosong/blank,
          * hanya kontrol, atau hanya titik seperti `.`/`..`) jatuh ke
          * `"file"`. Jadi: `../evil.txt` -> `evil.txt`, `/abs/path.txt`
          * -> `path.txt`, `..\win.txt` -> `win.txt`, `.hidden` -> `hidden`,
@@ -50,11 +52,17 @@ class ArkaRepo(private val context: Context) {
                 ?.substringAfterLast('/')
                 ?.substringAfterLast('\\')
                 .orEmpty()
-            val cleaned = lastComponent
-                .filter { it.code >= 0x20 && it.code != 0x7F }
-                .trim()
+            var cleaned = lastComponent.filter { it.code >= 0x20 && it.code != 0x7F }
+            // Trim dan strip titik-depan harus berselang-seling sampai
+            // stabil: satu trimStart('.') berhenti di spasi pada pola
+            // ". .hidden", menyisakan titik depan (fix round 1 / M-5).
+            while (true) {
+                val before = cleaned
+                cleaned = cleaned.trim().trimStart('.')
+                if (cleaned == before) break
+            }
+            cleaned = cleaned
                 .trimEnd('.', ' ')
-                .trimStart('.')
                 .trim()
             return cleaned.ifEmpty { "file" }
         }
@@ -452,12 +460,15 @@ class ArkaRepo(private val context: Context) {
      * saat streaming: salinan manual per 8 KB menghitung byte dan abort
      * begitu melewati [MAX_IMPORT_BYTES] yang sama — batas lama lolos
      * untuk ukuran tak dikenal, lalu `readBytes()` menelan seluruh file
-     * ke RAM (AND-T7 / I-13). Abort menghapus berkas tujuan parsial dan
-     * melempar [IllegalArgumentException] yang sama dengan pra-cek,
-     * sehingga notify pemanggil tidak berubah. Nama tujuan selalu
-     * [sanitizeDisplayName] (S-9) dan hasil kanoniknya wajib di dalam
-     * root workspace (pengganti validasi `resolve_at` native yang dulu
-     * menjaga jalur `writeBytes`).
+     * ke RAM (AND-T7 / I-13). Salinan ditulis ke berkas temp saudara
+     * (`<nama>.tmp-part`) dan baru di-rename ke tujuan sesudah sukses,
+     * jadi kegagalan di tengah jalan tidak pernah menimpa salinan lama
+     * yang baik — abort hanya menghapus file temp (fix round 1 / M-3).
+     * Abort melempar [IllegalArgumentException] yang sama dengan
+     * pra-cek, sehingga notify pemanggil tidak berubah. Nama tujuan
+     * selalu [sanitizeDisplayName] (S-9) dan hasil kanonik tujuan
+     * maupun temp wajib di dalam root workspace (pengganti validasi
+     * `resolve_at` native yang dulu menjaga jalur `writeBytes`).
      */
     suspend fun importFromUri(uri: Uri, workspace: String, dir: String = ""): FileInfo = io {
         val resolver = appContext.contentResolver
@@ -483,18 +494,24 @@ class ArkaRepo(private val context: Context) {
         val rel = if (dir.isBlank()) name else "$dir/$name"
         val root = workspaceRoot(workspace)
         val dest = File(root, rel)
+        // Saudara temp di folder yang sama supaya rename selalu satu
+        // filesystem (M-3): tujuan lama tidak disentuh sampai salinan
+        // baru terbukti utuh.
+        val tempDest = File(root, "$rel.tmp-part")
         val rootCanonical = root.canonicalFile
-        if (dest.canonicalFile.path != rootCanonical.path &&
-            !dest.canonicalFile.path.startsWith(rootCanonical.path + File.separator)
-        ) {
-            input.close()
-            throw IllegalArgumentException("Path tidak boleh keluar dari workspace")
+        fun insideWorkspace(file: File): Boolean {
+            val path = file.canonicalFile.path
+            return path == rootCanonical.path ||
+                path.startsWith(rootCanonical.path + File.separator)
         }
-        dest.parentFile?.mkdirs()
         var total = 0L
         try {
             input.use { ins ->
-                FileOutputStream(dest).use { out ->
+                if (!insideWorkspace(dest) || !insideWorkspace(tempDest)) {
+                    throw IllegalArgumentException("Path tidak boleh keluar dari workspace")
+                }
+                tempDest.parentFile?.mkdirs()
+                FileOutputStream(tempDest).use { out ->
                     val buf = ByteArray(8192)
                     while (true) {
                         val n = ins.read(buf)
@@ -509,8 +526,13 @@ class ArkaRepo(private val context: Context) {
                     }
                 }
             }
+            if (!tempDest.renameTo(dest)) {
+                tempDest.delete()
+                throw IllegalStateException("File tidak bisa dipindahkan")
+            }
         } catch (e: Exception) {
-            dest.delete()
+            // Hanya temp yang dibersihkan; dest lama tetap apa adanya.
+            tempDest.delete()
             throw e
         }
         FileInfo(

@@ -396,7 +396,31 @@ private fun VideoPreview(preview: FilePreview, autoplay: Boolean) {
                     retriever.setDataSource(preview.hostPath)
                     // Panggil nama method Java eksplisit: Kotlin menganggap
                     // `frameAtTime` (tanpa argumen) sebagai property Bitmap?.
-                    retriever.getFrameAtTime(1_000_000L) // ~1 detik, bukan frame hitam
+                    val frame = retriever.getFrameAtTime(1_000_000L) // ~1 detik, bukan frame hitam
+                    if (frame == null || maxOf(frame.width, frame.height) <= 512) {
+                        frame
+                    } else {
+                        // Frame retriever full-res: kecilkan ke ~512px sisi
+                        // terpanjang (sampling pangkat dua ala MessageBubble
+                        // diterapkan ke dimensi hasil) supaya bitmap besar
+                        // tidak tertahan di state (fix round 1 / M-1).
+                        var sample = 1
+                        while (frame.width / sample > 512 || frame.height / sample > 512) {
+                            sample *= 2
+                        }
+                        val scaled = android.graphics.Bitmap.createScaledBitmap(
+                            frame,
+                            maxOf(1, frame.width / sample),
+                            maxOf(1, frame.height / sample),
+                            true,
+                        )
+                        if (scaled !== frame) frame.recycle()
+                        scaled
+                    }
+                } catch (_: OutOfMemoryError) {
+                    // Error bukan Exception: tangkap eksplisit supaya frame
+                    // raksasa gagal ke placeholder, bukan crash (M-1).
+                    null
                 } catch (_: Exception) {
                     null
                 } finally {
@@ -432,10 +456,11 @@ private fun VideoPreview(preview: FilePreview, autoplay: Boolean) {
 }
 
 /**
- * Decode gambar tersampling (AND-T7 / I-14): pola sama dengan
- * `ImageThumbnail` di MessageBubble — pass bounds, lalu
- * `inSampleSize` pangkat dua sampai tiap sisi <= 512px — hanya boleh
- * dipanggil dari dispatcher IO.
+ * Decode gambar tersampling (AND-T7 / I-14): pass bounds, lalu
+ * `inSampleSize` pangkat dua sampai tiap sisi <= 512px. Pola sampling
+ * pangkat-dua ini sama dengan `ImageThumbnail` MessageBubble, tetapi
+ * targetnya pratinjau dialog 512px (MessageBubble memakai target
+ * thumbnail 400px). Hanya boleh dipanggil dari dispatcher IO.
  */
 private fun decodeSampledImage(path: String): android.graphics.Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

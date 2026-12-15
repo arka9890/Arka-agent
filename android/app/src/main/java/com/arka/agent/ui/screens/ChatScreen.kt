@@ -475,7 +475,20 @@ fun ChatScreen(vm: MainViewModel) {
                     replyPreview = if (viaOpenCode) ocReplyPreview else replyPreview,
                     onInputChange = { input = it },
                     onAttach = { attachLauncher.launch(arrayOf("*/*")) },
-                    onRemoveAttachment = { ref -> attachments = attachments - ref },
+                    onRemoveAttachment = { ref ->
+                        attachments = attachments - ref
+                        // Hanya cabut lampiran BELUM terkirim yang melepas
+                        // grant persistable-nya (fix round 1 / M-9).
+                        // Pembersihan sesudah kirim sukses di onSend TIDAK
+                        // boleh melepas: URI itu kini milik riwayat DB dan
+                        // harus tetap terbaca.
+                        runCatching {
+                            context.contentResolver.releasePersistableUriPermission(
+                                Uri.parse(ref.uri),
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                        }
+                    },
                     onSend = {
                         val text = input
                         // Composer hanya dikosongkan kalau VM menerima kirim:
