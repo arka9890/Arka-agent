@@ -640,7 +640,13 @@ impl ChatStream {
                 self.finished = true;
                 return Some(Err(format!("Provider menolak permintaan: {err}")));
             }
-            collect_tool_calls(&mut self.calls, self.anthropic, &json);
+            if let Err(e) = collect_tool_calls(&mut self.calls, self.anthropic, &json) {
+                // Indeks tool call dari provider melewati batas aman: hentikan
+                // stream sebagai error (jalur stream_error agent) alih-alih
+                // menumbuhkan Vec sampai OOM (C-M8).
+                self.finished = true;
+                return Some(Err(e));
+            }
             self.collect_usage(&json);
             let delta = if self.anthropic {
                 json.pointer("/delta/text").and_then(|t| t.as_str())
@@ -708,16 +714,41 @@ pub fn complete_cancel(
     Ok(out)
 }
 
+/// Batas absolut indeks tool call dari provider. Provider sah mengirim
+/// indeks kecil berurutan (satu putaran jarang lebih dari belasan tool call);
+/// 1024 sudah jauh di atas itu dan membatasi alokasi Vec terburuk apa pun
+/// yang dikirim gateway yang rusak/hostile.
+const MAX_TOOL_CALL_INDEX: usize = 1024;
+/// Slack di atas jumlah tool call yang sudah terlihat: provider paralel yang
+/// sah kadang melompati indeks sesaat (fragment datang tidak berurutan),
+/// jadi indeks boleh menahun sampai jauh dari posisi append saat ini —
+/// tetapi tidak sejauh jutaan.
+const TOOL_CALL_INDEX_SLACK: usize = 64;
+
+/// Predikat murni batas indeks tool call: indeks terlalu besar bila melewati
+/// batas absolut ATAU melampaui `calls_len + slack`.
+fn tool_call_index_too_large(index: usize, calls_len: usize) -> bool {
+    index > MAX_TOOL_CALL_INDEX || index > calls_len + TOOL_CALL_INDEX_SLACK
+}
+
 /// Kumpulkan potongan tool call dari SSE OpenAI/Anthropic.
-fn collect_tool_calls(calls: &mut Vec<ToolCall>, anthropic: bool, json: &Value) {
+///
+/// Err kalau indeks OpenAI yang dikontrol provider melewati batas
+/// [`tool_call_index_too_large`] — pemanggil stream mengubahnya menjadi
+/// error stream, bukan menumbuhkan Vec mengikuti indeks itu.
+fn collect_tool_calls(
+    calls: &mut Vec<ToolCall>,
+    anthropic: bool,
+    json: &Value,
+) -> Result<(), String> {
     if anthropic {
         match json.get("type").and_then(|v| v.as_str()).unwrap_or("") {
             "content_block_start" => {
                 let Some(cb) = json.get("content_block") else {
-                    return;
+                    return Ok(());
                 };
                 if cb.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
-                    return;
+                    return Ok(());
                 }
                 let id = cb
                     .get("id")
@@ -745,7 +776,7 @@ fn collect_tool_calls(calls: &mut Vec<ToolCall>, anthropic: bool, json: &Value) 
             "content_block_delta" => {
                 if json.pointer("/delta/type").and_then(|v| v.as_str()) != Some("input_json_delta")
                 {
-                    return;
+                    return Ok(());
                 }
                 if let (Some(part), Some(last)) = (
                     json.pointer("/delta/partial_json").and_then(|v| v.as_str()),
@@ -756,17 +787,24 @@ fn collect_tool_calls(calls: &mut Vec<ToolCall>, anthropic: bool, json: &Value) 
             }
             _ => {}
         }
-        return;
+        return Ok(());
     }
 
     let Some(list) = json
         .pointer("/choices/0/delta/tool_calls")
         .and_then(|v| v.as_array())
     else {
-        return;
+        return Ok(());
     };
     for c in list {
-        let index = c.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let raw_index = c.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+        let index = usize::try_from(raw_index)
+            .map_err(|_| format!("Indeks tool call provider tidak masuk akal: {raw_index}"))?;
+        if tool_call_index_too_large(index, calls.len()) {
+            return Err(format!(
+                "Indeks tool call provider tidak masuk akal: {raw_index}"
+            ));
+        }
         while calls.len() <= index {
             calls.push(ToolCall {
                 id: String::new(),
@@ -790,6 +828,7 @@ fn collect_tool_calls(calls: &mut Vec<ToolCall>, anthropic: bool, json: &Value) 
             }
         }
     }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1072,11 +1111,14 @@ fn window_from_family(model: &str) -> Option<usize> {
 /// UI ngelag. Sekarang yang dipakai adalah daftar yang sudah tersimpan di DB
 /// (diisi sekali lewat `refresh_models` / tombol manual).
 pub fn list_models(p: &Provider) -> Result<Vec<String>, String> {
+    // Trim SEBELUM dedup: entri tersimpan " a" dan "a" adalah model yang sama
+    // dan tidak boleh bertahan sebagai dua baris dropdown setelah digabung
+    // dengan model utama (yang memang di-trim di bawah).
     let mut ids: Vec<String> = p
         .models
         .iter()
-        .cloned()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .collect();
     if !p.model.trim().is_empty() {
         ids.push(p.model.trim().to_string());
@@ -1116,7 +1158,10 @@ mod tests {
     #[test]
     fn window_from_name_reads_k_and_m_suffixes() {
         assert_eq!(window_from_name("qwen2.5-32k-instruct"), Some(32_000));
-        assert_eq!(window_from_name("llama-3.1-8b-instruct-128k"), Some(128_000));
+        assert_eq!(
+            window_from_name("llama-3.1-8b-instruct-128k"),
+            Some(128_000)
+        );
         assert_eq!(window_from_name("my-model-2m"), Some(2_000_000));
         assert_eq!(window_from_name("provider/llama-3.3-70b-8k"), Some(8_000));
     }
@@ -1240,7 +1285,10 @@ mod tests {
 
         let msg = describe_http_error(429, "rate limited", &p, "subq-savant-1.4-free");
         assert!(msg.contains("HTTP 429"), "{msg}");
-        assert!(msg.contains("hanya bisa dipakai dari aplikasi OpenCode"), "{msg}");
+        assert!(
+            msg.contains("hanya bisa dipakai dari aplikasi OpenCode"),
+            "{msg}"
+        );
 
         // Provider lain dengan model "free" tidak boleh kena hint ini.
         let mut lain = p.clone();
@@ -1271,7 +1319,8 @@ mod tests {
                     "function": {"name": "run_command", "arguments": "{\"comm"}
                 }]}}]
             }),
-        );
+        )
+        .unwrap();
         collect_tool_calls(
             &mut calls,
             false,
@@ -1280,7 +1329,8 @@ mod tests {
                     "index": 0, "function": {"arguments": "and\":\"uname -a\"}"}
                 }]}}]
             }),
-        );
+        )
+        .unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].name, "run_command");
@@ -1298,7 +1348,8 @@ mod tests {
                 "content_block": {"type": "tool_use", "id": "toolu_1",
                                   "name": "run_command", "input": {}}
             }),
-        );
+        )
+        .unwrap();
         collect_tool_calls(
             &mut calls,
             true,
@@ -1307,10 +1358,82 @@ mod tests {
                 "delta": {"type": "input_json_delta",
                           "partial_json": "{\"command\":\"cat /etc/os-release\"}"}
             }),
-        );
+        )
+        .unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, "toolu_1");
         assert_eq!(calls[0].arguments, r#"{"command":"cat /etc/os-release"}"#);
+    }
+
+    #[test]
+    fn tool_call_index_cap_boundaries() {
+        // Di batas absolut 1024 dengan panjang cukup (960 + slack 64 = 1024): ok.
+        assert!(!tool_call_index_too_large(1024, 960));
+        // Satu di atas batas absolut: err walau panjang sudah besar.
+        assert!(tool_call_index_too_large(1025, 2000));
+        // Celah dalam slack: ok.
+        assert!(!tool_call_index_too_large(50, 2));
+        assert!(!tool_call_index_too_large(66, 2));
+        // Tepat di luar slack: err.
+        assert!(tool_call_index_too_large(67, 2));
+        assert!(!tool_call_index_too_large(0, 0));
+    }
+
+    #[test]
+    fn tool_call_index_over_cap_is_stream_error_without_growth() {
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let err = collect_tool_calls(
+            &mut calls,
+            false,
+            &json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 10_000_000, "id": "call_jahat", "type": "function",
+                    "function": {"name": "run_command", "arguments": "{}"}
+                }]}}]
+            }),
+        )
+        .expect_err("indeks raksasa harus Err");
+        assert!(err.contains("10000000"), "{err}");
+        assert!(
+            calls.is_empty(),
+            "Vec tidak boleh tumbuh mengikuti indeks provider"
+        );
+
+        // Celah kecil dalam slack tetap diterima dan mengisi slot antara.
+        let mut calls: Vec<ToolCall> = Vec::new();
+        collect_tool_calls(
+            &mut calls,
+            false,
+            &json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 5, "id": "call_lompat", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}
+                }]}}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[5].id, "call_lompat");
+    }
+
+    #[test]
+    fn list_models_trims_before_dedup() {
+        let p = Provider {
+            id: "lm-uji".into(),
+            name: "Uji".into(),
+            kind: "openai".into(),
+            base_url: "https://contoh/v1".into(),
+            api_key: "k".into(),
+            model: " b ".into(),
+            models: vec![" a ".into(), "a".into(), "".into(), "b".into()],
+            is_default: false,
+            created_at: 0,
+            key_unreadable: false,
+        };
+        assert_eq!(
+            list_models(&p).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
     }
 
     #[test]

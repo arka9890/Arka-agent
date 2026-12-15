@@ -272,12 +272,19 @@ fn apply_reply_quotes(msgs: &mut [ChatMsg]) {
         if m.content.starts_with("> ") {
             continue;
         }
-        let siapa = if role == "user" { "pengguna" } else { "asisten" };
+        let siapa = if role == "user" {
+            "pengguna"
+        } else {
+            "asisten"
+        };
         let cuplikan = reply_excerpt(content);
-        m.content = format!("> Kutipan pesan {siapa}:
+        m.content = format!(
+            "> Kutipan pesan {siapa}:
 > {cuplikan}
 
-{}", m.content);
+{}",
+            m.content
+        );
     }
 }
 
@@ -655,8 +662,8 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     handles.push((
                         idx,
                         scope.spawn(move || {
-                            let args: serde_json::Value = serde_json::from_str(&call.arguments)
-                                .unwrap_or_else(|_| json!({}));
+                            let args: serde_json::Value =
+                                serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
                             let task = args
                                 .get("task")
                                 .and_then(|v| v.as_str())
@@ -667,8 +674,8 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                                 "Tugas sub agent kosong.".to_string()
                             } else {
                                 run_subagent(
-                                    &session2, &perm2, &p2, &model2, &task, depth2, &cancel2,
-                                    &cev, out_chars, &ws2, deadline2,
+                                    &session2, &perm2, &p2, &model2, &task, depth2, &cancel2, &cev,
+                                    out_chars, &ws2, deadline2,
                                 )
                             };
                             (label, msg.clone(), msg)
@@ -792,6 +799,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     } else {
                         match ui::ask_approval(
                             ev,
+                            &permission_session,
                             "Pasang skill",
                             &url,
                             &format!(
@@ -815,6 +823,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     let label = format!("delete_skill {name}");
                     let msg = match ui::ask_approval(
                         ev,
+                        &permission_session,
                         "Hapus skill",
                         &name,
                         "Folder skill dan konfigurasinya akan dihapus.",
@@ -835,6 +844,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     let label = format!("edit_skill {name}");
                     let msg = match ui::ask_approval(
                         ev,
+                        &permission_session,
                         "Ubah skill",
                         &name,
                         &format!(
@@ -857,12 +867,11 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     let key = arg("key");
                     let value = arg("value");
                     let label = format!("set_skill_config {name} {key}={value}");
-                    let config_hint = format!(
-                        "{}/{name}/config.json",
-                        paths::agent_config_dir_display()
-                    );
+                    let config_hint =
+                        format!("{}/{name}/config.json", paths::agent_config_dir_display());
                     let msg = match ui::ask_approval(
                         ev,
+                        &permission_session,
                         "Ubah konfigurasi skill",
                         &name,
                         &format!("{key} = {value} (disimpan di {config_hint})"),
@@ -910,7 +919,14 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                             .iter()
                             .filter_map(|p| ui::file_preview_in(Some(tool_root.as_path()), p))
                             .collect();
-                        match ui::ask_question(ev, &question, &options, files, &cancel) {
+                        match ui::ask_question(
+                            ev,
+                            &permission_session,
+                            &question,
+                            &options,
+                            files,
+                            &cancel,
+                        ) {
                             Ok(Some(index)) => format!(
                                 "Pengguna memilih: {}",
                                 options.get(index).cloned().unwrap_or_default()
@@ -921,13 +937,11 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     };
                     (label, msg.clone(), msg)
                 }
-                "subagent" => sub_results
-                    .remove(&tool_index)
-                    .unwrap_or_else(|| {
-                        let msg = "Sub agent tidak berjalan (dibatalkan atau melewati batas waktu)."
-                            .to_string();
-                        ("subagent".to_string(), msg.clone(), msg)
-                    }),
+                "subagent" => sub_results.remove(&tool_index).unwrap_or_else(|| {
+                    let msg = "Sub agent tidak berjalan (dibatalkan atau melewati batas waktu)."
+                        .to_string();
+                    ("subagent".to_string(), msg.clone(), msg)
+                }),
                 // ── Tool MCP ────────────────────────────────────────────
                 //
                 // Server MCP bisa mengubah aplikasi lain (mis. rustudio:
@@ -938,6 +952,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     let detail = tail_chars(args.to_string(), 800);
                     let msg = match ui::ask_approval_scoped(
                         ev,
+                        &permission_session,
                         "Jalankan tool MCP",
                         &label,
                         &detail,
@@ -1056,7 +1071,11 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                     role: "assistant".into(),
                     // Sama seperti cabang Anthropic: kalimat dari putaran ini
                     // ikut terkirim supaya riwayat yang dilihat model lengkap.
-                    content: if tool_index == 0 { answer.clone() } else { String::new() },
+                    content: if tool_index == 0 {
+                        answer.clone()
+                    } else {
+                        String::new()
+                    },
                     tool_calls: Some(json!([{
                         "id": call.id.clone(),
                         "type": "function",
@@ -1114,7 +1133,11 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     // dari puluhan permintaan ke provider, dan angka itulah yang ditampilkan
     // di bubble chat. 0 (provider tanpa metadata `usage`) tetap 0 supaya UI
     // bisa membedakan "tidak diketahui" dari angka asli.
-    let message_id = if opts.persist {
+    // Guard persist (C-I3): sesi yang dihapus di tengah turn membuat
+    // `session::get` Err (barisnya sudah hilang). Dalam kasus itu insert
+    // dilewati — usage di atas tetap dicatat dan terminal Done yang sama
+    // tetap dikirim di bawah — alih-alih menempuh jalur error FK / orphan.
+    let message_id = if opts.persist && session::get(&session_id).is_ok() {
         match session::add_message_full(
             &session_id,
             "assistant",
@@ -1203,8 +1226,7 @@ impl Events for SubEvents<'_> {
         }
     }
     fn error(&self, message: &str) {
-        self.inner
-            .output(&format!("(sub agent) {message}\n"));
+        self.inner.output(&format!("(sub agent) {message}\n"));
     }
     fn tool_start(&self, label: &str) {
         // Harus memakai awalan yang sama dengan `tool` di bawah supaya UI
@@ -1216,9 +1238,11 @@ impl Events for SubEvents<'_> {
         self.tools.borrow_mut().push(label.to_string());
         self.inner.tool(&format!("sub:{label}"), display);
     }
-    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
-        // Persetujuan skill tetap harus dijawab pengguna.
-        self.inner.approval(id, action, target, detail);
+    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) -> bool {
+        // Persetujuan skill tetap harus dijawab pengguna. Hasil emit
+        // diteruskan apa adanya supaya waiter sub agent juga langsung
+        // ditolak kalau kartu gagal sampai ke UI induk.
+        self.inner.approval(id, action, target, detail)
     }
     fn approval_scoped(
         &self,
@@ -1227,16 +1251,22 @@ impl Events for SubEvents<'_> {
         target: &str,
         detail: &str,
         allow_session: bool,
-    ) {
+    ) -> bool {
         // Sub agent memakai sesi induk untuk izin shell, jadi pilihan "untuk
         // sesi ini" harus tetap ada — kalau diteruskan sebagai `approval`
         // biasa, tombolnya hilang dan pengguna tidak bisa menaikkan izin
         // saat sub agent yang sedang bekerja.
         self.inner
-            .approval_scoped(id, action, target, detail, allow_session);
+            .approval_scoped(id, action, target, detail, allow_session)
     }
-    fn question(&self, id: &str, question: &str, options: &[String], files: &[serde_json::Value]) {
-        self.inner.question(id, question, options, files);
+    fn question(
+        &self,
+        id: &str,
+        question: &str,
+        options: &[String],
+        files: &[serde_json::Value],
+    ) -> bool {
+        self.inner.question(id, question, options, files)
     }
     fn progress(&self, percent: i32, label: &str) {
         self.inner.progress(percent, &format!("Sub agent: {label}"));
@@ -1398,6 +1428,7 @@ fn ensure_shell_allowed(
     );
     match ui::ask_approval_scoped(
         ev,
+        session_id,
         "Jalankan perintah shell",
         &tail_chars(command.to_string(), 300),
         &detail,
@@ -1484,8 +1515,12 @@ mod tests {
             self.0.lock().unwrap().push(format!("error:{message}"));
         }
         fn tool(&self, _: &str, _: &str) {}
-        fn approval(&self, _: &str, _: &str, _: &str, _: &str) {}
-        fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) {}
+        fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) -> bool {
+            true
+        }
         fn progress(&self, _: i32, _: &str) {}
         fn output(&self, _: &str) {}
     }
@@ -1523,7 +1558,10 @@ mod tests {
         apply_reply_quotes(&mut msgs);
 
         let quoted = &msgs[2].content;
-        assert!(quoted.starts_with("> Kutipan pesan asisten:"), "harus diawali kutipan: {quoted}");
+        assert!(
+            quoted.starts_with("> Kutipan pesan asisten:"),
+            "harus diawali kutipan: {quoted}"
+        );
         assert!(quoted.contains("4"), "kutipan memuat isi pesan tujuan");
         assert!(quoted.ends_with("terima kasih"), "pesan asli tetap utuh");
     }
@@ -1637,8 +1675,12 @@ mod tests {
             fn tool(&self, l: &str, _: &str) {
                 self.0.lock().unwrap().push(format!("done:{l}"));
             }
-            fn approval(&self, _: &str, _: &str, _: &str, _: &str) {}
-            fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) {}
+            fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+                true
+            }
+            fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) -> bool {
+                true
+            }
             fn progress(&self, _: i32, _: &str) {}
             fn output(&self, _: &str) {}
         }
@@ -1829,11 +1871,7 @@ mod tests {
         let held = try_register_chat_cancel("s-refuse-int").expect("run pertama hidup");
         let ev = TerminalLog::default();
 
-        let result = run_chat(
-            dummy_request("s-refuse-int"),
-            &ev,
-            RunOpts::default(),
-        );
+        let result = run_chat(dummy_request("s-refuse-int"), &ev, RunOpts::default());
 
         let err = result.expect_err("run kedua untuk sesi yang sama harus ditolak");
         assert!(

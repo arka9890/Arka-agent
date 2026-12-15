@@ -23,7 +23,7 @@ use serde_json::json;
 
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
-use jni::{JavaVM, JNIEnv};
+use jni::{JNIEnv, JavaVM};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,11 +143,7 @@ fn init_secret_store(env: &mut JNIEnv) -> Result<(), String> {
         .find_class("com/arka/agent/core/ApiKeyEncryption")
         .map_err(|e| format!("ApiKeyEncryption tidak ditemukan: {e}"))?;
     let instance = env
-        .get_static_field(
-            &class,
-            "INSTANCE",
-            "Lcom/arka/agent/core/ApiKeyEncryption;",
-        )
+        .get_static_field(&class, "INSTANCE", "Lcom/arka/agent/core/ApiKeyEncryption;")
         .map_err(|e| format!("INSTANCE tidak ditemukan: {e}"))?;
     let obj = instance
         .l()
@@ -364,7 +360,11 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_addMessageReply<'local>(
             &role,
             &content,
             &attachments,
-            if reply_to.is_empty() { None } else { Some(&reply_to) },
+            if reply_to.is_empty() {
+                None
+            } else {
+                Some(&reply_to)
+            },
         )?;
         serde_json::to_string(&m).map_err(|e| e.to_string())
     })
@@ -377,11 +377,9 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_messageJson<'local>(
     id: JString<'local>,
 ) -> JString<'local> {
     let id = ju::arg_str(&mut env, &id);
-    json_result(&mut env, || {
-        match session::message(&id)? {
-            Some(m) => serde_json::to_string(&m).map_err(|e| e.to_string()),
-            None => Ok("null".into()),
-        }
+    json_result(&mut env, || match session::message(&id)? {
+        Some(m) => serde_json::to_string(&m).map_err(|e| e.to_string()),
+        None => Ok("null".into()),
     })
 }
 
@@ -441,20 +439,16 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_compactSession<'local>(
 ) -> JString<'local> {
     let session_id = ju::arg_str(&mut env, &session_id);
     json_result(&mut env, || {
+        // Sesi yang hilang seluruhnya tetap error seperti sebelumnya
+        // (resolver memperlakukan sesi hilang sebagai "tanpa data tersimpan",
+        // yang akan mengubah perilaku ini).
         let s = session::get(&session_id)?;
-        let p = match s.provider_id.as_deref().filter(|v| !v.trim().is_empty()) {
-            Some(id) => provider::get(id).or_else(|_| {
-                provider::default_provider()?
-                    .ok_or_else(|| "Belum ada provider AI. Tambahkan di tab Provider.".to_string())
-            })?,
-            None => provider::default_provider()?
-                .ok_or("Belum ada provider AI. Tambahkan di tab Provider.")?,
-        };
-        let model = s
-            .model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| p.model.clone());
+        // Pasangan provider+model lewat resolver bersama: provider tersimpan
+        // yang masih hidup mempertahankan model tersimpannya; provider
+        // tersimpan yang mati jatuh ke default DENGAN model utama default,
+        // bukan model provider mati (C-I4).
+        let stored_model = s.model.as_deref().unwrap_or("");
+        let (p, model) = provider::resolve_provider_model(&session_id, "", stored_model)?;
         let summary = memory::compact_now(&p, &model, &session_id)?;
         Ok(json!({ "summary": summary }).to_string())
     })
@@ -1167,7 +1161,10 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuEnableText<'local>(
             Some(Duration::from_secs(300)),
         )?;
         if code != 0 {
-            return Err(format!("Gagal mengekstrak VirGL (exit {code}): {}", tail_str(&out, 500)));
+            return Err(format!(
+                "Gagal mengekstrak VirGL (exit {code}): {}",
+                tail_str(&out, 500)
+            ));
         }
 
         let prefix = workspace.join(".virgl-root/data/data/com.termux/files/usr");
@@ -1177,8 +1174,14 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuEnableText<'local>(
             (angle.join("libEGL_angle.so"), "libEGL.so.1"),
             (angle.join("libGLESv2_angle.so"), "libGLESv2.so.2"),
             (angle.join("libGLESv1_CM_angle.so"), "libGLESv1_CM.so.1"),
-            (angle.join("libfeature_support_angle.so"), "libfeature_support_angle.so"),
-            (renderer.join("libvirglrenderer.so.1.9.1"), "libvirglrenderer.so.1"),
+            (
+                angle.join("libfeature_support_angle.so"),
+                "libfeature_support_angle.so",
+            ),
+            (
+                renderer.join("libvirglrenderer.so.1.9.1"),
+                "libvirglrenderer.so.1",
+            ),
         ] {
             if from.is_file() {
                 fs::copy(&from, lib.join(to)).map_err(|e| e.to_string())?;
@@ -1243,10 +1246,7 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuDisable<'local>(
             // SAFETY: child adalah leader setsid (pre_exec gpuEnableText)
             // dan belum di-reap — pgid == pid dan tidak terpakai ulang.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = proot_manager::wait_bounded(
-                &mut child,
-                std::time::Duration::from_secs(5),
-            );
+            let _ = proot_manager::wait_bounded(&mut child, std::time::Duration::from_secs(5));
         }
         Ok(())
     })
@@ -1302,7 +1302,9 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeStart<'local>(
     workspace: JString<'local>,
 ) -> JString<'local> {
     let workspace = ju::arg_str(&mut env, &workspace);
-    json_result(&mut env, || opencode_engine::start_for_workspace(&workspace))
+    json_result(&mut env, || {
+        opencode_engine::start_for_workspace(&workspace)
+    })
 }
 
 #[no_mangle]
@@ -1515,11 +1517,7 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuProbeText<'local>(
         /// cukup: /dev/dri/card0 sering ada tapi ditolak SELinux/izin grup.
         fn bisa_dibuka(path: &str) -> bool {
             use std::fs::OpenOptions;
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .is_ok()
+            OpenOptions::new().read(true).write(true).open(path).is_ok()
                 || OpenOptions::new().read(true).open(path).is_ok()
         }
 
@@ -1552,7 +1550,10 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuProbeText<'local>(
         out.push_str(&format!("Model      : {}\n", prop("ro.product.model")));
         out.push_str(&format!("Chipset    : {}\n", prop("ro.board.platform")));
         out.push_str(&format!("Hardware   : {}\n", prop("ro.hardware")));
-        out.push_str(&format!("Android    : {}\n", prop("ro.build.version.release")));
+        out.push_str(&format!(
+            "Android    : {}\n",
+            prop("ro.build.version.release")
+        ));
         out.push_str(&format!("/dev/dri   : {}\n", dri.describe()));
         out.push_str(&format!("/sys/class/drm : {}\n", drm.describe()));
         out.push_str(&format!(
@@ -1756,7 +1757,10 @@ mod tests {
     #[test]
     fn catch_jni_closure_normal_lolos_ok() {
         assert_eq!(super::catch_jni(|| 42), Ok(42));
-        assert_eq!(super::catch_jni(|| "teks".to_string()), Ok("teks".to_string()));
+        assert_eq!(
+            super::catch_jni(|| "teks".to_string()),
+            Ok("teks".to_string())
+        );
     }
 }
 

@@ -51,6 +51,15 @@ data class Provider(
     val models: List<String> = emptyList(),
     @SerialName("is_default") val isDefault: Boolean = false,
     @SerialName("created_at") val createdAt: Long = 0,
+    /**
+     * Kunci tersimpan tidak bisa dibuka Rust (mis. DPAPI mesin lain); `apiKey`
+     * datang kosong dalam kasus itu. Rust hanya mengirim field ini saat `true`
+     * (`skip_serializing_if` di sisi Rust), dan save berikutnya WAJIB
+     * menyertakannya agar Rust mempertahankan ciphertext lama alih-alih
+     * menimpanya dengan kunci kosong. Default `false` menjaga payload lama
+     * (tanpa field ini) tetap bisa dibaca.
+     */
+    @SerialName("key_unreadable") val keyUnreadable: Boolean = false,
 )
 
 @Serializable

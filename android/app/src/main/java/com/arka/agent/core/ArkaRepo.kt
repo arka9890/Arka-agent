@@ -108,6 +108,9 @@ class ArkaRepo(private val context: Context) {
     }
 
     suspend fun saveProvider(provider: Provider): Provider = io {
+        // Serializer + encodeDefaults menyertakan `key_unreadable` apa adanya:
+        // saat true Rust mempertahankan ciphertext lama (jangan pernah
+        // membangun JSON manual di sini tanpa field itu).
         json.decodeFromString(Arka.saveProvider(json.encodeToString(Provider.serializer(), provider)))
     }
 

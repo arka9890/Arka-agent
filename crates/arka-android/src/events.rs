@@ -62,8 +62,8 @@ impl Events for JniEvents<'_> {
         );
     }
 
-    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
-        self.approval_scoped(id, action, target, detail, false);
+    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) -> bool {
+        self.approval_scoped(id, action, target, detail, false)
     }
 
     fn approval_scoped(
@@ -73,7 +73,7 @@ impl Events for JniEvents<'_> {
         target: &str,
         detail: &str,
         allow_session: bool,
-    ) {
+    ) -> bool {
         let payload = serde_json::json!({
             "id": id,
             "action": action,
@@ -82,10 +82,13 @@ impl Events for JniEvents<'_> {
             "allowSession": allow_session,
         })
         .to_string();
-        ju::emit_str(&mut self.env.borrow_mut(), &self.cb, "onApproval", &payload);
+        // false kalau `new_string`/panggilan Kotlin gagal (payload tidak
+        // valid untuk UI, Activity mati, dst): waiter-nya langsung Deny
+        // di core alih-alih menunggu 300 dtk untuk kartu yang tak terlihat.
+        ju::emit_str(&mut self.env.borrow_mut(), &self.cb, "onApproval", &payload)
     }
 
-    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) {
+    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) -> bool {
         let payload = serde_json::json!({
             "id": id,
             "question": question,
@@ -94,7 +97,7 @@ impl Events for JniEvents<'_> {
             "file": files.first().cloned(),
         })
         .to_string();
-        ju::emit_str(&mut self.env.borrow_mut(), &self.cb, "onQuestion", &payload);
+        ju::emit_str(&mut self.env.borrow_mut(), &self.cb, "onQuestion", &payload)
     }
 
     fn progress(&self, percent: i32, label: &str) {

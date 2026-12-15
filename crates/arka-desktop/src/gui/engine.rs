@@ -108,11 +108,14 @@ impl ChanEvents {
         Self { session, tx, ctx }
     }
 
-    fn send(&self, m: Msg) {
-        // Penerima bisa sudah hilang (jendela ditutup) — bukan error.
-        let _ = self.tx.send(m);
+    fn send(&self, m: Msg) -> bool {
+        // Penerima bisa sudah hilang (jendela ditutup) — bukan error untuk
+        // kejadian biasa, tapi untuk kartu yang ditunggu jawabannya nilai
+        // balik ini penting: pemanggilnya harus langsung Deny/None.
+        let ok = self.tx.send(m).is_ok();
         // Bangunkan egui: tanpa ini jawaban hanya muncul saat mouse bergerak.
         self.ctx.request_repaint();
+        ok
     }
 }
 
@@ -148,8 +151,8 @@ impl Events for ChanEvents {
             display: display.to_string(),
         });
     }
-    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
-        self.approval_scoped(id, action, target, detail, false);
+    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) -> bool {
+        self.approval_scoped(id, action, target, detail, false)
     }
     fn approval_scoped(
         &self,
@@ -158,7 +161,7 @@ impl Events for ChanEvents {
         target: &str,
         detail: &str,
         allow_session: bool,
-    ) {
+    ) -> bool {
         self.send(Msg::Approval {
             session: self.session.clone(),
             id: id.to_string(),
@@ -168,16 +171,16 @@ impl Events for ChanEvents {
             allow_session,
             local: false,
             oc_session: String::new(),
-        });
+        })
     }
-    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) {
+    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) -> bool {
         self.send(Msg::Question {
             session: self.session.clone(),
             id: id.to_string(),
             question: question.to_string(),
             options: options.to_vec(),
             files: files.to_vec(),
-        });
+        })
     }
     fn progress(&self, percent: i32, label: &str) {
         self.send(Msg::Progress {

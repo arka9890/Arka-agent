@@ -78,6 +78,7 @@ fn ensure_allowed(
     }
     match ui::ask_approval(
         ev,
+        ctx.session,
         &format!("Akses di luar workspace ({})", op.as_str()),
         raw,
         &detail,
@@ -182,8 +183,7 @@ pub fn write_file(
     if let Some(parent) = target.path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat folder: {e}"))?;
     }
-    std::fs::write(&target.path, content.as_bytes())
-        .map_err(|e| format!("Gagal menulis: {e}"))?;
+    std::fs::write(&target.path, content.as_bytes()).map_err(|e| format!("Gagal menulis: {e}"))?;
     let msg = format!(
         "Tersimpan: {} ({} byte).",
         target.path.display(),
@@ -212,7 +212,8 @@ pub fn delete_path(
     ensure_allowed(ctx, ev, cancel, Op::Delete, raw)?;
     let target = sandbox::resolve_with_alias(ctx.root, ctx.alias, raw)?;
     if target.path.is_dir() {
-        std::fs::remove_dir_all(&target.path).map_err(|e| format!("Gagal menghapus folder: {e}"))?;
+        std::fs::remove_dir_all(&target.path)
+            .map_err(|e| format!("Gagal menghapus folder: {e}"))?;
     } else {
         std::fs::remove_file(&target.path).map_err(|e| format!("Gagal menghapus berkas: {e}"))?;
     }
@@ -239,7 +240,10 @@ mod tests {
 
     impl Auto {
         fn new(answer: i32) -> Self {
-            Self { answer, asked: std::sync::Mutex::new(Vec::new()) }
+            Self {
+                answer,
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
         }
         fn count(&self) -> usize {
             self.asked.lock().unwrap().len()
@@ -251,11 +255,14 @@ mod tests {
         fn done(&self, _: &str) {}
         fn error(&self, _: &str) {}
         fn tool(&self, _: &str, _: &str) {}
-        fn approval(&self, id: &str, action: &str, _: &str, _: &str) {
+        fn approval(&self, id: &str, action: &str, _: &str, _: &str) -> bool {
             self.asked.lock().unwrap().push(action.to_string());
             crate::ui::resolve_approval_choice(id, self.answer);
+            true
         }
-        fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) {}
+        fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) -> bool {
+            true
+        }
         fn progress(&self, _: i32, _: &str) {}
         fn output(&self, _: &str) {}
     }
@@ -275,7 +282,11 @@ mod tests {
     }
 
     fn ctx<'a>(root: &'a Path, session: &'a str) -> Ctx<'a> {
-        Ctx { root, alias: None, session }
+        Ctx {
+            root,
+            alias: None,
+            session,
+        }
     }
 
     #[test]
@@ -346,7 +357,10 @@ mod tests {
             let deny = Auto::new(0);
             read_file(&c, &deny, &cancel, &json!({ "path": path })).unwrap_err()
         };
-        assert!(err.contains("Ditolak"), "izin sekali pakai harus habis: {err}");
+        assert!(
+            err.contains("Ditolak"),
+            "izin sekali pakai harus habis: {err}"
+        );
 
         fs::remove_dir_all(&root).ok();
         fs::remove_dir_all(&outside).ok();
@@ -372,10 +386,14 @@ mod tests {
         fs::write(root.join("a.txt"), "isi").unwrap();
         let ev = Auto::new(0);
         let cancel = AtomicBool::new(false);
-        let c = Ctx { root: &root, alias: Some("/root/storage"), session: "uji-tools-alias" };
+        let c = Ctx {
+            root: &root,
+            alias: Some("/root/storage"),
+            session: "uji-tools-alias",
+        };
 
-        let (full, _) = read_file(&c, &ev, &cancel, &json!({"path": "/root/storage/a.txt"}))
-            .unwrap();
+        let (full, _) =
+            read_file(&c, &ev, &cancel, &json!({"path": "/root/storage/a.txt"})).unwrap();
         assert_eq!(full, "isi");
 
         fs::remove_dir_all(&root).ok();

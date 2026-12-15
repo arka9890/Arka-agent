@@ -212,17 +212,36 @@ pub fn rename(id: &str, title: &str) -> Result<(), String> {
 }
 
 pub fn delete(id: &str) -> Result<(), String> {
+    // Urutan lifecycle (C-I3): batalkan turn yang sedang jalan DULU, lalu
+    // bangunkan waiter persetujuan/pertanyaan sesi ini, baru lupakan entri
+    // cancel-nya. `forget_chat_cancel` menghapus entri map (flag hidup atau
+    // tombstone), jadi run yang sedang berjalan tidak lagi bisa dijangkau
+    // `request_cancel` — tapi ia memegang `Arc` flag-nya sendiri secara
+    // lokal dan sudah melihat `true`, dan guard drop-nya hanya menghapus
+    // entri bila map masih memegang Arc yang sama (`ptr_eq`), jadi drop
+    // itu no-op aman di sini. Sub agent berbagi flag induk, jadi
+    // `request_cancel` induk juga menghentikan mereka; waiter sub agent
+    // tertag sesi izin induk (atau, untuk tag id sub sintetis, dicocokkan
+    // lewat akar `":sub"`) sehingga ikut terbangun di sini.
+    crate::agent::request_cancel(id);
+    crate::ui::cancel_session_waiters(id);
+    crate::agent::forget_chat_cancel(id);
     // Izin shell/berkas milik sesi ini tidak boleh hidup lebih lama dari
     // sesinya. Id sesi berupa UUID sehingga tidak akan dipakai ulang, tapi
     // membiarkan entri izin menumpuk hanya membuang memori dan membuat
-    // pemeriksaan `has` melihat data yang sudah tidak relevan.
+    // pemeriksaan `has` melihat data yang sudah tidak relevan. Revoke tidak
+    // berinteraksi dengan turn yang berjalan (hanya mengosongkan registry
+    // izin), jadi posisinya dipertahankan sebelum DELETE DB, setelah cancel.
     crate::sandbox::revoke_session(id);
+    // Kedua DELETE dalam satu transaksi: kegagalan di tengah tidak boleh
+    // meninggalkan sesi hidup berkosong pesan sementara pemanggil melihat Err.
     db::with(|c| {
-        c.execute("DELETE FROM messages WHERE session_id = ?1", params![id])
+        let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
-        c.execute("DELETE FROM sessions WHERE id = ?1", params![id])
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     })
 }
 
@@ -273,19 +292,20 @@ pub fn message(id: &str) -> Result<Option<Message>, String> {
                  FROM messages WHERE id = ?1",
             )
             .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query_map(params![id], |r| {
-            Ok(Message {
-                id: r.get(0)?,
-                session_id: r.get(1)?,
-                role: r.get(2)?,
-                content: r.get(3)?,
-                attachments: r.get(4)?,
-                created_at: r.get(5)?,
-                reply_to: r.get(6)?,
-                tokens: r.get(7)?,
+        let mut rows = stmt
+            .query_map(params![id], |r| {
+                Ok(Message {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    attachments: r.get(4)?,
+                    created_at: r.get(5)?,
+                    reply_to: r.get(6)?,
+                    tokens: r.get(7)?,
+                })
             })
-        })
-        .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?;
         match rows.next() {
             Some(m) => m.map(Some).map_err(|e| e.to_string()),
             None => Ok(None),
@@ -337,8 +357,14 @@ pub fn add_message_full(
             .map(|s| s.to_string()),
         tokens: tokens.max(0),
     };
+    // INSERT + UPDATE sesi dalam satu transaksi: kalau UPDATE gagal,
+    // INSERT ikut rollback, jadi Err dari fungsi ini benar-benar berarti
+    // "tidak tersimpan" (pemanggil yang mengulang kirim tidak membuat pesan
+    // duplikat dari kegagalan semu). Dengan FK menyala, insert ke sesi yang
+    // sudah tidak ada juga Err langsung di sini, bukan orphan.
     db::with(|c| {
-        c.execute(
+        let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT INTO messages (id, session_id, role, content, attachments, created_at, reply_to, tokens)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -353,11 +379,12 @@ pub fn add_message_full(
             ],
         )
         .map_err(|e| e.to_string())?;
-        c.execute(
+        tx.execute(
             "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
             params![session_id, m.created_at],
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     })?;
     Ok(m)
 }
@@ -466,11 +493,13 @@ pub fn memory(session_id: &str) -> Result<(String, i64, i64), String> {
         c.query_row(
             "SELECT summary, summary_upto, summary_count FROM sessions WHERE id = ?1",
             params![session_id],
-            |r| Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            )),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
         )
         .map_err(|e| e.to_string())
     })
@@ -478,12 +507,7 @@ pub fn memory(session_id: &str) -> Result<(String, i64, i64), String> {
 
 /// Simpan ringkasan baru. `count` = jumlah pesan tersimpan paling awal yang
 /// sudah diringkas; `upto` hanya penanda waktu untuk diagnostik/DB lama.
-pub fn set_memory(
-    session_id: &str,
-    summary: &str,
-    upto: i64,
-    count: i64,
-) -> Result<(), String> {
+pub fn set_memory(session_id: &str, summary: &str, upto: i64, count: i64) -> Result<(), String> {
     db::with(|c| {
         c.execute(
             "UPDATE sessions SET summary = ?2, summary_upto = ?3, summary_count = ?4
@@ -549,6 +573,38 @@ mod tests {
         let s = create_in("Tiga", None, None, "/tmp/ws-lama").unwrap();
         set_workspace(&s.id, "/tmp/ws-baru").unwrap();
         assert_eq!(get(&s.id).unwrap().workspace, "/tmp/ws-baru");
+    }
+
+    #[test]
+    fn delete_menghapus_pesan_dan_sesi_dalam_satu_jalan() {
+        let _g = db_guard();
+        let s = create("Hapus", None, None).unwrap();
+        add_message_full(&s.id, "user", "halo", "[]", None, 0).unwrap();
+        add_message_full(&s.id, "assistant", "hai", "[]", None, 3).unwrap();
+        assert_eq!(messages(&s.id).unwrap().len(), 2);
+
+        delete(&s.id).unwrap();
+
+        assert!(get(&s.id).is_err(), "sesi terhapus harus tidak terbaca");
+        assert!(
+            messages(&s.id).unwrap().is_empty(),
+            "pesan sesi terhapus harus hilang bersama sesinya"
+        );
+        assert!(!list().unwrap().iter().any(|x| x.id == s.id));
+    }
+
+    #[test]
+    fn tambah_pesan_ke_sesi_hilang_ditolak_fk() {
+        let _g = db_guard();
+        // FK menyala (PRAGMA di db::init): insert ke sesi yang tidak ada
+        // adalah Err, bukan orphan.
+        let err = add_message_full("sesi-bogus-t3b", "assistant", "yatim", "[]", None, 0)
+            .expect_err("insert ke sesi hilang harus Err");
+        assert!(!err.is_empty());
+        assert!(
+            messages("sesi-bogus-t3b").unwrap().is_empty(),
+            "tidak boleh ada orphan dari insert yang gagal"
+        );
     }
 
     #[test]

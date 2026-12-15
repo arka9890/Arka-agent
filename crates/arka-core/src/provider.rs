@@ -77,8 +77,11 @@ pub fn seed_if_empty() -> Result<(), String> {
         if count > 0 {
             return Ok(());
         }
+        // Semua seed dalam satu transaksi: mati di tengah loop tidak boleh
+        // meninggalkan seed parsial permanen (count > 0 lalu menyegelnya).
+        let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
         for (i, (name, kind, base, model)) in SEEDS.iter().enumerate() {
-            c.execute(
+            tx.execute(
                 "INSERT INTO providers (id, name, kind, base_url, api_key, model, models, is_default, created_at)
                  VALUES (?1, ?2, ?3, ?4, '', ?5, '[]', ?6, ?7)",
                 params![
@@ -93,7 +96,7 @@ pub fn seed_if_empty() -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     });
     seeded?;
     // Di luar `db::with` di atas: seed ini membaca & menulis tabel yang sama,
@@ -151,7 +154,11 @@ fn row_to_provider(r: &rusqlite::Row) -> rusqlite::Result<Provider> {
 }
 
 pub fn list() -> Result<Vec<Provider>, String> {
-    db::with(|c| {
+    // Kumpulkan baris mentah di dalam kunci DB, lalu `reveal_key` SETELAH
+    // kunci dilepas — sama seperti [`get`]. Reveal bisa berupa panggilan
+    // JNI ke keystore Kotlin (Android), dan kunci DB global tidak boleh
+    // ditahan selama N operasi lintas-bahasa itu.
+    let mut list = db::with(|c| {
         let mut stmt = c
             .prepare(
                 "SELECT id, name, kind, base_url, api_key, model, is_default, created_at, models
@@ -161,14 +168,13 @@ pub fn list() -> Result<Vec<Provider>, String> {
         let rows = stmt
             .query_map([], row_to_provider)
             .map_err(|e| e.to_string())?;
-        let mut list = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        for p in &mut list {
-            reveal_key(p);
-        }
-        Ok(list)
-    })
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    })?;
+    for p in &mut list {
+        reveal_key(p);
+    }
+    Ok(list)
 }
 
 pub fn get(id: &str) -> Result<Provider, String> {
@@ -251,13 +257,25 @@ fn migrate_with(store: &dyn crate::secret::SecretStore) -> Result<usize, String>
     Ok(changed)
 }
 
+/// Normalisasi daftar model yang satu-satunya dipakai semua jalur masuk:
+/// trim tiap entri, buang yang kosong, lalu dedup dengan urutan pertama
+/// dipertahankan (bukan sort — urutan pilihan pengguna/DB tidak diubah).
+fn normalize_models<I: IntoIterator<Item = String>>(models: I) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for m in models {
+        let t = m.trim().to_string();
+        if t.is_empty() || seen.contains(&t) {
+            continue;
+        }
+        seen.push(t.clone());
+        out.push(t);
+    }
+    out
+}
+
 fn parse_models(raw: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(raw)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    normalize_models(serde_json::from_str::<Vec<String>>(raw).unwrap_or_default())
 }
 
 /// Provider default; kalau tidak ada yang ditandai, ambil yang pertama.
@@ -376,18 +394,26 @@ pub fn save(mut p: Provider) -> Result<Provider, String> {
         p.id = uuid::Uuid::new_v4().to_string();
         p.created_at = db::now_ms();
     } else {
-        p.created_at = get(&p.id)
-            .map(|old| old.created_at)
-            .unwrap_or_else(|_| db::now_ms());
+        let old = get(&p.id).ok();
+        p.created_at = old
+            .as_ref()
+            .map(|o| o.created_at)
+            .unwrap_or_else(|| db::now_ms());
+        // Edit tidak boleh meng-unset satu-satunya default: kalau baris yang
+        // disimpan ini saat ini default dan form mengirim `is_default=false`,
+        // default dipertahankan. Mengganti default adalah pekerjaan
+        // `set_default` (tombol "jadikan default" / memilih provider lain
+        // sebagai default), bukan efek samping simpan-edit. Pemanggil
+        // desktop/Android yang menyertakan flag dari form mendapat perilaku
+        // ini apa adanya; tidak ada jalur yang bergantung pada unset-via-save.
+        if old.map_or(false, |o| o.is_default) {
+            p.is_default = true;
+        }
     }
     // Model utama selalu ikut masuk daftar supaya dropdown chat tidak pernah
     // kosong walaupun endpoint /models provider gagal/ tidak tersedia.
-    let mut models: Vec<String> = p
-        .models
-        .iter()
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .collect();
+    // Daftar dinormalisasi penuh (trim + filter kosong + dedup) di sini.
+    let mut models: Vec<String> = normalize_models(p.models.iter().cloned());
     if !p.model.trim().is_empty() && !models.contains(&p.model.trim().to_string()) {
         models.insert(0, p.model.trim().to_string());
     }
@@ -447,7 +473,11 @@ pub fn save(mut p: Provider) -> Result<Provider, String> {
 /// mengenai 0 baris mengembalikan Err supaya pemanggil tidak melaporkan
 /// daftar model "tersimpan" padahal tidak ada yang berubah.
 pub fn save_models(id: &str, models: &[String]) -> Result<(), String> {
-    let json = serde_json::to_string(models).map_err(|e| e.to_string())?;
+    // Simpan bentuk kanoniknya: normalisasi yang sama seperti jalur lain
+    // (trim, buang kosong, dedup urutan-pertama) sebelum serialisasi,
+    // supaya DB tidak bisa menampung varian whitespace duplikat.
+    let normalized = normalize_models(models.iter().cloned());
+    let json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
     db::with(|c| {
         let n = c
             .execute(
@@ -465,23 +495,41 @@ pub fn save_models(id: &str, models: &[String]) -> Result<(), String> {
 }
 
 pub fn set_default(id: &str) -> Result<(), String> {
+    // Satu transaksi, satu `db::with`: cek keberadaan DULU di dalam tx yang
+    // sama, baru kedua UPDATE. Id yang hilang adalah Err sebelum default
+    // mana pun dibersihkan — bukan Ok dengan semua default terhapus.
     db::with(|c| {
-        c.execute("UPDATE providers SET is_default = 0", [])
+        let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM providers WHERE id = ?1)",
+                params![id],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
-        c.execute(
+        if !exists {
+            return Err(format!("Provider tidak ditemukan: {id}"));
+        }
+        tx.execute("UPDATE providers SET is_default = 0", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
             "UPDATE providers SET is_default = 1 WHERE id = ?1",
             params![id],
         )
-        .map_err(|e| e.to_string())
-        .map(|_| ())
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     })
 }
 
 pub fn delete(id: &str) -> Result<(), String> {
     db::with(|c| {
-        c.execute("DELETE FROM providers WHERE id = ?1", params![id])
-            .map_err(|e| e.to_string())
-            .map(|_| ())
+        let n = c
+            .execute("DELETE FROM providers WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(format!("Provider tidak ditemukan: {id}"));
+        }
+        Ok(())
     })
 }
 
@@ -781,6 +829,116 @@ mod tests {
     }
 
     #[test]
+    fn set_default_hilang_adalah_error_tanpa_membersihkan_default() {
+        let _guard = init_db();
+        seed_provider_full("def-tetap", "m-def", true);
+        seed_provider_full("bukan-def", "m-lain", false);
+
+        let err = set_default("provider-hilang-xyz").expect_err("id hilang harus Err");
+        assert!(err.contains("provider-hilang-xyz"), "{err}");
+        assert!(
+            get("def-tetap").unwrap().is_default,
+            "default lama tidak boleh terhapus oleh set_default pada id hilang"
+        );
+
+        // Happy path: tepat satu default, pindah ke yang baru.
+        set_default("bukan-def").unwrap();
+        let all = list().unwrap();
+        let defaults: Vec<_> = all.iter().filter(|p| p.is_default).collect();
+        assert_eq!(defaults.len(), 1, "harus tepat satu default: {all:?}");
+        assert_eq!(defaults[0].id, "bukan-def");
+
+        // delete: hilang = Err gaya yang sama; ada = Ok.
+        let err = delete("provider-hilang-xyz").expect_err("delete id hilang harus Err");
+        assert!(err.contains("provider-hilang-xyz"), "{err}");
+        delete("bukan-def").unwrap();
+        assert!(get("bukan-def").is_err());
+    }
+
+    #[test]
+    fn save_tidak_meng_unset_default_terakhir() {
+        let _guard = init_db();
+        seed_provider_full("def-edit", "m-def", true);
+
+        let mut p = get("def-edit").unwrap();
+        assert!(p.is_default);
+        p.is_default = false; // form edit mengirim false untuk default aktif
+        p.name = "Nama hasil edit".into();
+        save(p).unwrap();
+
+        let after = get("def-edit").unwrap();
+        assert!(
+            after.is_default,
+            "save(edit) tidak boleh meng-unset satu-satunya default"
+        );
+        assert_eq!(after.name, "Nama hasil edit");
+    }
+
+    #[test]
+    fn normalisasi_model_trim_dedup() {
+        let parsed = parse_models(r#"[" a ","a","  ","b"," a ",""]"#);
+        assert_eq!(parsed, vec!["a".to_string(), "b".to_string()]);
+
+        let norm = normalize_models(vec![
+            " x ".to_string(),
+            "x".to_string(),
+            "".to_string(),
+            "y".to_string(),
+        ]);
+        assert_eq!(norm, vec!["x".to_string(), "y".to_string()]);
+    }
+
+    #[test]
+    fn save_models_menyimpan_json_ternormalisasi() {
+        let _guard = init_db();
+        seed_row("norm-uji", "");
+        save_models(
+            "norm-uji",
+            &[
+                " m1 ".to_string(),
+                "m1".to_string(),
+                "  ".to_string(),
+                "m2".to_string(),
+                " m2".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            get("norm-uji").unwrap().models,
+            vec!["m1".to_string(), "m2".to_string()]
+        );
+        let raw: String = db::with(|c| {
+            c.query_row(
+                "SELECT models FROM providers WHERE id = 'norm-uji'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(raw, r#"["m1","m2"]"#, "JSON tersimpan harus kanonik");
+    }
+
+    #[test]
+    fn save_mendedup_daftar_model() {
+        let _guard = init_db();
+        let p = save(Provider {
+            id: "dedup-uji".into(),
+            name: "Dedup".into(),
+            kind: "openai".into(),
+            base_url: "https://contoh/v1".into(),
+            api_key: "k".into(),
+            model: "a".into(),
+            models: vec!["a".into(), " a ".into(), "b".into(), "a".into()],
+            is_default: false,
+            created_at: 0,
+            key_unreadable: false,
+        })
+        .unwrap();
+        assert_eq!(p.models, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
     fn resolve_model_pure_table() {
         // Legacy cloud-pid-overwritten: model tersimpan terbawa ke provider
         // default → model utama provider terpilih, bukan model provider mati.
@@ -912,7 +1070,8 @@ mod tests {
     ) -> (Provider, String) {
         for _ in 0..100 {
             seed_session_row(session_id, stored_pid, stored_model);
-            let (p, m) = resolve_provider_model(session_id, requested_pid, requested_model).unwrap();
+            let (p, m) =
+                resolve_provider_model(session_id, requested_pid, requested_model).unwrap();
             if p.id == expected_pid && m == expected_model {
                 return (p, m);
             }
@@ -932,7 +1091,12 @@ mod tests {
         // Sesi lama: provider tersimpan sudah dihapus, modelnya tertinggal.
         // Model provider mati tidak boleh terbawa ke provider default.
         let (p, m) = resolve_expecting_pairing(
-            "s-resolver", "cloud-old", "model-x", "def-uji", "model-x", "def-uji",
+            "s-resolver",
+            "cloud-old",
+            "model-x",
+            "def-uji",
+            "model-x",
+            "def-uji",
             "model-default",
         );
         assert_eq!(p.id, "def-uji");
@@ -940,13 +1104,24 @@ mod tests {
 
         // Provider tersimpan hilang → default dengan model utamanya.
         let (p, m) = resolve_expecting_pairing(
-            "s-resolver", "cloud-old", "model-x", "", "", "def-uji", "model-default",
+            "s-resolver",
+            "cloud-old",
+            "model-x",
+            "",
+            "",
+            "def-uji",
+            "model-default",
         );
         assert_eq!(p.id, "def-uji", "provider tersimpan hilang → default");
         assert_eq!(m, "model-default");
 
         let (p, m) = resolve_expecting_pairing(
-            "s-resolver", "cloud-old", "model-x", "lain-uji", "model-manual", "lain-uji",
+            "s-resolver",
+            "cloud-old",
+            "model-x",
+            "lain-uji",
+            "model-manual",
+            "lain-uji",
             "model-manual",
         );
         assert_eq!(p.id, "lain-uji");
@@ -954,12 +1129,24 @@ mod tests {
 
         // Provider tersimpan masih ada: model tersimpan tetap sah dipakai.
         let (p, m) = resolve_expecting_pairing(
-            "s-resolver", "lain-uji", "model-x", "", "model-x", "lain-uji", "model-x",
+            "s-resolver",
+            "lain-uji",
+            "model-x",
+            "",
+            "model-x",
+            "lain-uji",
+            "model-x",
         );
         assert_eq!(p.id, "lain-uji");
         assert_eq!(m, "model-x");
         let (_, m) = resolve_expecting_pairing(
-            "s-resolver", "lain-uji", "model-x", "", "", "lain-uji", "model-lain",
+            "s-resolver",
+            "lain-uji",
+            "model-x",
+            "",
+            "",
+            "lain-uji",
+            "model-lain",
         );
         assert_eq!(m, "model-lain");
 

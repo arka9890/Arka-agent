@@ -63,8 +63,12 @@ impl Events for CliEvents {
     fn tool(&self, label: &str, display: &str) {
         println!("\n[{label}]\n{display}");
     }
-    fn approval(&self, _: &str, _: &str, _: &str, _: &str) {}
-    fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) {}
+    fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+        true
+    }
+    fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) -> bool {
+        true
+    }
     fn progress(&self, percent: i32, label: &str) {
         println!("[{percent:>3}%] {label}");
     }

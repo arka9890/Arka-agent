@@ -59,6 +59,9 @@ object ProviderEditor {
             put("model", encrypted.model)
             put("models", org.json.JSONArray(encrypted.models))
             put("is_default", encrypted.isDefault)
+            // Hanya saat true, sama seperti serde Rust: tanpa ini Rust
+            // menimpa ciphertext yang tidak terbaca dengan kunci kosong.
+            if (encrypted.keyUnreadable) put("key_unreadable", true)
         }.toString()
     }
 
@@ -78,7 +81,8 @@ object ProviderEditor {
             models = json.getJSONArray("models").let { arr ->
                 List(arr.length()) { arr.getString(it) }
             },
-            isDefault = json.getBoolean("is_default")
+            isDefault = json.getBoolean("is_default"),
+            keyUnreadable = json.optBoolean("key_unreadable", false)
         )
         return reveal(encryptedProvider)
     }

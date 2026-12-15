@@ -20,7 +20,27 @@ use std::time::{Duration, Instant};
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static APPROVALS: OnceLock<Mutex<HashMap<String, mpsc::Sender<i32>>>> = OnceLock::new();
+/// Registry tunggu: id kartu → (tag sesi, pengirim jawaban).
+///
+/// Tag sesi adalah sesi izin yang sudah di-thread pemanggil (`permission_session`
+/// di agent loop): sesi induk untuk sub agent, bukan id sintetis
+/// `"induk:subN"`. Tag tetap disimpan eksplisit per entri supaya
+/// [`cancel_session_waiters`] bisa membatalkan semua tunggu satu sesi saat
+/// sesi itu dihapus — id kartu global saja tidak bisa di-address per sesi.
+static APPROVALS: OnceLock<Mutex<HashMap<String, (String, mpsc::Sender<i32>)>>> = OnceLock::new();
+
+/// Sesi induk untuk tag bertipe sub agent (`induk:subN` → `induk`).
+///
+/// Semantiknya sama persis dengan pemisahan di desktop
+/// (`ApprovalCard::root_session`/`QuestionCard::root_session` di
+/// `gui/state.rs`): potong di `":sub"` pertama. Core belum punya helper
+/// root-session bersama, jadi fungsi kecil ini adalah rumahnya di sini;
+/// dipakai [`cancel_session_waiters`] supaya menghapus sesi induk juga
+/// membatalkan tunggu yang (kalau ada pemanggil yang menandai id sub
+/// sintetis) tertag id sub-nya.
+fn root_session_id(tag: &str) -> &str {
+    tag.split_once(":sub").map(|(r, _)| r).unwrap_or(tag)
+}
 
 /// Jawaban kartu persetujuan.
 ///
@@ -49,22 +69,26 @@ impl Approval {
         }
     }
 }
-static QUESTIONS: OnceLock<Mutex<HashMap<String, mpsc::Sender<usize>>>> = OnceLock::new();
+static QUESTIONS: OnceLock<Mutex<HashMap<String, (String, mpsc::Sender<usize>)>>> = OnceLock::new();
 
 fn next_id(prefix: &str) -> String {
     format!("{}-{}", prefix, SEQ.fetch_add(1, Ordering::SeqCst))
 }
 
 /// Tampilkan kartu persetujuan dan tunggu jawaban (timeout → ditolak).
+///
+/// [session_tag] menandai tunggu ini milik sesi mana (sesi izin pemanggil;
+/// untuk sub agent itu sesi induknya) supaya [`cancel_session_waiters`]
+/// bisa membatalkannya saat sesi dihapus.
 pub fn ask_approval(
     ev: &dyn Events,
+    session_tag: &str,
     action: &str,
     target: &str,
     detail: &str,
     cancel: &AtomicBool,
 ) -> Result<bool, String> {
-    ask_approval_scoped(ev, action, target, detail, false, cancel)
-        .map(|a| a.allowed())
+    ask_approval_scoped(ev, session_tag, action, target, detail, false, cancel).map(|a| a.allowed())
 }
 
 /// Kartu persetujuan dengan pilihan tingkat izin.
@@ -75,6 +99,7 @@ pub fn ask_approval(
 /// memakainya karena izinnya memang per operasi.
 pub fn ask_approval_scoped(
     ev: &dyn Events,
+    session_tag: &str,
     action: &str,
     target: &str,
     detail: &str,
@@ -87,8 +112,20 @@ pub fn ask_approval_scoped(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .map_err(|e| e.to_string())?
-        .insert(id.clone(), tx);
-    ev.approval_scoped(&id, action, target, detail, allow_session);
+        .insert(id.clone(), (session_tag.to_string(), tx));
+    // Emit gagal = kartu tidak akan pernah terlihat pengguna. Jangan
+    // tinggalkan thread memblokir sampai timeout 300 dtk: cabut waiter-nya
+    // dan tolak sekarang (pemanggil menerima Deny yang sama seperti
+    // pengguna menekan Tolak). Core tidak punya infra log; hasil seketika
+    // ini adalah sinyalnya.
+    if !ev.approval_scoped(&id, action, target, detail, allow_session) {
+        if let Some(map) = APPROVALS.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(&id);
+            }
+        }
+        return Ok(Approval::Deny);
+    }
     let answer = wait_choice(&rx, cancel, ANSWER_TIMEOUT);
     if let Some(map) = APPROVALS.get() {
         if let Ok(mut guard) = map.lock() {
@@ -96,6 +133,53 @@ pub fn ask_approval_scoped(
         }
     }
     answer
+}
+
+/// Batalkan semua tunggu (persetujuan & pertanyaan) milik satu sesi.
+///
+/// Dipanggil `session::delete` sebelum baris sesi dihapus: entri yang tag-nya
+/// persis [session_id] ATAU akar-sesinya sama dengan [session_id]
+/// ([`root_session_id`], untuk tag id sub agent sintetis) dicabut dari
+/// registry dan diselesaikan Deny/`None` — persetujuan dikirimi kode tolak,
+/// pertanyaan pengirimnya di-drop sehingga penerima melihat disconnect.
+/// Thread yang terblokir bangun ke jalur batal, bukan menggantung sampai
+/// timeout. Tunggu sesi lain tidak disentuh. Resolve-by-id sesudah ini
+/// adalah no-op aman seperti biasa.
+pub fn cancel_session_waiters(session_id: &str) {
+    if let Some(map) = APPROVALS.get() {
+        if let Ok(mut guard) = map.lock() {
+            let mut doomed: Vec<mpsc::Sender<i32>> = Vec::new();
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, (tag, _))| {
+                    tag.as_str() == session_id || root_session_id(tag) == session_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some((_, tx)) = guard.remove(&id) {
+                    doomed.push(tx);
+                }
+            }
+            for tx in doomed {
+                let _ = tx.send(0); // Deny
+            }
+        }
+    }
+    if let Some(map) = QUESTIONS.get() {
+        if let Ok(mut guard) = map.lock() {
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, (tag, _))| {
+                    tag.as_str() == session_id || root_session_id(tag) == session_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                guard.remove(&id);
+            }
+        }
+    }
 }
 
 fn wait_choice(
@@ -122,6 +206,7 @@ fn wait_choice(
 /// `Ok(None)` = pengguna membatalkan atau waktu habis.
 pub fn ask_question(
     ev: &dyn Events,
+    session_tag: &str,
     question: &str,
     options: &[String],
     files: Vec<Value>,
@@ -133,8 +218,15 @@ pub fn ask_question(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .map_err(|e| e.to_string())?
-        .insert(id.clone(), tx);
-    ev.question(&id, question, options, &files);
+        .insert(id.clone(), (session_tag.to_string(), tx));
+    // Sama seperti persetujuan: kartu yang gagal di-emit tidak akan pernah
+    // dijawab siapa pun — cabut waiter dan kembali `None` sekarang.
+    if !ev.question(&id, question, options, &files) {
+        if let Ok(mut map) = QUESTIONS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            map.remove(&id);
+        }
+        return Ok(None);
+    }
     let deadline = Instant::now() + ANSWER_TIMEOUT;
     let answer = loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
@@ -163,7 +255,7 @@ pub fn resolve_approval(id: &str, approved: bool) {
 pub fn resolve_approval_choice(id: &str, choice: i32) {
     if let Some(map) = APPROVALS.get() {
         if let Ok(mut guard) = map.lock() {
-            if let Some(tx) = guard.remove(id) {
+            if let Some((_, tx)) = guard.remove(id) {
                 let _ = tx.send(choice);
             }
         }
@@ -174,7 +266,7 @@ pub fn resolve_approval_choice(id: &str, choice: i32) {
 pub fn answer_question(id: &str, choice: i32) {
     if let Some(map) = QUESTIONS.get() {
         if let Ok(mut guard) = map.lock() {
-            if let Some(tx) = guard.remove(id) {
+            if let Some((_, tx)) = guard.remove(id) {
                 if choice >= 0 {
                     let _ = tx.send(choice as usize);
                 }
@@ -204,7 +296,9 @@ pub fn host_path_in(root: Option<&std::path::Path>, raw: &str) -> Result<PathBuf
     if raw.is_empty() {
         return Err("Path kosong".to_string());
     }
-    let base = root.map(|r| r.to_path_buf()).unwrap_or_else(|| p.workspace.clone());
+    let base = root
+        .map(|r| r.to_path_buf())
+        .unwrap_or_else(|| p.workspace.clone());
     match p.platform {
         Platform::Android => {
             let guest = if raw.starts_with('/') {
@@ -278,5 +372,170 @@ mod tests {
     fn answer_without_pending_id_is_noop() {
         resolve_approval("apv-tidak-ada", true);
         answer_question("qst-tidak-ada", 0);
+    }
+
+    /// Events palsu yang merekam id kartu yang di-emit dan mengembalikan
+    /// hasil emit yang bisa diatur per-test.
+    struct Gate {
+        emit_ok: bool,
+        approval_ids: Mutex<Vec<String>>,
+        question_ids: Mutex<Vec<String>>,
+    }
+
+    impl Gate {
+        fn new(emit_ok: bool) -> Self {
+            Self {
+                emit_ok,
+                approval_ids: Mutex::new(Vec::new()),
+                question_ids: Mutex::new(Vec::new()),
+            }
+        }
+        fn wait_id(ids: &Mutex<Vec<String>>) -> String {
+            for _ in 0..400 {
+                if let Some(id) = ids.lock().unwrap().first() {
+                    return id.clone();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("kartu tidak pernah di-emit");
+        }
+    }
+
+    impl Events for Gate {
+        fn delta(&self, _: &str) {}
+        fn done(&self, _: &str) {}
+        fn error(&self, _: &str) {}
+        fn tool(&self, _: &str, _: &str) {}
+        fn approval(&self, id: &str, a: &str, t: &str, d: &str) -> bool {
+            self.approval_scoped(id, a, t, d, false)
+        }
+        fn approval_scoped(&self, id: &str, _: &str, _: &str, _: &str, _: bool) -> bool {
+            self.approval_ids.lock().unwrap().push(id.to_string());
+            self.emit_ok
+        }
+        fn question(&self, id: &str, _: &str, _: &[String], _: &[Value]) -> bool {
+            self.question_ids.lock().unwrap().push(id.to_string());
+            self.emit_ok
+        }
+        fn progress(&self, _: i32, _: &str) {}
+        fn output(&self, _: &str) {}
+    }
+
+    #[test]
+    fn emit_false_returns_deny_and_none_immediately() {
+        let gate = Gate::new(false);
+        let cancel = AtomicBool::new(false);
+        // Tanpa thread: kalau emit-false tidak short-circuit, panggilan ini
+        // memblokir sampai timeout 300 dtk dan test timeout, bukan gagal cepat.
+        let a =
+            ask_approval_scoped(&gate, "s-emit-false", "aksi", "t", "d", false, &cancel).unwrap();
+        assert_eq!(a, Approval::Deny);
+        let q = ask_question(
+            &gate,
+            "s-emit-false",
+            "?",
+            &["a".into(), "b".into()],
+            vec![],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(q, None);
+    }
+
+    #[test]
+    fn cancel_session_waiters_bangunkan_deny_dan_none_sesi_itu_saja() {
+        let gate = Gate::new(true);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (tx_a, rx_a) = mpsc::channel();
+            let (tx_b, rx_b) = mpsc::channel();
+            let ev = &gate;
+            let c = &cancel;
+            scope.spawn(move || {
+                let r = ask_approval_scoped(ev, "s-cancel-a", "aksi", "t", "d", false, c);
+                let _ = tx_a.send(r);
+            });
+            scope.spawn(move || {
+                let r = ask_approval_scoped(ev, "s-cancel-b", "aksi", "t", "d", false, c);
+                let _ = tx_b.send(r);
+            });
+            // Tunggu kedua kartu terdaftar (id muncul di fake).
+            let mut deadline_ids = gate.approval_ids.lock().unwrap().clone();
+            while deadline_ids.len() < 2 {
+                drop(deadline_ids);
+                std::thread::sleep(Duration::from_millis(5));
+                deadline_ids = gate.approval_ids.lock().unwrap().clone();
+            }
+            cancel_session_waiters("s-cancel-a");
+            let a = rx_a
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter sesi-a harus bangun setelah cancel");
+            assert_eq!(a.unwrap(), Approval::Deny);
+            // Sesi lain tidak disentuh: waiter-nya masih menunggu, lalu
+            // resolve-by-id tetap bekerja untuknya.
+            assert!(
+                rx_b.recv_timeout(Duration::from_millis(150)).is_err(),
+                "waiter sesi lain ikut terbangun oleh cancel sesi-a"
+            );
+            // Urutan registrasi kedua thread tidak deterministik; id sesi-a
+            // sudah dicabut oleh cancel di atas (resolve = no-op), jadi
+            // resolve semua yang tertangkap aman dan mencapai sesi-b.
+            for id in gate.approval_ids.lock().unwrap().iter() {
+                resolve_approval_choice(id, 1);
+            }
+            let b = rx_b
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter sesi-b harus menjawab lewat resolve-by-id");
+            assert_eq!(b.unwrap(), Approval::Once);
+        });
+    }
+
+    #[test]
+    fn cancel_session_waiters_mencocokkan_tag_sub_dengan_akarnya() {
+        let gate = Gate::new(true);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let ev = &gate;
+            let c = &cancel;
+            scope.spawn(move || {
+                let r = ask_question(
+                    ev,
+                    "s-root-x:sub3",
+                    "?",
+                    &["a".into(), "b".into()],
+                    vec![],
+                    c,
+                );
+                let _ = tx.send(r);
+            });
+            let _id = Gate::wait_id(&gate.question_ids);
+            cancel_session_waiters("s-root-x");
+            let r = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter bertag sub harus bangun saat akar dibatalkan");
+            assert_eq!(r.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn resolve_by_id_tetap_bekerja_dengan_tag_sesi() {
+        let gate = Gate::new(true);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let ev = &gate;
+            let c = &cancel;
+            scope.spawn(move || {
+                let r = ask_approval(ev, "s-resolve", "aksi", "t", "d", c);
+                let _ = tx.send(r);
+            });
+            let id = Gate::wait_id(&gate.approval_ids);
+            resolve_approval_choice(&id, 2);
+            let r = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter harus menjawab lewat resolve-by-id");
+            assert!(r.unwrap());
+        });
     }
 }

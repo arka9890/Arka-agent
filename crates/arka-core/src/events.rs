@@ -44,28 +44,40 @@ pub struct ChannelEvents {
 impl ChannelEvents {
     pub fn new() -> (Self, mpsc::Receiver<UiEvent>) {
         let (tx, rx) = mpsc::channel();
-        (Self { tx: Arc::new(Mutex::new(tx)) }, rx)
+        (
+            Self {
+                tx: Arc::new(Mutex::new(tx)),
+            },
+            rx,
+        )
     }
 
-    fn send(&self, event: UiEvent) {
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(event);
+    fn send(&self, event: UiEvent) -> bool {
+        match self.tx.lock() {
+            Ok(tx) => tx.send(event).is_ok(),
+            Err(_) => false,
         }
     }
 }
 
 impl Events for ChannelEvents {
-    fn delta(&self, text: &str) { self.send(UiEvent::Delta(text.to_string())); }
-    fn done(&self, text: &str) { self.send(UiEvent::Done(text.to_string())); }
-    fn error(&self, message: &str) { self.send(UiEvent::Error(message.to_string())); }
+    fn delta(&self, text: &str) {
+        self.send(UiEvent::Delta(text.to_string()));
+    }
+    fn done(&self, text: &str) {
+        self.send(UiEvent::Done(text.to_string()));
+    }
+    fn error(&self, message: &str) {
+        self.send(UiEvent::Error(message.to_string()));
+    }
     fn tool_start(&self, label: &str) {
         self.send(UiEvent::ToolStart(label.to_string()));
     }
     fn tool(&self, label: &str, display: &str) {
         self.send(UiEvent::Tool(label.to_string(), display.to_string()));
     }
-    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) {
-        self.approval_scoped(id, action, target, detail, false);
+    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) -> bool {
+        self.approval_scoped(id, action, target, detail, false)
     }
     fn approval_scoped(
         &self,
@@ -74,22 +86,22 @@ impl Events for ChannelEvents {
         target: &str,
         detail: &str,
         allow_session: bool,
-    ) {
+    ) -> bool {
         self.send(UiEvent::Approval {
             id: id.to_string(),
             action: action.to_string(),
             target: target.to_string(),
             detail: detail.to_string(),
             allow_session,
-        });
+        })
     }
-    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) {
+    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) -> bool {
         self.send(UiEvent::Question {
             id: id.to_string(),
             question: question.to_string(),
             options: options.to_vec(),
             files: files.to_vec(),
-        });
+        })
     }
     fn progress(&self, percent: i32, label: &str) {
         self.send(UiEvent::Progress(percent, label.to_string()));
@@ -109,11 +121,31 @@ pub fn drain(rx: &mpsc::Receiver<UiEvent>, ev: &dyn Events) {
             UiEvent::Error(t) => ev.error(&t),
             UiEvent::ToolStart(l) => ev.tool_start(&l),
             UiEvent::Tool(l, d) => ev.tool(&l, &d),
-            UiEvent::Approval { id, action, target, detail, allow_session } => {
-                ev.approval_scoped(&id, &action, &target, &detail, allow_session)
+            UiEvent::Approval {
+                id,
+                action,
+                target,
+                detail,
+                allow_session,
+            } => {
+                // Relay sub agent: emit di thread sub agent hanya masuk
+                // channel (hasilnya yang dilihat waiter di sana). Emit nyata
+                // ke UI terjadi di sini; kalau gagal, waiter yang terdaftar
+                // (di thread sub agent) harus langsung Deny, bukan menunggu
+                // kartu yang tidak pernah tampil.
+                if !ev.approval_scoped(&id, &action, &target, &detail, allow_session) {
+                    crate::ui::resolve_approval_choice(&id, 0);
+                }
             }
-            UiEvent::Question { id, question, options, files } => {
-                ev.question(&id, &question, &options, &files)
+            UiEvent::Question {
+                id,
+                question,
+                options,
+                files,
+            } => {
+                if !ev.question(&id, &question, &options, &files) {
+                    crate::ui::answer_question(&id, -1);
+                }
             }
             UiEvent::Progress(p, l) => ev.progress(p, &l),
             UiEvent::Output(t) => ev.output(&t),
@@ -140,10 +172,17 @@ pub trait Events {
     /// Satu tool selesai: [label] singkat, [display] output untuk terminal.
     fn tool(&self, label: &str, display: &str);
     /// Minta persetujuan pengguna (`id` dipakai untuk menjawab).
-    fn approval(&self, id: &str, action: &str, target: &str, detail: &str);
+    ///
+    /// Mengembalikan `true` kalau kartu berhasil diserahkan ke UI.
+    /// `false` berarti kartu tidak akan pernah muncul — pemanggil yang
+    /// memblokir menunggu jawaban WAJIB langsung membatalkan tungguannya
+    /// (lihat `ui::ask_approval_scoped`) alih-alih menggantung sampai timeout.
+    fn approval(&self, id: &str, action: &str, target: &str, detail: &str) -> bool;
     /// Sama seperti [`Events::approval`], tetapi boleh menampilkan pilihan
     /// "izinkan untuk sesi ini". Default: teruskan ke versi tanpa pilihan,
-    /// sehingga implementasi lama tetap berjalan.
+    /// sehingga implementasi lama tetap berjalan. Nilai baliknya sama seperti
+    /// [`Events::approval`]: diteruskan apa adanya supaya kegagalan emit
+    /// terlihat pemanggil yang menunggu.
     fn approval_scoped(
         &self,
         id: &str,
@@ -151,11 +190,12 @@ pub trait Events {
         target: &str,
         detail: &str,
         _allow_session: bool,
-    ) {
+    ) -> bool {
         self.approval(id, action, target, detail)
     }
-    /// Pertanyaan pilihan ganda + pratinjau file.
-    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]);
+    /// Pertanyaan pilihan ganda + pratinjau file. Nilai balik: kartu berhasil
+    /// diserahkan ke UI (sama seperti [`Events::approval`]).
+    fn question(&self, id: &str, question: &str, options: &[String], files: &[Value]) -> bool;
     /// Progres operasi panjang (0–100).
     fn progress(&self, percent: i32, label: &str);
     /// Output streaming terminal/instalasi.
@@ -170,8 +210,12 @@ impl Events for NoopEvents {
     fn done(&self, _: &str) {}
     fn error(&self, _: &str) {}
     fn tool(&self, _: &str, _: &str) {}
-    fn approval(&self, _: &str, _: &str, _: &str, _: &str) {}
-    fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) {}
+    fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+        true
+    }
+    fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) -> bool {
+        true
+    }
     fn progress(&self, _: i32, _: &str) {}
     fn output(&self, _: &str) {}
 }
@@ -190,8 +234,12 @@ mod tests {
         fn tool(&self, label: &str, _: &str) {
             self.0.lock().unwrap().push(label.to_string());
         }
-        fn approval(&self, _: &str, _: &str, _: &str, _: &str) {}
-        fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) {}
+        fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) -> bool {
+            true
+        }
         fn progress(&self, _: i32, _: &str) {}
         fn output(&self, _: &str) {}
     }
@@ -205,5 +253,61 @@ mod tests {
         drain(&rx, &collector);
         assert_eq!(collector.0.lock().unwrap().len(), 1);
         assert_eq!(collector.0.lock().unwrap()[0], "sub1");
+    }
+
+    /// UI yang selalu gagal menerima kartu (emit nyata di `drain` gagal).
+    struct FailingUi;
+    impl Events for FailingUi {
+        fn delta(&self, _: &str) {}
+        fn done(&self, _: &str) {}
+        fn error(&self, _: &str) {}
+        fn tool(&self, _: &str, _: &str) {}
+        fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) -> bool {
+            false
+        }
+        fn progress(&self, _: i32, _: &str) {}
+        fn output(&self, _: &str) {}
+    }
+
+    #[test]
+    fn drain_emit_failure_denies_waiting_subagent_thread() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        let (chan, rx) = ChannelEvents::new();
+        let (tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let r = crate::ui::ask_approval_scoped(
+                &chan,
+                "s-drain-fail",
+                "aksi",
+                "t",
+                "d",
+                false,
+                &cancel,
+            );
+            let _ = tx.send(r);
+        });
+        let mut answer = None;
+        for _ in 0..200 {
+            drain(&rx, &FailingUi);
+            match result_rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(r) => {
+                    answer = Some(r.unwrap());
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            answer,
+            Some(crate::ui::Approval::Deny),
+            "waiter sub agent harus langsung Deny saat emit relay gagal"
+        );
     }
 }
