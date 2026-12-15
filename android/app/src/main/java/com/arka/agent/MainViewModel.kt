@@ -286,26 +286,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Sesi-sesi Arka yang turn OpenCode-nya sedang in-flight (kebenaran
-     * internal per sesi, terpisah dari [_ocBusy] yang digerbang sesi).
-     * Turn sesi lain tidak saling memblokir: yang diserialkan hanya
-     * kirim ke sesi yang sama dan restart server beda-workspace
-     * (registry Rust per id + predikat defer di ensure). Entri sesi
-     * sendiri dihapus TERAKHIR di finally turn — sesudah
-     * `opencodeTurnEnd` — supaya Begin kirim berikutnya di sesi yang
-     * sama tidak pernah menyusul End turn sebelumnya yang masih antre.
-     * [_ocBusy] bisa tertinggal `true` setelah turn selesai di latar;
-     * himpunan kosong dipakai mengenali kondisi basi itu (di
-     * [onLocalProviderSessionShown] dan pintu masuk [sendOpenCodeChat])
-     * supaya tidak terkunci selamanya.
+     * Turn-turn OpenCode yang sedang in-flight (kebenaran internal,
+     * terpisah dari [_ocBusy] yang digerbang sesi), dikunci per pasangan
+     * (sesi Arka, sesi OpenCode tujuan) — lihat [OcTurnScope]. StateFlow
+     * supaya UI yang menampilkan sesi lain recompose saat turn di latar
+     * mulai/selesai: tombol Kirim/Stop mengikuti sesi yang TAMPIL, bukan
+     * sesi mana pun yang sedang jalan. Turn sesi lain tidak saling
+     * memblokir: yang diserialkan hanya kirim ke pasangan yang sama dan
+     * restart server beda-workspace (registry Rust per id + predikat
+     * defer di ensure). Entri sendiri dihapus TERAKHIR di finally turn —
+     * sesudah `opencodeTurnEnd` — supaya Begin kirim berikutnya di
+     * pasangan yang sama tidak pernah menyusul End turn sebelumnya.
      */
-    private val ocTurnsInFlight = mutableSetOf<String>()
+    private val _ocTurnsInFlight = MutableStateFlow<Set<String>>(emptySet())
+    val ocTurnsInFlight: StateFlow<Set<String>> = _ocTurnsInFlight.asStateFlow()
 
-    /** Token interrupt per sesi pemilik turn yang sedang in-flight. */
+    /** Token interrupt per kunci turn yang sedang in-flight. */
     private val ocTurnTokens = mutableMapOf<String, OcTurnToken>()
 
-    /** Kunci turn untuk sesi asal null (jalur tanpa sesi tampil). */
-    private fun ocTurnKey(arkaId: String?): String = arkaId ?: "__no_session__"
+    /** Kunci turn; sesi OpenCode null = turn baru yang belum ter-resolve server. */
+    private fun ocTurnKey(arkaId: String?, ocSessionId: String?): String =
+        OcTurnScope.key(arkaId, ocSessionId)
+
+    /** Daftarkan turn in-flight dan cerminkan [_ocBusy] = ada turn jalan. */
+    private fun addOcTurn(key: String) {
+        _ocTurnsInFlight.value = _ocTurnsInFlight.value + key
+        _ocBusy.value = true
+    }
+
+    /** Hapus turn in-flight; [_ocBusy] disinkronkan ulang tanpa syarat sesi. */
+    private fun removeOcTurn(key: String) {
+        ocTurnTokens.remove(key)
+        _ocTurnsInFlight.value = _ocTurnsInFlight.value - key
+        _ocBusy.value = _ocTurnsInFlight.value.isNotEmpty()
+    }
+
+    /** Pindahkan kunci turn (sesi OpenCode baru ter-resolve) beserta tokennya. */
+    private fun rekeyOcTurn(oldKey: String, newKey: String) {
+        if (oldKey == newKey) return
+        val token = ocTurnTokens.remove(oldKey)
+        _ocTurnsInFlight.value = (_ocTurnsInFlight.value - oldKey) + newKey
+        if (token != null) ocTurnTokens[newKey] = token
+        _ocBusy.value = _ocTurnsInFlight.value.isNotEmpty()
+    }
 
     /**
      * Cermin optimistis mapping OC yang tulis DB-nya belum terkonfirmasi
@@ -338,10 +361,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Kunci form OC yang reply-nya sedang berjalan; null = tidak ada. */
     private val _ocFormSubmittingKey = MutableStateFlow<String?>(null)
     val ocFormSubmittingKey: StateFlow<String?> = _ocFormSubmittingKey.asStateFlow()
-
-    /** Turn OC in-flight ini milik sesi Arka yang sedang tampil. */
-    fun isOcTurnForCurrent(): Boolean =
-        _currentSessionId.value?.let { it in ocTurnsInFlight } ?: false
 
     /**
      * Workspace terakhir yang diluncurkan ke `opencodeStart` oleh VM ini;
@@ -390,7 +409,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onLocalProviderSessionShown(startServer: Boolean = false) {
         // Turn lama yang selesai saat sesi lain tampil meninggalkan
         // _ocBusy=true (finally-nya digerbang sesi); pulihkan di sini.
-        if (ocTurnsInFlight.isEmpty()) _ocBusy.value = false
+        if (_ocTurnsInFlight.value.isEmpty()) _ocBusy.value = false
         val arkaId = _currentSessionId.value
         // Workspace sesi yang sedang ditampilkan, ditangkap sinkron:
         // muat pesan menunggu pemeriksaan server di workspace sesi ini
@@ -479,7 +498,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun detachLocalOpenCodeSession(providerId: String) {
         val id = _currentSessionId.value ?: return
-        if (id in ocTurnsInFlight) {
+        if (OcTurnScope.hasTurnForArka(_ocTurnsInFlight.value, id)) {
             notify("Hentikan turn OpenCode sesi ini dulu (tombol Stop), lalu pindah provider.")
             return
         }
@@ -903,7 +922,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             // Turn OpenCode milik sesi ini juga dihentikan (jalur Stop yang
             // sama): token sesi ini diperiksa loop poll-nya antar-fetch.
-            if (id in ocTurnsInFlight) {
+            if (OcTurnScope.hasTurnForArka(_ocTurnsInFlight.value, id)) {
                 interruptOcTurn(id)
             }
             // Buang state per sesi (buffer/langkah/activity) dan kartu
@@ -1633,7 +1652,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // menyalakan server hanya karena layar dibuka. Start hanya
             // dari jalur kirim dan tombol mulai eksplisit.
             if (!startIfNeeded) return OcEnsureResult.SKIPPED
-            val turnInFlight = ocTurnsInFlight.any { it != ocTurnKey(excludeOwnerArkaId) }
+            val turnInFlight =
+                OcTurnScope.hasTurnForOtherArka(_ocTurnsInFlight.value, excludeOwnerArkaId)
             val serverWs = OcWorkspaceDefer.effectiveServerWorkspace(
                 st.workspace, lastLaunchedOcWorkspace,
             )
@@ -1905,28 +1925,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             null -> Unit
         }
-        // Satu turn per sesi: kirim ke sesi yang turn-nya masih
-        // in-flight ditolak di sini (termasuk sampai `opencodeTurnEnd`-
-        // nya selesai di finally turn itu, supaya Begin berikutnya
-        // tidak pernah mendahului End sebelumnya untuk id yang sama).
-        // Turn sesi LAIN tidak memblokir: poll loop terisolasi per sesi
-        // asal (tulis UI digerbang capturedArkaId) dan registry Rust
-        // memang per id sesi; restart beda-workspace tetap ditahan
-        // predikat defer di ensure.
-        // Sesi Arka asal kirim, ditangkap sekarang: semua tulis poll di
-        // bawah hanya berlaku selagi sesi ini masih tampil (I-3).
+        // Satu turn per pasangan sesi: kirim ke pasangan (sesi Arka,
+        // sesi OpenCode tujuan) yang turn-nya masih in-flight ditolak di
+        // sini (termasuk sampai `opencodeTurnEnd`-nya selesai di finally
+        // turn itu, supaya Begin berikutnya tidak pernah mendahului End
+        // sebelumnya untuk id yang sama). Turn di pasangan LAIN —termasuk
+        // sesi OpenCode lain di sesi Arka yang sama lewat drawer— tidak
+        // memblokir: poll loop terisolasi per sesi asal (tulis UI
+        // digerbang capturedArkaId + sid) dan registry Rust memang per
+        // id sesi; restart beda-workspace tetap ditahan predikat defer
+        // di ensure.
+        // Sesi asal kirim, ditangkap sekarang: semua tulis poll di bawah
+        // hanya berlaku selagi sesi ini masih tampil (I-3).
         val capturedArkaId = _currentSessionId.value
-        val turnKey = ocTurnKey(capturedArkaId)
-        if (turnKey in ocTurnsInFlight) {
+        var turnKey = ocTurnKey(capturedArkaId, _ocSessionId.value)
+        if (turnKey in _ocTurnsInFlight.value) {
             notify("Chat di sesi ini masih berjalan. Tunggu selesai atau tekan Stop dulu.")
             return false
         }
-        // _ocBusy yang tertinggal `true` tanpa turn in-flight mana pun
-        // adalah basi (finally turn latar digerbang sesi) dan
-        // dipulihkan di sini.
-        if (ocTurnsInFlight.isEmpty() && _ocBusy.value) _ocBusy.value = false
-        _ocBusy.value = true
-        ocTurnsInFlight.add(turnKey)
+        addOcTurn(turnKey)
         val turnToken = OcTurnToken()
         ocTurnTokens[turnKey] = turnToken
         viewModelScope.launch {
@@ -2001,6 +2018,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
                     _ocSessionId.value = sid
+                }
+                // Kunci turn kini memakai sid asli: tombol Stop, gerbang
+                // kirim ulang, dan interrupt mengikuti sesi OpenCode ini —
+                // bukan penanda "__pending__" untuk sesi yang baru dibuat.
+                sid?.let { resolvedSid ->
+                    val resolvedKey = ocTurnKey(capturedArkaId, resolvedSid)
+                    rekeyOcTurn(turnKey, resolvedKey)
+                    turnKey = resolvedKey
                 }
                 // Terapkan model sesi (bentuk providerID/modelID) di server.
                 val entry = _sessions.value.firstOrNull { it.id == arkaId }
@@ -2280,12 +2305,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // jadi Begin(n+1) ter-dispatch ketat sesudah End(n)
                 // selesai — End(n) yang antre tidak bisa lagi menghapus
                 // registrasi turn yang lebih baru (id sama).
-                // Bila sudah pindah sesi, _ocBusy tertinggal true secara
-                // sadar; dipulihkan saat himpunan in-flight kosong di
-                // onLocalProviderSessionShown/pintu masuk kirim berikutnya.
+                // [_ocBusy] disinkronkan ulang dari himpunan in-flight di
+                // removeOcTurn TANPA syarat sesi tampil, supaya tidak ada
+                // boolean basi yang mengunci composer sesi mana pun.
                 try {
                     if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
-                        _ocBusy.value = false
                         _ocPendingPermission.value = null
                         _ocPendingQuestion.value = null
                     }
@@ -2294,8 +2318,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             .onFailure { Log.e("MainViewModel", "opencodeTurnEnd gagal", it) }
                     }
                 } finally {
-                    ocTurnsInFlight.remove(turnKey)
-                    ocTurnTokens.remove(turnKey)
+                    removeOcTurn(turnKey)
                 }
                 refreshOpenCodeSessions(selectFirst = false)
             }
@@ -2304,17 +2327,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun interruptOpenCode() {
-        // Stop hanya untuk turn sesi yang sedang tampil: turn sesi
-        // lain yang berjalan di latar tidak ikut mati.
-        ocTurnTokens[ocTurnKey(_currentSessionId.value)]?.interrupted = true
-        // Tombol Stop saat _ocBusy basi (turn selesai di latar): pulihkan
-        // supaya composer tidak terkunci di tombol Stop selamanya.
-        if (ocTurnsInFlight.isEmpty()) _ocBusy.value = false
+        // Stop hanya untuk turn pasangan sesi yang sedang tampil: turn
+        // sesi lain yang berjalan di latar tidak ikut mati.
+        ocTurnTokens[ocTurnKey(_currentSessionId.value, _ocSessionId.value)]?.interrupted = true
+        if (_ocTurnsInFlight.value.isEmpty()) _ocBusy.value = false
     }
 
-    /** Interupsi turn OpenCode milik [arkaId] bila sedang in-flight. */
+    /** Interupsi semua turn OpenCode milik [arkaId] bila sedang in-flight. */
     private fun interruptOcTurn(arkaId: String) {
-        ocTurnTokens[ocTurnKey(arkaId)]?.interrupted = true
+        ocTurnTokens
+            .filterKeys { OcTurnScope.arkaIdOf(it) == OcTurnScope.arkaPart(arkaId) }
+            .values
+            .forEach { it.interrupted = true }
     }
 
     /** Jawab kartu izin: "reject" | "once" | "always" (bawaan v2). */
@@ -3230,6 +3254,45 @@ object OcSessionRouting {
      * `cancel_session_waiters` di core. Tag biasa/kosong pulang apa adanya.
      */
     fun rootSessionId(tag: String): String = tag.substringBefore(":sub")
+}
+
+/**
+ * Identitas turn OpenCode yang in-flight, murni supaya bisa diuji di JVM.
+ *
+ * Kuncinya pasangan (sesi Arka, sesi OpenCode yang dituju) — BUKAN sesi Arka
+ * saja: di mode OpenCode pengguna "pindah sesi" lewat drawer OpenCode
+ * sementara sesi Arka tetap, dan turn di sesi OpenCode lama tidak boleh
+ * menyamar jadi tombol Stop / penolakan kirim di sesi OpenCode lain.
+ * Sesi OpenCode `null` (turn baru yang ID-nya belum dibuat server) memakai
+ * penanda [NO_OC_SESSION]; kunci di-rekey ke ID asli begitu ter-resolve.
+ */
+object OcTurnScope {
+
+    const val NO_SESSION = "__no_session__"
+    const val NO_OC_SESSION = "__pending__"
+
+    fun arkaPart(arkaId: String?): String = arkaId ?: NO_SESSION
+
+    /** Kunci turn untuk pasangan sesi Arka + sesi OpenCode yang dituju. */
+    fun key(arkaId: String?, ocSessionId: String?): String =
+        "${arkaPart(arkaId)}|${ocSessionId ?: NO_OC_SESSION}"
+
+    fun arkaIdOf(key: String): String = key.substringBefore("|")
+
+    fun ocSessionIdOf(key: String): String? =
+        key.substringAfter("|").takeIf { it.isNotBlank() && it != NO_OC_SESSION }
+
+    /** Turn yang terlihat di pasangan sesi Arka + sesi OpenCode ini sedang jalan. */
+    fun isTurnFor(keys: Set<String>, arkaId: String?, ocSessionId: String?): Boolean =
+        key(arkaId, ocSessionId) in keys
+
+    /** Ada turn in-flight milik sesi Arka ini (di sesi OpenCode mana pun). */
+    fun hasTurnForArka(keys: Set<String>, arkaId: String?): Boolean =
+        keys.any { arkaIdOf(it) == arkaPart(arkaId) }
+
+    /** Ada turn in-flight milik sesi Arka LAIN selain [excludeArkaId]. */
+    fun hasTurnForOtherArka(keys: Set<String>, excludeArkaId: String?): Boolean =
+        keys.any { arkaIdOf(it) != arkaPart(excludeArkaId) }
 }
 
 /**

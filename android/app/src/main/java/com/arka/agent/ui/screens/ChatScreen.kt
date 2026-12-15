@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import com.arka.agent.ChatEngine
 import com.arka.agent.ComposerSend
 import com.arka.agent.MainViewModel
+import com.arka.agent.OcTurnScope
 import com.arka.agent.SlashSkills
 import com.arka.agent.OcListScroll
 import com.arka.agent.ui.LocalLanguage
@@ -120,7 +121,7 @@ fun ChatScreen(vm: MainViewModel) {
     val skills by vm.skills.collectAsState()
     val ocModels by vm.ocModels.collectAsState()
     val ocMessages by vm.ocMessages.collectAsState()
-    val ocBusy by vm.ocBusy.collectAsState()
+    val ocTurnsInFlight by vm.ocTurnsInFlight.collectAsState()
     val ocPendingPermission by vm.ocPendingPermission.collectAsState()
     val ocPendingQuestion by vm.ocPendingQuestion.collectAsState()
     val ocFormSubmittingKey by vm.ocFormSubmittingKey.collectAsState()
@@ -137,6 +138,12 @@ fun ChatScreen(vm: MainViewModel) {
     val activeProvider = current?.providerId?.let { pid -> providers.firstOrNull { it.id == pid } }
         ?: providers.firstOrNull { it.isDefault }
         ?: providers.firstOrNull()
+    // Turn OpenCode milik pasangan sesi yang TAMPIL saja: turn di sesi
+    // OpenCode/sesi Arka lain yang jalan di latar tidak menyamar jadi
+    // tombol Stop di sini, dan sesi yang tampil tetap bisa dikirimi
+    // pesan. Mengamati StateFlow turn-nya supaya perubahan di latar
+    // (mulai/selesai) langsung recompose.
+    val ocTurnHere = OcTurnScope.isTurnFor(ocTurnsInFlight, currentId, ocSessionId)
 
     var drawer by remember { mutableStateOf(false) }
     // Composer di-key per sesi + per engine: draft/lampiran/reply dari sesi
@@ -374,11 +381,9 @@ fun ChatScreen(vm: MainViewModel) {
                             messages = ocMessages,
                             onCopy = onCopy,
                             modifier = Modifier.fillMaxSize(),
-                            // "Berpikir…" hanya untuk turn sesi ini (fix
-                            // round 1 / Minor-9): _ocBusy global bisa
-                            // stale dari turn sesi lain yang selesai di
-                            // latar / masih jalan di sesi lain.
-                            busy = ocBusy && vm.isOcTurnForCurrent(),
+                            // "Berpikir…" hanya untuk turn pasangan sesi
+                            // yang tampil — bukan turn sesi lain di latar.
+                            busy = ocTurnHere,
                             sessionKey = "$currentId|$ocSessionId",
                             onReplyClick = { item ->
                                 ocReplyingTo = item
@@ -491,7 +496,7 @@ fun ChatScreen(vm: MainViewModel) {
                     // lain tetap jalan di latar tanpa menyamar jadi Stop
                     // di sini (paritas running() desktop per sesi aktif).
                     busy = if (viaOpenCode) {
-                        ocBusy && vm.isOcTurnForCurrent()
+                        ocTurnHere
                     } else {
                         busy && turnActive == currentId
                     },
