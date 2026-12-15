@@ -374,6 +374,240 @@ fn with_session_workspace(system: String, root: &std::path::Path) -> String {
     }
 }
 
+/// Jeda maksimum antar penulisan placeholder streaming (milidetik). Bersama
+/// batas pertumbuhan karakter di bawah, ini menentukan kebasian maksimum
+/// baris placeholder kalau proses mati di tengah turn: ~1 detik / 512 char.
+const PLACEHOLDER_FLUSH_MS: u64 = 1_000;
+
+/// Pertumbuhan karakter maksimum sejak penulisan terakhir sebelum placeholder
+/// ditulis ulang (lihat [`PLACEHOLDER_FLUSH_MS`]).
+const PLACEHOLDER_FLUSH_CHARS: usize = 512;
+
+/// Predikat murni throttle penulisan placeholder: sudah waktunya menulis lagi
+/// bila sudah lewat [`PLACEHOLDER_FLUSH_MS`] sejak penulisan terakhir ATAU
+/// teks tumbuh [`PLACEHOLDER_FLUSH_CHARS`] karakter sejak itu.
+fn streaming_flush_due(elapsed_ms: u64, chars_since: usize) -> bool {
+    elapsed_ms >= PLACEHOLDER_FLUSH_MS || chars_since >= PLACEHOLDER_FLUSH_CHARS
+}
+
+/// Pelacak baris placeholder assistant untuk satu turn yang di-persist
+/// (C-M10): teks streaming ditulis ke DB **selagi** turn berjalan, bukan
+/// hanya di akhir, supaya kematian proses (OEM killer Android itu rutin)
+/// tidak membuang seluruh jawaban yang sudah ter-stream.
+///
+/// Semantik kematian proses: baris placeholder yang sudah dibuat bertahan
+/// dengan kebasian maksimum ~1 detik / 512 karakter dari teks terakhir yang
+/// terlihat pengguna; saat sesi dibuka lagi baris itu terbaca sebagai jawaban
+/// parsial (desktop reload dan Android history sama-sama membaca baris DB —
+/// tidak ada perubahan UI yang dibutuhkan).
+///
+/// Aturan kegagalan placeholder TIDAK PERNAH menggagalkan turn:
+/// - pembuatan gagal (termasuk FK untuk sesi yang terhapus di tengah turn)
+///   → placeholder tetap kosong dan tidak dicoba lagi; jalur insert terminal
+///   lama menjadi fallback persis seperti hari ini.
+/// - update berkala gagal → pelacakan berhenti (`failed_id` mengingat baris
+///   basi yang masih ada); jalur terminal menghapus baris basi itu lalu
+///   insert final, jadi riwayat tidak pernah berakhir ganda parsial+final
+///   dari satu turn yang selesai normal.
+/// - turn sub agent (`persist=false`): `enabled=false`, tidak pernah menulis.
+///
+/// Penulisan dibatasi [`streaming_flush_due`], jadi biaya tambahannya paling
+/// banyak satu UPDATE per detik / 512 karakter selama streaming.
+struct StreamPlaceholder<I, U, D>
+where
+    I: FnMut(&str) -> Result<String, String>,
+    U: FnMut(&str, &str, i64) -> Result<(), String>,
+    D: FnMut(&str) -> Result<(), String>,
+{
+    enabled: bool,
+    insert: I,
+    update: U,
+    delete: D,
+    /// Id baris placeholder hidup yang boleh di-update.
+    id: Option<String>,
+    /// Pembuatan sudah pernah dicoba: gagal sekali = tidak dicoba lagi
+    /// (penyebab tersering adalah sesi terhapus, yang tidak sembuh sendiri;
+    /// insert terminal tetap menjadi fallback).
+    create_attempted: bool,
+    /// Id baris basi: pembuatan berhasil tapi update berkala gagal, jadi
+    /// baris masih ada di DB dengan teks parsial terakhir yang tertulis.
+    /// Jalur terminal menghapusnya sebelum insert final.
+    failed_id: Option<String>,
+    last_write: Instant,
+    chars_at_last_write: usize,
+}
+
+impl<I, U, D> StreamPlaceholder<I, U, D>
+where
+    I: FnMut(&str) -> Result<String, String>,
+    U: FnMut(&str, &str, i64) -> Result<(), String>,
+    D: FnMut(&str) -> Result<(), String>,
+{
+    fn new(enabled: bool, insert: I, update: U, delete: D, now: Instant) -> Self {
+        Self {
+            enabled,
+            insert,
+            update,
+            delete,
+            id: None,
+            create_attempted: false,
+            failed_id: None,
+            last_write: now,
+            chars_at_last_write: 0,
+        }
+    }
+
+    /// Beri tahu pelacak bahwa satu delta teks baru tiba. `committed` adalah
+    /// teks putaran-putaran sebelumnya yang sudah ter-append ke `final_text`;
+    /// `current` adalah akumulasi `answer` putaran berjalan. Gabungan
+    /// keduanya persis teks yang sedang dilihat pengguna.
+    ///
+    /// Pembuatan placeholder ditunda sampai `current` berisi teks
+    /// non-kosong (spasi saja — yang di akhir putaran juga tidak ter-append
+    /// ke `final_text`), supaya turn tool-only yang belum bicara apa pun
+    /// tidak membuat baris assistant kosong.
+    fn on_delta(&mut self, committed: &str, current: &str, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        let total_len = committed.len() + current.len();
+        if self.id.is_none() {
+            if self.create_attempted || self.failed_id.is_some() {
+                return;
+            }
+            if current.trim().is_empty() {
+                return;
+            }
+            self.create_attempted = true;
+            let mut text = String::with_capacity(total_len);
+            text.push_str(committed);
+            text.push_str(current);
+            if let Ok(id) = (self.insert)(&text) {
+                self.id = Some(id);
+                self.last_write = now;
+                self.chars_at_last_write = total_len;
+            }
+            return;
+        }
+        let chars_since = total_len.saturating_sub(self.chars_at_last_write);
+        let elapsed_ms =
+            u64::try_from(now.duration_since(self.last_write).as_millis()).unwrap_or(u64::MAX);
+        if !streaming_flush_due(elapsed_ms, chars_since) {
+            return;
+        }
+        let id = self.id.clone().unwrap_or_default();
+        let mut text = String::with_capacity(total_len);
+        text.push_str(committed);
+        text.push_str(current);
+        match (self.update)(&id, &text, 0) {
+            Ok(()) => {
+                self.last_write = now;
+                self.chars_at_last_write = total_len;
+            }
+            // Berhenti mencoba menulis berkala; baris yang sudah ada tetap
+            // di DB sampai jalur terminal membersihkannya (lihat `failed_id`).
+            Err(_) => {
+                self.failed_id = self.id.take();
+            }
+        }
+    }
+
+    /// Bersihkan placeholder hidup bila teks terminal kosong total. Secara
+    /// konstruksi cabang ini tak tercapai bersama placeholder (placeholder
+    /// hanya lahir dari delta non-kosong yang ikut ter-append ke
+    /// `final_text`), jadi ini pertahanan satu baris terakhir: baris kosong
+    /// tidak boleh tertinggal sebagai bubble assistant di riwayat.
+    fn discard_if_empty(&mut self, final_text: &str) {
+        if !final_text.trim().is_empty() {
+            return;
+        }
+        if let Some(id) = self.id.take() {
+            let _ = (self.delete)(&id);
+        }
+    }
+
+    /// Ambil (id placeholder hidup, id baris basi) untuk jalur persist
+    /// terminal [`persist_final`].
+    fn finish_ids(&mut self) -> (Option<String>, Option<String>) {
+        (self.id.take(), self.failed_id.take())
+    }
+}
+
+/// Hasil [`persist_final`]: tersimpan, dilewati karena sesi terhapus di
+/// tengah turn (semantik T3b lama: tetap Done, tanpa error), atau gagal
+/// simpan sungguhan dengan baris sesi masih ada (terminal error lama).
+#[derive(Debug, PartialEq)]
+enum PersistOutcome {
+    Saved(String),
+    SkippedDeleted,
+    Failed(String),
+}
+
+/// Persist terminal satu turn — satu-satunya titik tulis assistant di akhir
+/// turn, menangani tiga bentuk:
+/// 1. placeholder hidup → UPDATE barisnya dengan teks final (termasuk marker
+///    batal/deadline/stream-error yang sudah ter-append pemanggil) + token
+///    final, tanpa INSERT kedua.
+/// 2. placeholder basi (`failed_placeholder`) atau update terminal gagal →
+///    hapus baris basi itu (best-effort), lalu INSERT final.
+/// 3. tidak ada placeholder → INSERT final, persis jalur lama.
+///
+/// Guard sesi-terhapus T3b berlaku untuk KEDUA bentuk tulis: `session_exists`
+/// dicek sebelum update maupun insert; sesi yang hilang di antara cek dan
+/// tulis (TOCTOU) dideteksi oleh cek ulang setelah error tulis — baris sesi
+/// kini hilang = `SkippedDeleted` persis jalur-skip lama (jatuh ke Done yang
+/// sama, tanpa ev.error), baris masih ada = `Failed` (terminal error lama:
+/// "Jawaban diterima tetapi gagal disimpan: …"). Semantik jalur insert
+/// dipertahankan byte-for-byte; yang berubah hanyalah placeholder hidup
+/// mengganti INSERT dengan UPDATE.
+#[allow(clippy::too_many_arguments)]
+fn persist_final<E, I, U, D>(
+    session_id: &str,
+    final_text: &str,
+    tokens: i64,
+    placeholder: Option<&str>,
+    failed_placeholder: Option<&str>,
+    enabled: bool,
+    session_exists: E,
+    insert: I,
+    update: U,
+    delete: D,
+) -> PersistOutcome
+where
+    E: Fn(&str) -> bool,
+    I: FnOnce(&str, &str, i64) -> Result<String, String>,
+    U: FnOnce(&str, &str, i64) -> Result<(), String>,
+    D: FnOnce(&str) -> Result<(), String>,
+{
+    if !enabled {
+        return PersistOutcome::Saved(String::new());
+    }
+    if !session_exists(session_id) {
+        return PersistOutcome::SkippedDeleted;
+    }
+    if let Some(id) = placeholder {
+        if update(id, final_text, tokens).is_ok() {
+            return PersistOutcome::Saved(id.to_string());
+        }
+        // Update terminal gagal: buang baris basi itu lalu jatuh ke insert.
+        let _ = delete(id);
+    } else if let Some(id) = failed_placeholder {
+        // Baris parsial basi dari update berkala yang gagal: hapus supaya
+        // turn yang selesai normal tidak meninggalkan bubble ganda.
+        let _ = delete(id);
+    }
+    match insert(session_id, final_text, tokens) {
+        Ok(id) => PersistOutcome::Saved(id),
+        Err(e) => {
+            if session_exists(session_id) {
+                PersistOutcome::Failed(e)
+            } else {
+                PersistOutcome::SkippedDeleted
+            }
+        }
+    }
+}
+
 fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, String> {
     let session_id = req.session_id.clone();
     // Satu run hidup per sesi pada live (non-subagent) jalan: run kedua
@@ -507,6 +741,24 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         .unwrap_or_else(|| started + Duration::from_secs(settings::chat_timeout_secs()));
     ev.progress(0, &format!("Menyiapkan jawaban (konteks ±{budget} token)…"));
 
+    // Placeholder persist streaming (C-M10): baris assistant dibuat saat
+    // delta teks pertama putaran mana pun dan di-update berkala selama
+    // streaming (lihat StreamPlaceholder). Terkunci pada `opts.persist` yang
+    // sama dengan insert terminal: sub agent (`persist=false`) tidak pernah
+    // menulis. Semua kegagalan placeholder ditelan pelacaknya sendiri —
+    // turn tidak pernah gagal karenanya.
+    let placeholder_session = session_id.clone();
+    let mut placeholder = StreamPlaceholder::new(
+        opts.persist,
+        move |text: &str| {
+            session::add_message_full(&placeholder_session, "assistant", text, "[]", None, 0)
+                .map(|m| m.id)
+        },
+        |id: &str, text: &str, tokens: i64| session::update_message_content(id, text, tokens),
+        |id: &str| session::delete_message(id),
+        Instant::now(),
+    );
+
     loop {
         if cancel.load(Ordering::SeqCst) {
             break;
@@ -582,6 +834,10 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                 Ok(delta) => {
                     answer.push_str(&delta);
                     ev.delta(&delta);
+                    // `final_text` = teks putaran sebelumnya yang sudah
+                    // ter-append; `answer` = akumulasi putaran ini. Pelacak
+                    // yang memutuskan kapan menulis (buat-sekali + throttle).
+                    placeholder.on_delta(&final_text, &answer, Instant::now());
                 }
                 Err(e) => {
                     stream_error = Some(e);
@@ -1102,6 +1358,10 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     }
 
     if final_text.trim().is_empty() {
+        // Defensif (C-M10): placeholder hanya bisa lahir dari delta teks
+        // non-kosong yang ikut ter-append ke `final_text`, jadi tak tercapai
+        // bersamanya — batal-tanpa-teks tetap Done("") tanpa baris assistant.
+        placeholder.discard_if_empty(&final_text);
         if cancel.load(Ordering::SeqCst) {
             // Stop dari pengguna sebelum teks apa pun: bukan error di kedua
             // platform, dan tidak ada pesan asisten yang perlu disimpan.
@@ -1133,38 +1393,35 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     // dari puluhan permintaan ke provider, dan angka itulah yang ditampilkan
     // di bubble chat. 0 (provider tanpa metadata `usage`) tetap 0 supaya UI
     // bisa membedakan "tidak diketahui" dari angka asli.
-    // Guard persist (C-I3): sesi yang dihapus di tengah turn membuat
-    // `session::get` Err (barisnya sudah hilang). Dalam kasus itu insert
-    // dilewati — usage di atas tetap dicatat dan terminal Done yang sama
-    // tetap dikirim di bawah — alih-alih menempuh jalur error FK / orphan.
-    let message_id = if opts.persist && session::get(&session_id).is_ok() {
-        match session::add_message_full(
-            &session_id,
-            "assistant",
-            &final_text,
-            "[]",
-            None,
-            total_tokens,
-        ) {
-            Ok(m) => m.id,
-            Err(e) => {
-                // TOCTOU: hapus sesi bisa mendarat di antara guard `get`
-                // di atas dan insert ini, sehingga insert gagal FK. Bedakan:
-                // baris sesi kini hilang = sesi dihapus di tengah turn,
-                // perlakukan persis jalur-skip guard (jatuh ke Done yang sama
-                // di bawah, tanpa ev.error). Baris masih ada = kegagalan
-                // simpan sungguhan, terminal error lama dipertahankan.
-                if session::get(&session_id).is_err() {
-                    String::new()
-                } else {
-                    let msg = format!("Jawaban diterima tetapi gagal disimpan: {e}");
-                    ev.error(&msg);
-                    return Err(msg);
-                }
-            }
+    // Persist terminal terpusat di `persist_final` (C-M10 + guard C-I3/T3b):
+    // placeholder hidup di-UPDATE dengan teks final + token (bukan INSERT
+    // kedua), baris basi dari update berkala yang gagal dihapus lalu INSERT,
+    // tanpa placeholder INSERT persis seperti dulu. Guard sesi-terhapus dan
+    // cek-ulang TOCTOU-nya hidup di dalam helper itu; di sini hanya
+    // pemetaan hasil ke terminal lama: `SkippedDeleted` = Done yang sama
+    // dengan id kosong, `Failed` = ev.error + Err yang sama.
+    let (live_placeholder, failed_placeholder) = placeholder.finish_ids();
+    let message_id = match persist_final(
+        &session_id,
+        &final_text,
+        total_tokens,
+        live_placeholder.as_deref(),
+        failed_placeholder.as_deref(),
+        opts.persist,
+        |id| session::get(id).is_ok(),
+        |sid, text, tokens| {
+            session::add_message_full(sid, "assistant", text, "[]", None, tokens).map(|m| m.id)
+        },
+        |id, text, tokens| session::update_message_content(id, text, tokens),
+        |id| session::delete_message(id),
+    ) {
+        PersistOutcome::Saved(id) => id,
+        PersistOutcome::SkippedDeleted => String::new(),
+        PersistOutcome::Failed(e) => {
+            let msg = format!("Jawaban diterima tetapi gagal disimpan: {e}");
+            ev.error(&msg);
+            return Err(msg);
         }
-    } else {
-        String::new()
     };
     ev.progress(100, if canceled { "Dihentikan" } else { "Selesai" });
     ev.done(&final_text);
@@ -1939,5 +2196,464 @@ mod tests {
             vec!["done:".to_string()],
             "jalur shared_cancel diperiksa di titik yang sama, sebelum prepare"
         );
+    }
+
+    // --- Placeholder persist streaming (C-M10) ---
+
+    type CallLog = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    fn fake_tracker(
+        log: &CallLog,
+        enabled: bool,
+        insert_fails: std::rc::Rc<std::cell::Cell<bool>>,
+        update_fails: std::rc::Rc<std::cell::Cell<bool>>,
+        now: Instant,
+    ) -> StreamPlaceholder<
+        impl FnMut(&str) -> Result<String, String>,
+        impl FnMut(&str, &str, i64) -> Result<(), String>,
+        impl FnMut(&str) -> Result<(), String>,
+    > {
+        let l1 = log.clone();
+        let l2 = log.clone();
+        let l3 = log.clone();
+        StreamPlaceholder::new(
+            enabled,
+            move |text: &str| {
+                l1.borrow_mut().push(format!("insert:{text}"));
+                if insert_fails.get() {
+                    Err("insert gagal".to_string())
+                } else {
+                    Ok("msg-1".to_string())
+                }
+            },
+            move |id: &str, text: &str, tokens: i64| {
+                l2.borrow_mut().push(format!("update:{id}:{text}:{tokens}"));
+                if update_fails.get() {
+                    Err("update gagal".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            move |id: &str| {
+                l3.borrow_mut().push(format!("delete:{id}"));
+                Ok(())
+            },
+            now,
+        )
+    }
+
+    fn tracker_bools() -> (
+        std::rc::Rc<std::cell::Cell<bool>>,
+        std::rc::Rc<std::cell::Cell<bool>>,
+    ) {
+        (
+            std::rc::Rc::new(std::cell::Cell::new(false)),
+            std::rc::Rc::new(std::cell::Cell::new(false)),
+        )
+    }
+
+    #[test]
+    fn streaming_flush_due_table_boundaries() {
+        // Kedua batas persis: 999ms + 511 karakter belum waktunya.
+        assert!(!streaming_flush_due(0, 0));
+        assert!(!streaming_flush_due(999, 511));
+        assert!(!streaming_flush_due(999, 0));
+        assert!(!streaming_flush_due(0, 511));
+        // 1000ms saja cukup, berapa pun karakternya.
+        assert!(streaming_flush_due(1_000, 0));
+        assert!(streaming_flush_due(1_000, 511));
+        // 512 karakter saja cukup, walau 0ms berlalu.
+        assert!(streaming_flush_due(0, 512));
+        assert!(streaming_flush_due(999, 512));
+        // Jauh di atas kedua batas tetap true (tidak ada jendela wrap).
+        assert!(streaming_flush_due(u64::MAX, 0));
+        assert!(streaming_flush_due(0, usize::MAX));
+    }
+
+    #[test]
+    fn placeholder_created_on_first_text_delta_with_committed_prefix() {
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail, upd_fail, t0);
+
+        // Delta kosong dan spasi-saja tidak membuat baris (turn tool yang
+        // belum bicara tidak boleh membuat bubble assistant kosong).
+        tr.on_delta("", "", t0);
+        tr.on_delta("", "   ", t0);
+        tr.on_delta("", "\n\t", t0);
+        assert!(log.borrow().is_empty(), "belum ada teks: belum ada baris");
+
+        // Delta teks pertama MEMBUAT baris dengan gabungan committed+current
+        // (committed = teks putaran tool sebelumnya, current = putaran ini).
+        tr.on_delta("Bagian satu. ", "Bagian dua.", t0);
+        assert_eq!(
+            *log.borrow(),
+            vec!["insert:Bagian satu. Bagian dua.".to_string()]
+        );
+
+        // Delta berikutnya TIDAK membuat baris kedua.
+        tr.on_delta("Bagian satu. ", "Bagian dua. Lanjut", t0);
+        assert_eq!(log.borrow().len(), 1, "tetap satu insert, tanpa update dini");
+        assert_eq!(
+            tr.finish_ids(),
+            (Some("msg-1".to_string()), None),
+            "placeholder hidup teringat untuk persist terminal"
+        );
+    }
+
+    #[test]
+    fn placeholder_throttle_by_time_and_chars() {
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail, upd_fail, t0);
+        tr.on_delta("", "ab", t0); // insert @2 char
+
+        // 999ms + pertumbuhan kecil: belum waktunya.
+        tr.on_delta("", "ab cd", t0 + Duration::from_millis(999));
+        assert_eq!(log.borrow().len(), 1, "999ms: belum flush");
+
+        // Tepat 1000ms: flush dengan konten gabungan terbaru, tokens 0.
+        tr.on_delta("", "ab cd", t0 + Duration::from_millis(1_000));
+        assert_eq!(log.borrow().len(), 2);
+        assert_eq!(log.borrow()[1], "update:msg-1:ab cd:0");
+
+        // Pertumbuhan: 511 karakter baru pada instant yang sama belum flush…
+        let grow511 = format!("ab cd{}", "x".repeat(511));
+        tr.on_delta("", &grow511, t0 + Duration::from_millis(1_000));
+        assert_eq!(log.borrow().len(), 2, "511 karakter baru: belum flush");
+
+        // …karakter ke-512 memicu flush walau 0ms berlalu sejak tulis terakhir.
+        let grow512 = format!("ab cd{}", "x".repeat(512));
+        tr.on_delta("", &grow512, t0 + Duration::from_millis(1_000));
+        assert_eq!(log.borrow().len(), 3, "512 karakter baru: flush");
+        assert_eq!(
+            log.borrow()[2],
+            format!("update:msg-1:{grow512}:0"),
+            "konten flush adalah teks gabungan terbaru secara utuh"
+        );
+    }
+
+    #[test]
+    fn placeholder_update_failure_stops_and_remembers_stale_row() {
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail.clone(), upd_fail.clone(), t0);
+        tr.on_delta("", "abc", t0);
+
+        upd_fail.set(true);
+        tr.on_delta("", "abcdef", t0 + Duration::from_millis(1_000));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "insert:abc".to_string(),
+                "update:msg-1:abcdef:0".to_string()
+            ],
+            "flush berkala dicoba sekali lalu gagal"
+        );
+
+        // Sesudah gagal: tidak ada tulisan lagi, sebesar apa pun delta dan
+        // sepanjang apa pun waktu — pelacakan berhenti total.
+        tr.on_delta("", &"y".repeat(5_000), t0 + Duration::from_secs(60));
+        assert_eq!(log.borrow().len(), 2, "tidak mencoba lagi setelah gagal");
+
+        // Baris yang sudah ada di DB diingat sebagai failed_id agar jalur
+        // terminal menghapusnya sebelum insert final (tanpa bubble ganda).
+        assert_eq!(tr.finish_ids(), (None, Some("msg-1".to_string())));
+    }
+
+    #[test]
+    fn placeholder_create_failure_attempted_once_and_turn_continues() {
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        ins_fail.set(true);
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail, upd_fail, t0);
+
+        // Kegagalan pembuatan (mis. FK sesi terhapus di tengah turn) ditelan:
+        // on_delta tidak panic/Err, turn jalan terus, insert terminal lama
+        // yang jadi fallback. Dicoba hanya sekali — penyebab tersering
+        // (sesi hilang) tidak sembuh dengan mencoba lagi tiap delta.
+        tr.on_delta("", "abc", t0);
+        tr.on_delta("", "abcdef", t0 + Duration::from_millis(1_000));
+        tr.on_delta("", &"z".repeat(2_000), t0 + Duration::from_secs(30));
+        assert_eq!(
+            *log.borrow(),
+            vec!["insert:abc".to_string()],
+            "tepat satu percobaan pembuatan"
+        );
+        assert_eq!(tr.finish_ids(), (None, None));
+    }
+
+    #[test]
+    fn placeholder_disabled_never_writes() {
+        // Bentuk turn sub agent: persist=false → tidak pernah ada baris.
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, false, ins_fail, upd_fail, t0);
+        tr.on_delta("", "teks sub agent", t0);
+        tr.on_delta("", &"q".repeat(5_000), t0 + Duration::from_secs(60));
+        assert!(log.borrow().is_empty(), "persist=false tidak menulis apa pun");
+        assert_eq!(tr.finish_ids(), (None, None));
+    }
+
+    #[test]
+    fn placeholder_discard_if_empty_deletes_live_row_only_when_empty() {
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail, upd_fail, t0);
+        tr.on_delta("", "parsial", t0);
+
+        // Teks terminal non-kosong: placeholder dibiarkan (jalur normal
+        // UPDATE di terminal).
+        tr.discard_if_empty("parsial final");
+        assert_eq!(log.borrow().len(), 1, "tidak ada delete untuk teks non-kosong");
+
+        // Teks terminal kosong/spasi: baris kosong dibuang agar tidak jadi
+        // bubble assistant (jalur defensif; di run_chat tak tercapai).
+        tr.discard_if_empty("   ");
+        assert_eq!(log.borrow()[1], "delete:msg-1");
+        assert_eq!(tr.finish_ids(), (None, None));
+    }
+
+    fn persist_fakes(
+        log: &CallLog,
+        insert_fails: bool,
+    ) -> (
+        impl Fn(&str) -> bool,
+        impl FnOnce(&str, &str, i64) -> Result<String, String>,
+        impl FnOnce(&str, &str, i64) -> Result<(), String>,
+        impl FnOnce(&str) -> Result<(), String>,
+    ) {
+        let exists = {
+            let cell = std::rc::Rc::new(std::cell::Cell::new(true));
+            move |_id: &str| cell.get()
+        };
+        let l1 = log.clone();
+        let insert = move |sid: &str, text: &str, tokens: i64| {
+            l1.borrow_mut().push(format!("insert:{sid}:{text}:{tokens}"));
+            if insert_fails {
+                Err("db penuh".to_string())
+            } else {
+                Ok("msg-final".to_string())
+            }
+        };
+        let l2 = log.clone();
+        let update = move |id: &str, text: &str, tokens: i64| {
+            l2.borrow_mut().push(format!("update:{id}:{text}:{tokens}"));
+            Ok(())
+        };
+        let l3 = log.clone();
+        let delete = move |id: &str| {
+            l3.borrow_mut().push(format!("delete:{id}"));
+            Ok(())
+        };
+        (exists, insert, update, delete)
+    }
+
+    #[test]
+    fn persist_final_live_placeholder_updates_without_insert() {
+        let log: CallLog = Default::default();
+        let (exists, insert, update, delete) = persist_fakes(&log, false);
+        let outcome = persist_final(
+            "s-1",
+            "teks final\n\n_(Dihentikan pengguna sebelum selesai.)_",
+            77,
+            Some("msg-1"),
+            None,
+            true,
+            exists,
+            insert,
+            update,
+            delete,
+        );
+        assert_eq!(outcome, PersistOutcome::Saved("msg-1".to_string()));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "update:msg-1:teks final\n\n_(Dihentikan pengguna sebelum selesai.)_:77"
+                    .to_string()
+            ],
+            "tepat satu UPDATE teks final + token; tanpa insert/delete"
+        );
+    }
+
+    #[test]
+    fn persist_final_failed_placeholder_deleted_then_inserted() {
+        let log: CallLog = Default::default();
+        let (exists, insert, update, delete) = persist_fakes(&log, false);
+        let outcome = persist_final(
+            "s-1",
+            "teks final",
+            9,
+            None,
+            Some("msg-stale"),
+            true,
+            exists,
+            insert,
+            update,
+            delete,
+        );
+        assert_eq!(outcome, PersistOutcome::Saved("msg-final".to_string()));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "delete:msg-stale".to_string(),
+                "insert:s-1:teks final:9".to_string()
+            ],
+            "baris basi dihapus dulu, lalu insert final — tanpa bubble ganda"
+        );
+    }
+
+    #[test]
+    fn persist_final_terminal_update_failure_falls_back_to_insert() {
+        let log: CallLog = Default::default();
+        let l = log.clone();
+        let l2 = log.clone();
+        let l3 = log.clone();
+        let outcome = persist_final(
+            "s-1",
+            "teks final",
+            5,
+            Some("msg-1"),
+            None,
+            true,
+            |_id| true,
+            move |sid: &str, text: &str, tokens: i64| {
+                l.borrow_mut().push(format!("insert:{sid}:{text}:{tokens}"));
+                Ok("msg-final".to_string())
+            },
+            move |id: &str, text: &str, tokens: i64| {
+                l2.borrow_mut().push(format!("update:{id}:{text}:{tokens}"));
+                Err("baris hilang".to_string())
+            },
+            move |id: &str| {
+                l3.borrow_mut().push(format!("delete:{id}"));
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, PersistOutcome::Saved("msg-final".to_string()));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "update:msg-1:teks final:5".to_string(),
+                "delete:msg-1".to_string(),
+                "insert:s-1:teks final:5".to_string()
+            ],
+            "update terminal gagal → baris dibuang → insert final"
+        );
+    }
+
+    #[test]
+    fn persist_final_deleted_session_skips_update_and_insert() {
+        // Sesi terhapus di tengah turn: guard berlaku untuk update
+        // placeholder MAUPUN insert — tidak ada tulis apa pun, SkippedDeleted
+        // (di run_chat terpetakan ke Done lama tanpa ev.error).
+        let log: CallLog = Default::default();
+        let l = log.clone();
+        let l2 = log.clone();
+        let l3 = log.clone();
+        let outcome = persist_final(
+            "s-hilang",
+            "teks final",
+            5,
+            Some("msg-1"),
+            None,
+            true,
+            |_id| false,
+            move |sid: &str, text: &str, tokens: i64| {
+                l.borrow_mut().push(format!("insert:{sid}:{text}:{tokens}"));
+                Ok("msg-final".to_string())
+            },
+            move |id: &str, text: &str, tokens: i64| {
+                l2.borrow_mut().push(format!("update:{id}:{text}:{tokens}"));
+                Ok(())
+            },
+            move |id: &str| {
+                l3.borrow_mut().push(format!("delete:{id}"));
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, PersistOutcome::SkippedDeleted);
+        assert!(log.borrow().is_empty(), "sesi hilang: tidak ada tulis sama sekali");
+    }
+
+    #[test]
+    fn persist_final_insert_t3b_semantics_preserved() {
+        // (a) Insert gagal dan sesi MASIH ada (cek ulang exists) = Failed
+        //     dengan error aslinya (terminal error lama dipertahankan).
+        let log: CallLog = Default::default();
+        let (exists, insert, update, delete) = persist_fakes(&log, true);
+        let outcome = persist_final(
+            "s-1",
+            "teks",
+            1,
+            None,
+            None,
+            true,
+            exists,
+            insert,
+            update,
+            delete,
+        );
+        assert_eq!(
+            outcome,
+            PersistOutcome::Failed("db penuh".to_string()),
+            "gagal simpan sungguhan tetap Failed"
+        );
+
+        // (b) TOCTOU: sesi ada saat guard, terhapus di antara guard dan
+        //     insert sehingga insert Err — cek ulang menemukan sesi hilang
+        //     → SkippedDeleted persis jalur-skip T3b.
+        let log: CallLog = Default::default();
+        let gone = std::rc::Rc::new(std::cell::Cell::new(false));
+        let gone2 = gone.clone();
+        let l = log.clone();
+        let outcome = persist_final(
+            "s-1",
+            "teks",
+            1,
+            None,
+            None,
+            true,
+            move |_id| !gone.get(),
+            move |sid: &str, text: &str, tokens: i64| {
+                l.borrow_mut().push(format!("insert:{sid}:{text}:{tokens}"));
+                gone2.set(true); // sesi terhapus tepat di celah ini
+                Err("foreign key".to_string())
+            },
+            |_id, _text, _tokens| Ok(()),
+            |_id| Ok(()),
+        );
+        assert_eq!(
+            outcome,
+            PersistOutcome::SkippedDeleted,
+            "insert gagal FK + sesi kini hilang = skip persis T3b"
+        );
+    }
+
+    #[test]
+    fn persist_final_disabled_writes_nothing() {
+        // Sub agent (persist=false): tidak ada guard, update, insert, delete.
+        let log: CallLog = Default::default();
+        let (exists, insert, update, delete) = persist_fakes(&log, false);
+        let outcome = persist_final(
+            "s-sub",
+            "jawaban sub",
+            3,
+            None,
+            None,
+            false,
+            exists,
+            insert,
+            update,
+            delete,
+        );
+        assert_eq!(outcome, PersistOutcome::Saved(String::new()));
+        assert!(log.borrow().is_empty(), "persist=false tidak menulis apa pun");
     }
 }

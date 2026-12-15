@@ -394,16 +394,17 @@ pub fn add_message_full(
     Ok(m)
 }
 
-/// Ubah judul sesi otomatis dari pesan user pertama (dipotong 60 karakter).
-
-/// Perbarui konten pesan yang sudah ada (dipakai streaming live: pesan
-/// assistant dibuat saat delta pertama, lalu kontennya di-update terus
-/// sampai turn selesai). Kalau pesan tidak ditemukan, hasilkan error.
-pub fn update_message_content(message_id: &str, content: &str) -> Result<(), String> {
+/// Perbarui konten + token pesan yang sudah ada (streaming live: baris
+/// assistant placeholder dibuat saat delta teks pertama, kontennya di-update
+/// berkala selama turn berjalan, dan token final ditulis pada update
+/// terminal). `tokens` dijepit >= 0 seperti `add_message_full`; update
+/// berkala selama streaming mengisi 0 karena total token baru diketahui di
+/// akhir turn. Kalau pesan tidak ditemukan, hasilkan error.
+pub fn update_message_content(message_id: &str, content: &str, tokens: i64) -> Result<(), String> {
     db::with(|c| {
         c.execute(
-            "UPDATE messages SET content = ?2 WHERE id = ?1",
-            params![message_id, content],
+            "UPDATE messages SET content = ?2, tokens = ?3 WHERE id = ?1",
+            params![message_id, content, tokens.max(0)],
         )
         .map_err(|e| e.to_string())
         .and_then(|n| {
@@ -432,6 +433,7 @@ pub fn delete_message(message_id: &str) -> Result<(), String> {
     })
 }
 
+/// Ubah judul sesi otomatis dari pesan user pertama (dipotong 60 karakter).
 pub fn autotitle(session_id: &str, text: &str) -> Result<(), String> {
     let title: String = text
         .trim()
@@ -610,6 +612,33 @@ mod tests {
             messages("sesi-bogus-t3b").unwrap().is_empty(),
             "tidak boleh ada orphan dari insert yang gagal"
         );
+    }
+
+    #[test]
+    fn update_message_content_mengubah_konten_dan_token_lalu_delete_menghapus() {
+        // Round-trip placeholder streaming (C-M10): insert parsial (tokens 0)
+        // → update berkala/terminal (konten + token final) → delete.
+        let _g = db_guard();
+        let s = create("Streaming", None, None).unwrap();
+        let m = add_message_full(&s.id, "assistant", "parsial", "[]", None, 0).unwrap();
+        assert_eq!(m.tokens, 0);
+
+        update_message_content(&m.id, "jawaban lengkap", 42).unwrap();
+        let after = messages(&s.id).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].content, "jawaban lengkap");
+        assert_eq!(after[0].tokens, 42);
+
+        // Token negatif dijepit ke 0 seperti add_message_full.
+        update_message_content(&m.id, "lagi", -5).unwrap();
+        assert_eq!(messages(&s.id).unwrap()[0].tokens, 0);
+
+        delete_message(&m.id).unwrap();
+        assert!(messages(&s.id).unwrap().is_empty(), "baris terhapus harus hilang");
+
+        // Kontrak lama dipertahankan: id yang tak ada = Err.
+        assert!(update_message_content(&m.id, "x", 1).is_err());
+        assert!(delete_message(&m.id).is_err());
     }
 
     #[test]
