@@ -1166,8 +1166,10 @@ impl ArkaGui {
             Modal::NewSessionWorkspace => {
                 // Pilihan workspace untuk sesi baru. `pick` menampung aksi
                 // supaya `self.state` tidak dipinjam dua kali di dalam
-                // closure `show`.
+                // closure `show`. `cancelled` menandai tombol Batal
+                // supaya picker cadangan modal dikembalikan sesudahnya.
                 let mut pick: Option<Option<String>> = None;
+                let mut cancelled = false;
                 let shared = self.state.all_session_workspaces();
                 egui::Window::new(
                     self.state.tr(
@@ -1190,6 +1192,42 @@ impl ArkaGui {
                         .size(theme::fs(ui, 13.0))
                         .color(colors.muted),
                     );
+                    ui.add_space(theme::SP_SM);
+
+                    // Pilihan engine sesi baru. Ini SATU-SATUNYA jalur
+                    // berpindah engine: picker header terkunci ke asal
+                    // sesi aktif, jadi engine sesi baru dipilih di sini
+                    // dengan mengubah picker langsung (tanpa persist —
+                    // sesi aktif tidak berubah). Batal/gagal membuat
+                    // mengembalikan picker dari cadangan modal.
+                    let picker_is_local = self.state.chat.provider_id
+                        == crate::ocengine::LOCAL_PROVIDER_ID;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                !picker_is_local,
+                                RichText::new("Arka").size(theme::fs(ui, 13.0)),
+                            )
+                            .clicked()
+                        {
+                            self.state.set_creation_engine_picker(false);
+                        }
+                        if ui
+                            .selectable_label(
+                                picker_is_local,
+                                RichText::new(self.state.tr(
+                                    "OpenCode (lokal)",
+                                    "OpenCode (local)",
+                                    "OpenCode（ローカル）",
+                                ))
+                                .size(theme::fs(ui, 13.0)),
+                            )
+                            .clicked()
+                        {
+                            self.state.set_creation_engine_picker(true);
+                        }
+                    });
+
                     ui.add_space(theme::SP_SM);
 
                     if widgets::clay_button(
@@ -1243,20 +1281,35 @@ impl ArkaGui {
                     )
                     .clicked()
                     {
+                        cancelled = true;
                         close = true;
                     }
                 });
 
                 match pick {
                     Some(None) => {
-                        self.state.create_session_with_new_workspace();
-                        close = true;
+                        if self.state.create_session_with_new_workspace() {
+                            close = true;
+                        } else {
+                            // Gagal membuat: kembalikan picker sesi aktif
+                            // dari cadangan modal (bila sesinya masih sama).
+                            self.state.restore_new_session_picker();
+                            close = true;
+                        }
                     }
                     Some(Some(path)) => {
-                        self.state.create_session_sharing(&path);
-                        close = true;
+                        if self.state.create_session_sharing(&path) {
+                            close = true;
+                        } else {
+                            self.state.restore_new_session_picker();
+                            close = true;
+                        }
                     }
-                    None => {}
+                    None => {
+                        if cancelled {
+                            self.state.restore_new_session_picker();
+                        }
+                    }
                 }
             }
             Modal::ConfirmDelete(id) => {

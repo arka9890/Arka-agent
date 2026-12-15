@@ -924,6 +924,13 @@ pub struct AppState {
     pub notice: Option<String>,
     /// Modal yang sedang terbuka (padanan dialog Compose).
     pub modal: Modal,
+    /// Cadangan picker saat modal sesi baru dibuka: `(id sesi aktif,
+    /// provider_id, model)` pada saat modal dibuka. Pilihan engine di
+    /// modal mengubah picker langsung (tanpa persist); cadangan ini
+    /// dikembalikan bila modal ditinggalkan tanpa sukses — hanya bila
+    /// sesi aktif masih sesi yang sama (lihat
+    /// [`Self::restore_new_session_picker`]).
+    pub new_session_picker_backup: Option<(Option<String>, String, String)>,
     /// Isi folder kerja, dibaca ulang hanya saat diminta (bukan tiap frame).
     pub files: FilesCache,
     /// Interaksi tab File (folder aktif, pratinjau, dialog).
@@ -1083,6 +1090,7 @@ impl AppState {
             draft: String::new(),
             notice: None,
             modal: Modal::None,
+            new_session_picker_backup: None,
             files: FilesCache::new(),
             files_ui: FilesUi::default(),
             shell: ShellProbe::Unknown,
@@ -1757,7 +1765,7 @@ impl AppState {
             .and_then(|s| s.model.clone())
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        self.chat.model = match model {
+        self.chat.model = match model.clone() {
             Some(m) => m,
             // Tanpa model: pakai model utama provider yang baru dipilih, bukan
             // membiarkan model sesi sebelumnya terbawa.
@@ -1770,6 +1778,43 @@ impl AppState {
                 .filter(|m| !m.is_empty())
                 .unwrap_or_default(),
         };
+        // Selaraskan picker dengan ASAL sesi: baris lama yang pid
+        // tersimpannya tertimpa picker engine lain (sebelum kunci picker)
+        // memulihkan picker dari pid tersimpan di atas — tanpa langkah
+        // ini header menampilkan provider/model engine yang salah untuk
+        // sesi ini, walau sumber pesan & dispatch sudah mengikuti asal.
+        if self.chat.session_is_local {
+            let raw_stored_is_local = stored
+                .as_ref()
+                .and_then(|s| s.provider_id.as_deref())
+                .is_some_and(|p| p.trim() == crate::ocengine::LOCAL_PROVIDER_ID);
+            let first_local_entry = self
+                .oc
+                .models
+                .first()
+                .map(|m| m.entry())
+                .unwrap_or_default();
+            self.chat.provider_id = crate::ocengine::LOCAL_PROVIDER_ID.to_string();
+            self.chat.model = local_origin_picker_model(
+                raw_stored_is_local,
+                model.as_deref(),
+                &first_local_entry,
+            );
+        } else if self.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID {
+            // Sesi core yang pickernya ter-resolve ke pseudo-provider
+            // lokal (provider tersimpan hilang -> default lokal):
+            // pilih ulang provider non-lokal terbaik, atau kosongkan.
+            match best_non_local_provider(&self.chat.providers) {
+                Some(p) => {
+                    self.chat.provider_id = p.id.clone();
+                    self.chat.model = p.model.trim().to_string();
+                }
+                None => {
+                    self.chat.provider_id.clear();
+                    self.chat.model.clear();
+                }
+            }
+        }
         self.chat.model_query.clear();
         self.chat.model_input = None;
     }
@@ -1825,14 +1870,72 @@ impl AppState {
     /// pilihan ini, setiap sesi akan diam-diam berbagi satu folder — persis
     /// yang ingin dihindari.
     pub fn request_new_session(&mut self) {
+        // Cadangkan picker sesi aktif SEBELUM modal boleh mengubahnya
+        // lewat pilihan engine. Hanya saat membuka modal baru: bila
+        // modal sudah terbuka, cadangan asli (picker sebelum dibalik di
+        // modal) tidak boleh tertimpa picker yang sudah dibalik.
+        if self.modal != Modal::NewSessionWorkspace {
+            self.new_session_picker_backup = Some((
+                self.active_session.clone(),
+                self.chat.provider_id.clone(),
+                self.chat.model.clone(),
+            ));
+        }
         self.modal = Modal::NewSessionWorkspace;
+    }
+
+    /// Kembalikan picker dari cadangan modal sesi baru, lalu buang
+    /// cadangannya. Hanya bila sesi aktif masih sesi yang dicadangkan:
+    /// pengguna bisa berpindah sesi di belakang modal yang tidak
+    /// memblokir, dan picker sesi baru itu bukan milik kita untuk
+    /// ditimpa — dalam kasus itu cadangan hanya dibuang.
+    pub fn restore_new_session_picker(&mut self) {
+        let Some((sid, pid, model)) = self.new_session_picker_backup.take() else {
+            return;
+        };
+        if self.active_session == sid {
+            self.chat.provider_id = pid;
+            self.chat.model = model;
+        }
+    }
+
+    /// Atur picker untuk sesi yang AKAN dibuat dari modal sesi baru.
+    /// Langsung, tanpa persist: sesi aktif tidak berubah, dan persist
+    /// apa pun di sini akan menimpa baris sesi aktif dengan engine yang
+    /// salah. `create_session_in` membaca picker ini saat pembuatan.
+    ///
+    /// `local = true` → pseudo-provider OpenCode + entri model lokal
+    /// pertama (atau kosong). `local = false` → provider non-lokal
+    /// terbaik ([`best_non_local_provider`]) + model utamanya, atau
+    /// kosong semua bila tidak ada provider non-lokal.
+    pub fn set_creation_engine_picker(&mut self, local: bool) {
+        if local {
+            self.chat.provider_id = crate::ocengine::LOCAL_PROVIDER_ID.to_string();
+            self.chat.model = self
+                .oc
+                .models
+                .first()
+                .map(|m| m.entry())
+                .unwrap_or_default();
+        } else {
+            match best_non_local_provider(&self.chat.providers) {
+                Some(p) => {
+                    self.chat.provider_id = p.id.clone();
+                    self.chat.model = p.model.trim().to_string();
+                }
+                None => {
+                    self.chat.provider_id.clear();
+                    self.chat.model.clear();
+                }
+            }
+        }
     }
 
     /// Buat sesi dengan workspace baru di bawah folder induk sesi.
     ///
     /// Nama folder memakai id sesi supaya unik dan tidak bentrok; dibuat lebih
     /// dulu supaya kegagalan pembuatan folder terlihat sebelum sesi tercatat.
-    pub fn create_session_with_new_workspace(&mut self) {
+    pub fn create_session_with_new_workspace(&mut self) -> bool {
         let dir = self.sessions_root().join(arka_core::session::new_id());
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.notify(format!(
@@ -1840,14 +1943,14 @@ impl AppState {
                 self.tr("Gagal membuat workspace", "Failed to create workspace", "ワークスペースの作成に失敗しました"),
                 dir.display()
             ));
-            return;
+            return false;
         }
-        self.create_session_in(&dir.to_string_lossy());
+        self.create_session_in(&dir.to_string_lossy())
     }
 
     /// Buat sesi yang memakai folder sesi lain sebagai workspace bersama.
-    pub fn create_session_sharing(&mut self, workspace: &str) {
-        self.create_session_in(workspace);
+    pub fn create_session_sharing(&mut self, workspace: &str) -> bool {
+        self.create_session_in(workspace)
     }
 
     /// Folder induk semua workspace sesi.
@@ -1858,10 +1961,13 @@ impl AppState {
     /// Buat sesi dengan workspace baru tanpa dialog — dipakai saat aplikasi
     /// start dengan daftar sesi kosong, ketika tidak ada yang bisa ditanya.
     pub fn create_session(&mut self) {
-        self.create_session_with_new_workspace();
+        let _ = self.create_session_with_new_workspace();
     }
 
-    fn create_session_in(&mut self, workspace: &str) {
+    /// Berhasil = `true`. Pemanggil modal memakai ini untuk memutuskan
+    /// mengembalikan picker cadangan ([`Self::restore_new_session_picker`])
+    /// pada jalur gagal.
+    fn create_session_in(&mut self, workspace: &str) -> bool {
         // Asal sesi baru = picker yang aktif saat pembuatan: picker lokal
         // membuat sesi lokal, picker biasa membuat sesi core. Tanpa sesi
         // aktif picker bebas dipilih (lihat kunci picker di chat.rs).
@@ -1892,8 +1998,15 @@ impl AppState {
                 self.chat.session_is_local = creation_is_local;
                 self.chat.focus_input = true;
                 self.modal = Modal::None;
+                // Pembuatan sukses: picker sesi baru ini yang berlaku,
+                // cadangan modal dibuang tanpa dikembalikan.
+                self.new_session_picker_backup = None;
+                true
             }
-            Err(e) => self.notify(e),
+            Err(e) => {
+                self.notify(e);
+                false
+            }
         }
     }
 
@@ -2087,6 +2200,20 @@ impl AppState {
         let Some(sid) = self.active_session.clone() else {
             return;
         };
+        // Gerbang pusat asal engine: picker lintas-engine tidak pernah
+        // ditulis ke baris sesi aktif, dari pemanggil mana pun (arm
+        // dropdown sudah digerbang + diberi tahu di chat.rs; gerbang di
+        // sini senyap dan hanya pertahanan kedua — pid kosong dihitung
+        // non-lokal). Tanpa ini, jalur seperti model manual / isi
+        // otomatis bisa menimpa pid tersimpan sesi dengan engine lain,
+        // yang efeknya baru terlihat saat sesi dibuka lagi.
+        if picker_cross_origin_refused(
+            true,
+            self.chat.session_is_local,
+            self.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID,
+        ) {
+            return;
+        }
         let pid = self.chat.provider_id.clone();
         let model = self.chat.model.clone();
         if let Err(e) = arka_core::session::set_model(&sid, &pid, &model) {
@@ -2400,6 +2527,42 @@ pub fn picker_cross_origin_refused(
     target_is_local: bool,
 ) -> bool {
     has_active_session && target_is_local != session_is_local
+}
+
+/// Provider non-lokal terbaik dari daftar baris picker, dengan rantai
+/// preferensi yang sama seperti [`AppState::select_default_provider`]
+/// tetapi tanpa baris pseudo-provider lokal: default berkunci → default
+/// apa pun → provider berkunci mana pun → yang pertama. `None` bila
+/// tidak ada baris non-lokal sama sekali.
+pub fn best_non_local_provider(rows: &[ProviderRow]) -> Option<&ProviderRow> {
+    let non_local = |p: &ProviderRow| p.id != crate::ocengine::LOCAL_PROVIDER_ID;
+    rows.iter()
+        .filter(|p| non_local(p))
+        .find(|p| p.is_default && p.has_key)
+        .or_else(|| rows.iter().find(|p| non_local(p) && p.is_default))
+        .or_else(|| rows.iter().find(|p| non_local(p) && p.has_key))
+        .or_else(|| rows.iter().find(|p| non_local(p)))
+}
+
+/// Model picker untuk sesi ber-asal lokal: model tersimpan sesi hanya
+/// dipakai bila pid tersimpan mentahnya memang lokal (baris lama dengan
+/// pid cloud tertimpa tidak boleh mewariskan nama model cloud ke
+/// picker lokal). Selain itu entri lokal pertama (`first_local_entry`,
+/// kosong bila server belum punya model — auto-select mengisi belakangan).
+pub fn local_origin_picker_model(
+    raw_stored_is_local: bool,
+    stored_model: Option<&str>,
+    first_local_entry: &str,
+) -> String {
+    if raw_stored_is_local {
+        if let Some(m) = stored_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            return m.to_string();
+        }
+    }
+    first_local_entry.to_string()
 }
 
 impl AppState {
@@ -3474,6 +3637,185 @@ mod tests {
 
         assert!(s.active_session.is_none());
         assert!(!s.chat.session_is_local);
+    }
+
+    // ── Fix round 1 T5a: modal engine choice, sinkron picker, gerbang persist ──
+
+    fn model_lokal_uji() -> crate::ocengine::OcModel {
+        crate::ocengine::OcModel {
+            id: "model-lokal".to_string(),
+            provider_id: "prov-lokal".to_string(),
+            name: "Model Lokal".to_string(),
+        }
+    }
+
+    /// Rantai preferensi provider non-lokal: default berkunci → default
+    /// → berkunci → pertama; baris lokal selalu dikecualikan.
+    #[test]
+    fn provider_nonlokal_terbaik_mengikuti_rantai_preferensi() {
+        let lokal = crate::ocengine::LOCAL_PROVIDER_ID;
+        let baris = |id: &str, def: bool, key: bool| baris_provider(id, def, key);
+
+        let rows = vec![
+            baris(lokal, true, true),
+            baris("keyed", false, true),
+            baris("def", true, false),
+            baris("defkey", true, true),
+        ];
+        assert_eq!(best_non_local_provider(&rows).map(|p| p.id.as_str()), Some("defkey"));
+
+        let rows = vec![baris(lokal, true, true), baris("keyed", false, true), baris("def", true, false)];
+        assert_eq!(best_non_local_provider(&rows).map(|p| p.id.as_str()), Some("def"));
+
+        let rows = vec![baris(lokal, false, true), baris("keyed", false, true), baris("plain", false, false)];
+        assert_eq!(best_non_local_provider(&rows).map(|p| p.id.as_str()), Some("keyed"));
+
+        let rows = vec![baris(lokal, false, true), baris("plain", false, false)];
+        assert_eq!(best_non_local_provider(&rows).map(|p| p.id.as_str()), Some("plain"));
+
+        let rows = vec![baris(lokal, true, true)];
+        assert!(best_non_local_provider(&rows).is_none());
+        assert!(best_non_local_provider(&[]).is_none());
+    }
+
+    /// Model picker asal lokal: model tersimpan hanya untuk pid mentah
+    /// lokal; selain itu entri lokal pertama.
+    #[test]
+    fn model_picker_asal_lokal_dari_pid_mentah() {
+        assert_eq!(local_origin_picker_model(true, Some(" prov/modelku "), "prov/pertama"), "prov/modelku");
+        assert_eq!(local_origin_picker_model(true, None, "prov/pertama"), "prov/pertama");
+        assert_eq!(local_origin_picker_model(true, Some("   "), "prov/pertama"), "prov/pertama");
+        assert_eq!(local_origin_picker_model(false, Some("cloud/model"), "prov/pertama"), "prov/pertama");
+        assert_eq!(local_origin_picker_model(false, None, ""), "");
+    }
+
+    /// Picker pembuatan modal: lokal → LOCAL + entri pertama; Arka →
+    /// provider non-lokal terbaik + modelnya; tanpa non-lokal → kosong.
+    #[test]
+    fn picker_pembuatan_engine_lokal_dan_arka() {
+        let lokal = crate::ocengine::LOCAL_PROVIDER_ID;
+        let mut s = state_untuk_provider();
+        s.chat.providers = vec![
+            baris_provider("keyed", false, true),
+            baris_provider("def", true, false),
+            baris_provider(lokal, false, true),
+        ];
+        s.oc.models = vec![model_lokal_uji()];
+
+        s.set_creation_engine_picker(true);
+        assert_eq!(s.chat.provider_id, lokal);
+        assert_eq!(s.chat.model, "prov-lokal/model-lokal");
+
+        s.set_creation_engine_picker(false);
+        assert_eq!(s.chat.provider_id, "def");
+        assert_eq!(s.chat.model, "model-def");
+
+        // Server lokal belum punya model: pid tetap lokal, model kosong.
+        s.oc.models.clear();
+        s.set_creation_engine_picker(true);
+        assert_eq!(s.chat.provider_id, lokal);
+        assert_eq!(s.chat.model, "");
+
+        // Hanya ada baris lokal: Arka tidak punya tujuan -> kosong semua.
+        s.chat.providers = vec![baris_provider(lokal, false, true)];
+        s.set_creation_engine_picker(false);
+        assert_eq!(s.chat.provider_id, "");
+        assert_eq!(s.chat.model, "");
+    }
+
+    /// Cadangan modal dikembalikan untuk sesi yang sama — termasuk
+    /// tidak tertimpa bila `request_new_session` dipanggil lagi selagi
+    /// modal sudah terbuka (picker sudah dibalik di modal).
+    #[test]
+    fn cadangan_modal_dikembalikan_untuk_sesi_yang_sama() {
+        let mut s = state_untuk_provider();
+        s.active_session = Some("sesi-a".to_string());
+        s.chat.providers = vec![baris_provider("p1", true, true)];
+        s.chat.provider_id = "p1".to_string();
+        s.chat.model = "model-p1".to_string();
+        s.oc.models = vec![model_lokal_uji()];
+
+        s.request_new_session();
+        assert_eq!(s.modal, Modal::NewSessionWorkspace);
+        assert!(s.new_session_picker_backup.is_some());
+
+        s.set_creation_engine_picker(true);
+        assert_eq!(s.chat.provider_id, crate::ocengine::LOCAL_PROVIDER_ID);
+
+        // Panggilan ulang tidak boleh mencadangkan picker yang sudah dibalik.
+        s.request_new_session();
+        s.restore_new_session_picker();
+
+        assert_eq!(s.chat.provider_id, "p1");
+        assert_eq!(s.chat.model, "model-p1");
+        assert!(s.new_session_picker_backup.is_none());
+    }
+
+    /// Sesi aktif berpindah di belakang modal: cadangan dibuang tanpa
+    /// menyentuh picker sesi yang baru.
+    #[test]
+    fn cadangan_modal_dibuang_saat_sesi_aktif_berpindah() {
+        let mut s = state_untuk_provider();
+        s.active_session = Some("sesi-a".to_string());
+        s.chat.providers = vec![baris_provider("p1", true, true)];
+        s.chat.provider_id = "p1".to_string();
+        s.chat.model = "model-p1".to_string();
+        s.oc.models = vec![model_lokal_uji()];
+
+        s.request_new_session();
+        s.set_creation_engine_picker(true);
+        // Pengguna berpindah sesi lewat sidebar di belakang modal;
+        // sesi baru itu pickernya sendiri (di sini disimulasikan p2).
+        s.active_session = Some("sesi-b".to_string());
+        s.chat.provider_id = "p2".to_string();
+        s.chat.model = "model-p2".to_string();
+
+        s.restore_new_session_picker();
+
+        assert_eq!(s.chat.provider_id, "p2");
+        assert_eq!(s.chat.model, "model-p2");
+        assert!(s.new_session_picker_backup.is_none());
+    }
+
+    /// Sinkron `open_session`: sesi core (DB-less: stored `None`, tanpa
+    /// peta) yang picker ter-resolvenya lokal menjadi kosong, bukan lokal.
+    #[test]
+    fn buka_sesi_core_picker_tidak_pernah_lokal() {
+        let mut s = state_untuk_provider();
+        s.chat.providers = vec![baris_provider(crate::ocengine::LOCAL_PROVIDER_ID, false, true)];
+
+        s.open_session("sesi-t5a-core".to_string());
+
+        assert!(!s.chat.session_is_local);
+        assert_eq!(s.chat.provider_id, "");
+        assert_eq!(s.chat.model, "");
+    }
+
+    /// Gerbang persist pusat: lintas-engine berhenti SEBELUM DB (notice
+    /// tetap kosong); se-origin tembus ke `set_model` yang di harness
+    /// DB-less gagal sehingga notice muncul — kontrol pembandingnya.
+    #[test]
+    fn persist_lintas_engine_diblokir_tanpa_menyentuh_db() {
+        let mut s = state_untuk_provider();
+        s.active_session = Some("s1".to_string());
+
+        // Core origin, picker lokal -> diblokir senyap.
+        s.chat.session_is_local = false;
+        s.chat.provider_id = crate::ocengine::LOCAL_PROVIDER_ID.to_string();
+        s.chat.model = "prov/model".to_string();
+        s.persist_active_model();
+        assert!(s.notice.is_none(), "gerbang persist harus senyap: {:?}", s.notice);
+
+        // Kontrol se-origin core: sampai ke DB dan gagal -> notice.
+        s.chat.provider_id = "p1".to_string();
+        s.persist_active_model();
+        assert!(s.notice.is_some(), "persist se-origin harus mencoba DB");
+
+        // Arah sebaliknya: asal lokal, picker cloud -> diblokir senyap.
+        s.notice = None;
+        s.chat.session_is_local = true;
+        s.persist_active_model();
+        assert!(s.notice.is_none(), "gerbang persist harus senyap: {:?}", s.notice);
     }
 
     fn kartu_approval(session: &str, id: &str) -> ApprovalCard {

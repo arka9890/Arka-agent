@@ -624,6 +624,112 @@ fn sumber_pesan_mengikuti_asal_sesi_bukan_picker() {
     );
 }
 
+fn baris_picker_uji() -> Vec<crate::gui::state::ProviderRow> {
+    use crate::gui::state::ProviderRow;
+    vec![
+        ProviderRow {
+            id: "p1".into(),
+            name: "OpenAI".into(),
+            model: "gpt-utama".into(),
+            models: vec!["gpt-utama".into()],
+            has_key: true,
+            is_default: true,
+        },
+        ProviderRow {
+            id: crate::ocengine::LOCAL_PROVIDER_ID.into(),
+            name: "OpenCode (lokal)".into(),
+            model: "prov/model-lokal".into(),
+            models: vec!["prov/model-lokal".into()],
+            has_key: true,
+            is_default: false,
+        },
+    ]
+}
+
+fn seed_model_lokal(h: &mut Harness) {
+    h.state_mut().oc.models = vec![crate::ocengine::OcModel {
+        id: "model-lokal".into(),
+        provider_id: "prov".into(),
+        name: "Model Lokal".into(),
+    }];
+}
+
+/// Fix round 1 T5a: klik baris model cloud di sesi ber-asal lokal
+/// ditolak — provider/model tidak berubah, popup TETAP terbuka (M-2),
+/// dan notice kunci engine tampil.
+#[test]
+fn klik_model_cloud_di_sesi_lokal_ditolak() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().tab = Tab::Chat;
+    h.state_mut().active_session = Some("s1".into());
+    h.state_mut().chat.session_is_local = true;
+    h.state_mut().chat.oc_loaded_for = Some("s1".into());
+    h.state_mut().chat.providers = baris_picker_uji();
+    h.state_mut().chat.provider_id = crate::ocengine::LOCAL_PROVIDER_ID.into();
+    h.state_mut().chat.model = "prov/model-lokal".into();
+    seed_model_lokal(&mut h);
+
+    let shapes = h.frame();
+    let trigger = find_text(&shapes, "Model Lokal");
+    h.click(trigger.center());
+    assert!(h.state().chat.model_menu_open, "popup model harus terbuka");
+
+    let shapes = h.frame();
+    let (rect, _) = texts(&shapes)
+        .into_iter()
+        .find(|(_, t)| t.contains("gpt-utama"))
+        .expect("baris model cloud");
+    h.click(rect.center());
+
+    assert_eq!(
+        h.state().chat.provider_id,
+        crate::ocengine::LOCAL_PROVIDER_ID,
+        "provider tidak boleh berubah saat klik ditolak"
+    );
+    assert_eq!(h.state().chat.model, "prov/model-lokal");
+    assert!(
+        h.state().chat.model_menu_open,
+        "popup harus tetap terbuka setelah klik ditolak"
+    );
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(notice.contains("terkunci"), "notice kunci hilang: {notice:?}");
+}
+
+/// Fix round 1 T5a: klik baris model lokal di sesi ber-asal core
+/// ditolak — provider/model tidak berubah, popup tetap terbuka, notice tampil.
+#[test]
+fn klik_model_lokal_di_sesi_core_ditolak() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().tab = Tab::Chat;
+    h.state_mut().active_session = Some("s1".into());
+    h.state_mut().chat.session_is_local = false;
+    h.state_mut().chat.providers = baris_picker_uji();
+    h.state_mut().chat.provider_id = "p1".into();
+    h.state_mut().chat.model = "gpt-utama".into();
+    seed_model_lokal(&mut h);
+
+    let shapes = h.frame();
+    let trigger = find_text(&shapes, "gpt-utama");
+    h.click(trigger.center());
+    assert!(h.state().chat.model_menu_open, "popup model harus terbuka");
+
+    let shapes = h.frame();
+    let (rect, _) = texts(&shapes)
+        .into_iter()
+        .find(|(_, t)| t.contains("Model Lokal"))
+        .expect("baris model lokal");
+    h.click(rect.center());
+
+    assert_eq!(h.state().chat.provider_id, "p1");
+    assert_eq!(h.state().chat.model, "gpt-utama");
+    assert!(
+        h.state().chat.model_menu_open,
+        "popup harus tetap terbuka setelah klik ditolak"
+    );
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(notice.contains("terkunci"), "notice kunci hilang: {notice:?}");
+}
+
 /// Tombol kirim tanpa sesi memberi tahu, bukan diam saja.
 #[test]
 fn kirim_tanpa_sesi_memberi_notice() {

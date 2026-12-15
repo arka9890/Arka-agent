@@ -89,6 +89,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
                 // berikutnya menampilkan daftar penuh.
                 state.chat.model_query.clear();
                 state.persist_active_model();
+                state.chat.model_menu_open = false;
                 if to_local {
                     state.reset_oc_view();
                 }
@@ -436,8 +437,11 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                                 )
                                 .clicked()
                             {
+                                // Popup ditutup di eksekusi aksi yang
+                                // DIIZINKAN (lihat arm SetProviderModel):
+                                // klik lintas-engine yang ditolak harus
+                                // membiarkan popup terbuka.
                                 *action = Action::SetProviderModel(p.id.clone(), m.clone());
-                                state.chat.model_menu_open = false;
                             }
                         }
                     }
@@ -1159,7 +1163,15 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
         }
         let attachments = std::mem::take(&mut state.chat.attachments);
         let reply_target = state.chat.reply_target.take();
-        let model_now = state.chat.model.clone();
+        // Pengaman picker: sesi ber-asal lokal tetapi picker bukan lokal
+        // (warisan) — nama model picker adalah nama model cloud, bukan
+        // entri lokal; kosongkan supaya server memakai model bawaannya
+        // (`model_entry` di bawah menjadi `None`).
+        let model_now = if state.active_is_oc_local() {
+            state.chat.model.clone()
+        } else {
+            String::new()
+        };
         let _ = arka_core::session::set_model(
             &sid,
             crate::ocengine::LOCAL_PROVIDER_ID,
@@ -1269,6 +1281,23 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
     let reply_target = state.chat.reply_target.take();
     if body.is_empty() && attachments.is_empty() {
         state.chat.reply_target = reply_target;
+        return;
+    }
+
+    // Pengaman picker: sesi ber-asal core tetapi picker memilih
+    // pseudo-provider lokal (warisan) — mengirim dengan pid lokal ke
+    // engine core pasti gagal di tempat yang salah dan model lokal
+    // tidak ada di jalur ini. Batalkan SEBELUM apa pun disimpan,
+    // kembalikan lampiran/target balasan utuh seperti jalur gagal baca
+    // riwayat di bawah; draf belum disentuh.
+    if state.active_is_oc_local() {
+        state.chat.attachments = attachments;
+        state.chat.reply_target = reply_target;
+        state.notify(state.tr(
+            "Pesan tidak terkirim: provider lokal aktif untuk sesi core. Pilih provider cloud dulu.",
+            "Message not sent: the local provider is active for a core session. Pick a cloud provider first.",
+            "メッセージは送信されませんでした：コアセッションでローカルプロバイダーが有効です。先にクラウドプロバイダーを選択してください。",
+        ));
         return;
     }
 
