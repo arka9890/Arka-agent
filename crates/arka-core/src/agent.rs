@@ -375,19 +375,22 @@ fn with_session_workspace(system: String, root: &std::path::Path) -> String {
 }
 
 /// Jeda maksimum antar penulisan placeholder streaming (milidetik). Bersama
-/// batas pertumbuhan karakter di bawah, ini menentukan kebasian maksimum
-/// baris placeholder kalau proses mati di tengah turn: ~1 detik / 512 char.
+/// batas pertumbuhan byte di bawah, ini menentukan kebasian maksimum
+/// baris placeholder kalau proses mati di tengah turn: ~1 detik / 512 byte.
 const PLACEHOLDER_FLUSH_MS: u64 = 1_000;
 
-/// Pertumbuhan karakter maksimum sejak penulisan terakhir sebelum placeholder
-/// ditulis ulang (lihat [`PLACEHOLDER_FLUSH_MS`]).
-const PLACEHOLDER_FLUSH_CHARS: usize = 512;
+/// Pertumbuhan byte maksimum sejak penulisan terakhir sebelum placeholder
+/// ditulis ulang (lihat [`PLACEHOLDER_FLUSH_MS`]). Dihitung dalam BYTE
+/// (`len()` string), bukan karakter: teks multibyte mencapai batas ini lebih
+/// dini dari jumlah karakternya — aman, batas kebasian byte tetap terjaga.
+const PLACEHOLDER_FLUSH_BYTES: usize = 512;
 
 /// Predikat murni throttle penulisan placeholder: sudah waktunya menulis lagi
 /// bila sudah lewat [`PLACEHOLDER_FLUSH_MS`] sejak penulisan terakhir ATAU
-/// teks tumbuh [`PLACEHOLDER_FLUSH_CHARS`] karakter sejak itu.
-fn streaming_flush_due(elapsed_ms: u64, chars_since: usize) -> bool {
-    elapsed_ms >= PLACEHOLDER_FLUSH_MS || chars_since >= PLACEHOLDER_FLUSH_CHARS
+/// teks tumbuh [`PLACEHOLDER_FLUSH_BYTES`] byte sejak itu. `bytes_since`
+/// adalah selisih panjang BYTE (bukan jumlah karakter).
+fn streaming_flush_due(elapsed_ms: u64, bytes_since: usize) -> bool {
+    elapsed_ms >= PLACEHOLDER_FLUSH_MS || bytes_since >= PLACEHOLDER_FLUSH_BYTES
 }
 
 /// Pelacak baris placeholder assistant untuk satu turn yang di-persist
@@ -396,7 +399,7 @@ fn streaming_flush_due(elapsed_ms: u64, chars_since: usize) -> bool {
 /// tidak membuang seluruh jawaban yang sudah ter-stream.
 ///
 /// Semantik kematian proses: baris placeholder yang sudah dibuat bertahan
-/// dengan kebasian maksimum ~1 detik / 512 karakter dari teks terakhir yang
+/// dengan kebasian maksimum ~1 detik / 512 byte dari teks terakhir yang
 /// terlihat pengguna; saat sesi dibuka lagi baris itu terbaca sebagai jawaban
 /// parsial (desktop reload dan Android history sama-sama membaca baris DB —
 /// tidak ada perubahan UI yang dibutuhkan).
@@ -412,7 +415,7 @@ fn streaming_flush_due(elapsed_ms: u64, chars_since: usize) -> bool {
 /// - turn sub agent (`persist=false`): `enabled=false`, tidak pernah menulis.
 ///
 /// Penulisan dibatasi [`streaming_flush_due`], jadi biaya tambahannya paling
-/// banyak satu UPDATE per detik / 512 karakter selama streaming.
+/// banyak satu UPDATE per detik / 512 byte pertumbuhan selama streaming.
 struct StreamPlaceholder<I, U, D>
 where
     I: FnMut(&str) -> Result<String, String>,
@@ -434,7 +437,7 @@ where
     /// Jalur terminal menghapusnya sebelum insert final.
     failed_id: Option<String>,
     last_write: Instant,
-    chars_at_last_write: usize,
+    bytes_at_last_write: usize,
 }
 
 impl<I, U, D> StreamPlaceholder<I, U, D>
@@ -453,7 +456,7 @@ where
             create_attempted: false,
             failed_id: None,
             last_write: now,
-            chars_at_last_write: 0,
+            bytes_at_last_write: 0,
         }
     }
 
@@ -485,14 +488,26 @@ where
             if let Ok(id) = (self.insert)(&text) {
                 self.id = Some(id);
                 self.last_write = now;
-                self.chars_at_last_write = total_len;
+                self.bytes_at_last_write = total_len;
             }
             return;
         }
-        let chars_since = total_len.saturating_sub(self.chars_at_last_write);
+        let bytes_since = total_len.saturating_sub(self.bytes_at_last_write);
         let elapsed_ms =
             u64::try_from(now.duration_since(self.last_write).as_millis()).unwrap_or(u64::MAX);
-        if !streaming_flush_due(elapsed_ms, chars_since) {
+        if !streaming_flush_due(elapsed_ms, bytes_since) {
+            return;
+        }
+        // Putaran berjalan whitespace-only DAN gabungan teks tidak tumbuh
+        // sama sekali sejak tulisan terakhir (total == stamp terakhir):
+        // konten yang akan ditulis identik dengan yang sudah ada di DB —
+        // jangan tulis ulang. Stamp sengaja TIDAK diubah, jadi delta teks
+        // nyata berikutnya tetap flush-due oleh waktu. Akuntansi aman di
+        // batas putaran: whitespace putaran ini tidak ter-append ke
+        // committed di akhir putaran, jadi committed tidak pernah mundur
+        // dan bytes_since putaran berikutnya hanya menghitung pertumbuhan
+        // committed + teks nyata (saturating_sub menjaga sisanya).
+        if current.trim().is_empty() && total_len == self.bytes_at_last_write {
             return;
         }
         let id = self.id.clone().unwrap_or_default();
@@ -502,7 +517,7 @@ where
         match (self.update)(&id, &text, 0) {
             Ok(()) => {
                 self.last_write = now;
-                self.chars_at_last_write = total_len;
+                self.bytes_at_last_write = total_len;
             }
             // Berhenti mencoba menulis berkala; baris yang sudah ada tetap
             // di DB sampai jalur terminal membersihkannya (lihat `failed_id`).
@@ -512,16 +527,22 @@ where
         }
     }
 
-    /// Bersihkan placeholder hidup bila teks terminal kosong total. Secara
-    /// konstruksi cabang ini tak tercapai bersama placeholder (placeholder
-    /// hanya lahir dari delta non-kosong yang ikut ter-append ke
-    /// `final_text`), jadi ini pertahanan satu baris terakhir: baris kosong
-    /// tidak boleh tertinggal sebagai bubble assistant di riwayat.
+    /// Bersihkan placeholder (hidup MAUPUN baris basi `failed_id`) bila teks
+    /// terminal kosong total. Secara konstruksi cabang ini tak tercapai
+    /// bersama placeholder (placeholder hanya lahir dari delta non-kosong
+    /// yang ikut ter-append ke `final_text`), jadi ini pertahanan satu baris
+    /// terakhir: baris kosong tidak boleh tertinggal sebagai bubble
+    /// assistant di riwayat. Baris basi ikut dibersihkan demi kelengkapan —
+    /// isinya pun teks non-kosong secara konstruksi, jadi penghapusan di
+    /// sini sama defensifnya.
     fn discard_if_empty(&mut self, final_text: &str) {
         if !final_text.trim().is_empty() {
             return;
         }
         if let Some(id) = self.id.take() {
+            let _ = (self.delete)(&id);
+        }
+        if let Some(id) = self.failed_id.take() {
             let _ = (self.delete)(&id);
         }
     }
@@ -590,10 +611,16 @@ where
             return PersistOutcome::Saved(id.to_string());
         }
         // Update terminal gagal: buang baris basi itu lalu jatuh ke insert.
+        // Risiko diterima (M3): kalau delete ini gagal DAN insert sukses,
+        // tersisa pasangan parsial+final yang ganda — sempit, dan prioritas
+        // tetap "teks final tidak pernah hilang" di atas "tidak pernah
+        // ganda". Perilaku ini dipin di test delete-gagal persist_final.
         let _ = delete(id);
     } else if let Some(id) = failed_placeholder {
         // Baris parsial basi dari update berkala yang gagal: hapus supaya
         // turn yang selesai normal tidak meninggalkan bubble ganda.
+        // Risiko diterima yang sama seperti di atas bila delete gagal:
+        // insert tetap jalan, pasangan ganda parsial+final mungkin tersisa.
         let _ = delete(id);
     }
     match insert(session_id, final_text, tokens) {
@@ -758,6 +785,25 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         |id: &str| session::delete_message(id),
         Instant::now(),
     );
+    // Satu wiring persist_final untuk terminal normal DAN keluar-dini
+    // best-effort (M4, mis. stream-open Err putaran >= 2): closure yang sama
+    // di kedua tempat supaya tidak ada jalur tulis kedua yang menyimpang.
+    let persist_with = |text: &str, tokens: i64, live: Option<&str>, failed: Option<&str>| {
+        persist_final(
+            &session_id,
+            text,
+            tokens,
+            live,
+            failed,
+            opts.persist,
+            |id| session::get(id).is_ok(),
+            |sid, t, tok| {
+                session::add_message_full(sid, "assistant", t, "[]", None, tok).map(|m| m.id)
+            },
+            |id, t, tok| session::update_message_content(id, t, tok),
+            |id| session::delete_message(id),
+        )
+    };
 
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -820,6 +866,24 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                 break;
             }
             Err(e) => {
+                // M4: keluar dini yang mungkin SETELAH placeholder lahir
+                // (putaran >= 2) — teks parsial yang sudah ter-stream tidak
+                // boleh tertinggal tanpa marker sementara terminalnya
+                // ev.error. Persist best-effort dengan marker yang sama
+                // seperti stream_error, hasil persist DIABAIKAN (termasuk
+                // Failed): terminal tetap tepat satu ev.error asli ini.
+                // Tanpa teks/placeholder apa pun (putaran pertama) perilaku
+                // lama persis: tidak ada yang disimpan.
+                let (live_ph, failed_ph) = placeholder.finish_ids();
+                if live_ph.is_some() || failed_ph.is_some() || !final_text.trim().is_empty() {
+                    append_stream_error_marker(&mut final_text, &e);
+                    let _ = persist_with(
+                        &final_text,
+                        total_tokens,
+                        live_ph.as_deref(),
+                        failed_ph.as_deref(),
+                    );
+                }
                 ev.error(&e);
                 return Err(e);
             }
@@ -1401,19 +1465,11 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     // pemetaan hasil ke terminal lama: `SkippedDeleted` = Done yang sama
     // dengan id kosong, `Failed` = ev.error + Err yang sama.
     let (live_placeholder, failed_placeholder) = placeholder.finish_ids();
-    let message_id = match persist_final(
-        &session_id,
+    let message_id = match persist_with(
         &final_text,
         total_tokens,
         live_placeholder.as_deref(),
         failed_placeholder.as_deref(),
-        opts.persist,
-        |id| session::get(id).is_ok(),
-        |sid, text, tokens| {
-            session::add_message_full(sid, "assistant", text, "[]", None, tokens).map(|m| m.id)
-        },
-        |id, text, tokens| session::update_message_content(id, text, tokens),
-        |id| session::delete_message(id),
     ) {
         PersistOutcome::Saved(id) => id,
         PersistOutcome::SkippedDeleted => String::new(),
@@ -2271,6 +2327,37 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_flush_counts_bytes_not_chars_multibyte() {
+        // M1: ambang dihitung BYTE. 128 emoji 4-byte = 512 byte → due di 0ms,
+        // padahal baru 128 karakter.
+        assert_eq!("🦀".repeat(128).len(), 512);
+        assert!(streaming_flush_due(0, "🦀".repeat(128).len()));
+        // 200 "é" (2 byte) = 400 byte: belum due oleh ukuran pada 0ms.
+        assert_eq!("é".repeat(200).len(), 400);
+        assert!(!streaming_flush_due(0, "é".repeat(200).len()));
+        // 253 é = 506 byte belum; +57 é lagi (114 byte) → 514 byte due.
+        assert!(!streaming_flush_due(0, "é".repeat(253).len()));
+        assert!(streaming_flush_due(0, "é".repeat(257).len()));
+
+        // Tracker: buat dengan 1 emoji (4 byte); tumbuh ke 128 emoji pada
+        // instant yang sama → since = 508 byte, belum flush; emoji ke-129
+        // membuat since tepat 512 byte → flush.
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail, upd_fail, t0);
+        tr.on_delta("", "🦀", t0);
+        tr.on_delta("", &"🦀".repeat(128), t0);
+        assert_eq!(log.borrow().len(), 1, "508 byte pertumbuhan: belum flush");
+        tr.on_delta("", &"🦀".repeat(129), t0);
+        assert_eq!(log.borrow().len(), 2, "512 byte pertumbuhan: flush");
+        assert_eq!(
+            log.borrow()[1],
+            format!("update:msg-1:{}:0", "🦀".repeat(129))
+        );
+    }
+
+    #[test]
     fn placeholder_created_on_first_text_delta_with_committed_prefix() {
         let log: CallLog = Default::default();
         let (ins_fail, upd_fail) = tracker_bools();
@@ -2420,6 +2507,63 @@ mod tests {
         assert_eq!(tr.finish_ids(), (None, None));
     }
 
+    #[test]
+    fn placeholder_discard_if_empty_also_clears_failed_row() {
+        // M2: baris basi failed_id ikut dibersihkan pada teks terminal kosong.
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail, upd_fail.clone(), t0);
+        tr.on_delta("", "abc", t0);
+        upd_fail.set(true);
+        tr.on_delta("", "abcdef", t0 + Duration::from_millis(1_000));
+        // Kini: id=None, failed_id=Some("msg-1"), log = [insert, update-gagal].
+        let n = log.borrow().len();
+        assert_eq!(n, 2);
+
+        // Teks non-kosong: tidak ada delete untuk baris hidup maupun basi.
+        tr.discard_if_empty("teks final non-kosong");
+        assert_eq!(log.borrow().len(), n, "tidak ada delete untuk teks non-kosong");
+
+        // Teks kosong: baris basi ikut dihapus (best-effort).
+        tr.discard_if_empty("   ");
+        assert_eq!(log.borrow()[n], "delete:msg-1");
+        assert_eq!(tr.finish_ids(), (None, None));
+    }
+
+    #[test]
+    fn placeholder_skips_identical_rewrite_when_nothing_grew() {
+        // M5: current kosong/whitespace-only DAN total gabungan == stamp
+        // tulisan terakhir → tidak ada tulis ulang konten identik walau
+        // sudah lewat 1000ms; stamp tidak berubah sehingga delta teks
+        // nyata berikutnya tetap flush-due oleh waktu.
+        let log: CallLog = Default::default();
+        let (ins_fail, upd_fail) = tracker_bools();
+        let t0 = Instant::now();
+        let mut tr = fake_tracker(&log, true, ins_fail, upd_fail, t0);
+        tr.on_delta("", "ABCD", t0); // insert; stamp = 4 byte
+
+        // Batas putaran: committed kini "ABCD" (answer ter-append), current
+        // kosong — total 4 == stamp. Due oleh waktu, tapi konten identik.
+        tr.on_delta("ABCD", "", t0 + Duration::from_millis(1_000));
+        assert_eq!(
+            log.borrow().len(),
+            1,
+            "tidak ada tulis ulang konten identik pada putaran kosong"
+        );
+
+        // Delta teks nyata: flush-due oleh waktu (stamp tak diubah skip)
+        // dan kontennya persis committed + teks baru.
+        tr.on_delta("ABCD", "EFGH", t0 + Duration::from_millis(1_000));
+        assert_eq!(log.borrow().len(), 2);
+        assert_eq!(log.borrow()[1], "update:msg-1:ABCDEFGH:0");
+
+        // Akuntansi sesudah flush itu: pertumbuhan kecil pada instant yang
+        // sama tidak flush — bytes_since dihitung dari stamp terbaru (8).
+        tr.on_delta("ABCD", "EFGHIJ", t0 + Duration::from_millis(1_000));
+        assert_eq!(log.borrow().len(), 2, "2 byte sejak stamp: belum flush lagi");
+    }
+
     fn persist_fakes(
         log: &CallLog,
         insert_fails: bool,
@@ -2506,6 +2650,46 @@ mod tests {
                 "insert:s-1:teks final:9".to_string()
             ],
             "baris basi dihapus dulu, lalu insert final — tanpa bubble ganda"
+        );
+    }
+
+    #[test]
+    fn persist_final_delete_failure_still_inserts_pinned() {
+        // M3 pin: delete baris basi GAGAL → insert tetap dijalankan dan
+        // Saved dikembalikan. Prioritas yang diterima: teks final tidak
+        // pernah hilang; konsekuensinya pasangan parsial+final ganda bisa
+        // tersisa pada kegagalan ganda yang sempit ini.
+        let log: CallLog = Default::default();
+        let l_only = log.clone();
+        let outcome = persist_final(
+            "s-1",
+            "teks final",
+            9,
+            None,
+            Some("msg-stale"),
+            true,
+            |_id| true,
+            {
+                let l = log.clone();
+                move |sid: &str, text: &str, tokens: i64| {
+                    l.borrow_mut().push(format!("insert:{sid}:{text}:{tokens}"));
+                    Ok("msg-final".to_string())
+                }
+            },
+            |_id, _text, _tokens| Ok(()),
+            move |id: &str| {
+                l_only.borrow_mut().push(format!("delete:{id}"));
+                Err("delete gagal".to_string())
+            },
+        );
+        assert_eq!(outcome, PersistOutcome::Saved("msg-final".to_string()));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "delete:msg-stale".to_string(),
+                "insert:s-1:teks final:9".to_string()
+            ],
+            "delete gagal tidak menghentikan insert"
         );
     }
 
