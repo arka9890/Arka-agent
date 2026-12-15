@@ -773,24 +773,57 @@ pub fn http(method: &str, path: &str, body: &str, timeout_secs: u64) -> Result<S
     http_on_port(current_port(), method, path, body, timeout_secs)
 }
 
-fn http_on_port(
+/// Hasil mentah satu permintaan HTTP, sebelum dipetakan ke kontrak
+/// `Result<String, String>` lama. Pemisahan ini yang memungkinkan
+/// klasifikasi status-aware (mis. `session_exists`, C-I7) tanpa mem-parse
+/// awalan `"HTTP "` dari string error dan tanpa mengubah kontrak
+/// pemanggil `http`/`http_on_port` yang sudah ada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HttpOutcome {
+    /// Respons 2xx dengan body teksnya.
+    Ok(String),
+    /// Server menjawab dengan status non-2xx: `(kode status, cuplikan body)`.
+    Status(u16, String),
+    /// Gagal sebelum/saat transport (password, pembuatan klien, kirim
+    /// permintaan) — string-nya persis pesan lama `http_on_port`.
+    Transport(String),
+}
+
+/// Format string error status persis seperti kontrak lama
+/// `http_on_port`: `"HTTP {status}: {snippet}"` dengan `{status}` adalah
+/// tampilan `reqwest::StatusCode` (mis. `404 Not Found`). Dipakai bersama
+/// oleh jalur lama dan klasifikasi C-I7 supaya keduanya tidak beda bentuk.
+fn http_status_error(status: u16, snippet: &str) -> String {
+    let label = reqwest::StatusCode::from_u16(status)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| status.to_string());
+    format!("HTTP {label}: {snippet}")
+}
+
+fn http_outcome_on_port(
     port: u16,
     method: &str,
     path: &str,
     body: &str,
     timeout_secs: u64,
-) -> Result<String, String> {
-    let pw = server_password()?;
+) -> HttpOutcome {
+    let pw = match server_password() {
+        Ok(pw) => pw,
+        Err(e) => return HttpOutcome::Transport(e),
+    };
     let path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
     let url = format!("http://{HOST}:{port}{path}");
-    let client = reqwest::blocking::Client::builder()
+    let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .build()
-        .map_err(|e| format!("Gagal membuat klien HTTP: {e}"))?;
+    {
+        Ok(c) => c,
+        Err(e) => return HttpOutcome::Transport(format!("Gagal membuat klien HTTP: {e}")),
+    };
     let mut req = match method.to_ascii_uppercase().as_str() {
         "POST" => client.post(&url),
         "PUT" => client.put(&url),
@@ -804,16 +837,39 @@ fn http_on_port(
             .header("Content-Type", "application/json")
             .body(body.to_string());
     }
-    let resp = req
-        .send()
-        .map_err(|e| format!("Server OpenCode tidak terjangkau: {e}"))?;
+    let resp = match req.send() {
+        Ok(r) => r,
+        Err(e) => {
+            return HttpOutcome::Transport(format!(
+                "Server OpenCode tidak terjangkau: {e}"
+            ))
+        }
+    };
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if status.is_success() {
-        Ok(text)
+        HttpOutcome::Ok(text)
     } else {
         let snippet: String = text.chars().take(500).collect();
-        Err(format!("HTTP {status}: {snippet}"))
+        HttpOutcome::Status(status.as_u16(), snippet)
+    }
+}
+
+fn http_outcome(method: &str, path: &str, body: &str, timeout_secs: u64) -> HttpOutcome {
+    http_outcome_on_port(current_port(), method, path, body, timeout_secs)
+}
+
+fn http_on_port(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    match http_outcome_on_port(port, method, path, body, timeout_secs) {
+        HttpOutcome::Ok(text) => Ok(text),
+        HttpOutcome::Status(status, snippet) => Err(http_status_error(status, &snippet)),
+        HttpOutcome::Transport(e) => Err(e),
     }
 }
 
@@ -1397,8 +1453,47 @@ pub fn clear_mapped_session(arka_session: &str) {
     let _ = settings::set(&format!("oc_session_for_{arka_session}"), "");
 }
 
-fn session_exists(oc_session: &str) -> bool {
-    http("GET", &format!("/api/session/{}", percent_encode(oc_session)), "", 10).is_ok()
+/// Klasifikasi hasil probe keberadaan sesi (C-I7). Hanya 404 yang berarti
+/// "sesi tidak ada"; status lain dan kegagalan transport adalah keadaan
+/// sementara/tak diketahui dan WAJIB diteruskan sebagai error — bukan
+/// alasan membuang peta sesi yang masih sah.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SessionExistence {
+    Exists,
+    NotFound,
+    Failed(String),
+}
+
+/// Fungsi murni (tanpa jaringan): petakan [`HttpOutcome`] probe sesi ke
+/// [`SessionExistence`]. 2xx → `Exists`, 404 → `NotFound`, status lain
+/// (401/403/5xx/…) atau transport → `Failed` dengan pesan kontrak lama
+/// `http_on_port`.
+fn classify_session_existence(outcome: &HttpOutcome) -> SessionExistence {
+    match outcome {
+        HttpOutcome::Ok(_) => SessionExistence::Exists,
+        HttpOutcome::Status(404, _) => SessionExistence::NotFound,
+        HttpOutcome::Status(status, snippet) => {
+            SessionExistence::Failed(http_status_error(*status, snippet))
+        }
+        HttpOutcome::Transport(e) => SessionExistence::Failed(e.clone()),
+    }
+}
+
+/// Apakah sesi OpenCode ini masih dikenal server? `Ok(true)` ada,
+/// `Ok(false)` pasti tidak ada (404), `Err` = tak diketahui (status lain /
+/// transport) — pemanggil tidak boleh menimpa peta sesi pada kasus `Err`.
+fn session_exists(oc_session: &str) -> Result<bool, String> {
+    let outcome = http_outcome(
+        "GET",
+        &format!("/api/session/{}", percent_encode(oc_session)),
+        "",
+        10,
+    );
+    match classify_session_existence(&outcome) {
+        SessionExistence::Exists => Ok(true),
+        SessionExistence::NotFound => Ok(false),
+        SessionExistence::Failed(e) => Err(e),
+    }
 }
 
 pub fn create_session() -> Result<String, String> {
@@ -1415,7 +1510,10 @@ pub fn create_session() -> Result<String, String> {
 /// belum ada (atau peta-nya sudah tidak dikenal server).
 pub fn get_or_create_mapped_session(arka_session: &str) -> Result<String, String> {
     if let Some(id) = mapped_session(arka_session) {
-        if session_exists(&id) {
+        // C-I7: error probe (401/5xx/transport) diteruskan apa adanya —
+        // peta lama TIDAK ditimpa sesi baru hanya karena server sesaat
+        // tak terjangkau. Hanya 404 (`Ok(false)`) yang membuat sesi baru.
+        if session_exists(&id)? {
             return Ok(id);
         }
     }
@@ -1887,6 +1985,22 @@ pub fn fetch_models() -> Result<Vec<OcModel>, String> {
 }
 
 /// Terapkan model sesi di server (bentuk `providerID/modelID`).
+///
+/// Kontrak no-op lama dipertahankan persis: entri tanpa `/` (termasuk
+/// string kosong) langsung `Ok(())` tanpa POST — artinya "pakai model
+/// bawaan/last model server". Dari pemanggil satu-satunya sekarang
+/// (`run_chat`, yang menerima dari picker di `gui/screens/chat.rs`),
+/// kasus itu TIDAK bisa tercapai sebagai `Some(...)`: pemilih hanya
+/// menghasilkan `Some` bila string model mengandung `/` apa adanya, atau
+/// bila nama/id tanpa `/` ketemu di daftar model lalu dipetakan ke
+/// `OcModel::entry()` (selalu berbentuk `providerID/modelID`); string
+/// tanpa `/` yang tak ketemu di daftar menjadi `None`, dan model kosong
+/// (termasuk picker warisan beda-engine yang dikosongkan) juga `None`.
+/// Jadi no-op tanpa `/` hanya hidup sebagai semantik API publik untuk
+/// pemanggil programatis, bukan jalur picker. Sebaliknya setiap entri
+/// berbentuk `providerID/modelID` yang ditolak server (401/404/5xx/
+/// transport) adalah `Err` — pemanggil `run_chat` kini meneruskannya
+/// (C-M3) alih-alih diam-diam menjalankan turn dengan model lain.
 pub fn apply_model(oc_session: &str, entry: &str) -> Result<(), String> {
     let Some((pid, mid)) = entry.split_once('/') else {
         return Ok(());
@@ -1977,6 +2091,136 @@ fn prepare_files(attachments: &[LocalAttachment], emit: &mut dyn FnMut(ChatEvent
     out
 }
 
+// ── Keputusan terminal loop polling (C-I5/C-I6) ─────────────────────────────
+//
+// Sebelum refactor ini loop `run_chat` bisa selesai `Ok` diam-diam pada
+// deadline lewat, idle prematur sebelum turn tercatat aktif, dan kegagalan
+// fetch pesan yang persisten — UI hanya menerima `Finished` tanpa `Error`
+// (engine.rs mengirim Error hanya dari `Err`). Keputusan terminal kini
+// satu fungsi murni atas counter/flag loop, dipakai `run_chat` maupun
+// `test_chat`, dan diuji sebagai tabel tanpa jaringan/proses.
+
+/// Batas kegagalan fetch beruntun sebelum turn dinyatakan gagal. Empat
+/// dipakai untuk `fetch_active` sejak sebelum refactor (dipertahankan);
+/// `fetch_messages` kini memakai ambang yang sama supaya kegagalan
+/// persistennya tidak lagi ditelan. Counter masing-masing direset oleh
+/// fetch sukses pertamanya sendiri.
+const POLL_FETCH_FAIL_LIMIT: usize = 4;
+
+/// Poll sukses `fetch_active` yang TIDAK memuat sesi kita, sebelum turn
+/// pernah terlihat aktif, yang masih ditoleransi sesudah prompt POST
+/// berhasil. Justifikasi angka: siklus poll = sleep 1,5 dtk + waktu
+/// request (tipikal sehat di localhost jauh di bawah 1 dtk), jadi 10 poll
+/// ≈ 15–20 dtk dinding — lima kali grace lama (2 poll ≈ 3 dtk), jauh di
+/// atas registrasi aktif yang seharusnya nyaris seketika setelah POST
+/// `Ok`, tetapi jauh di bawah deadline 900 dtk. Jalur fetch yang timeout
+/// tidak sampai ke ambang ini: ia berhenti di batas 4 kegagalan beruntun.
+const NEVER_ACTIVE_GRACE_POLLS: usize = 10;
+
+/// Idle beruntun sesudah turn pernah aktif yang menandai turn selesai —
+/// sama seperti perilaku lama.
+const IDLE_COMPLETE_STREAK: usize = 2;
+
+const POLL_DEADLINE_ERROR: &str = "Turn OpenCode melewati batas waktu tanpa selesai dari server.";
+const POLL_MESSAGES_ERROR: &str = "Gagal mengambil pesan OpenCode dari server secara beruntun.";
+const POLL_ACTIVE_ERROR: &str = "Server OpenCode tidak terjangkau";
+const POLL_NEVER_ACTIVE_ERROR: &str =
+    "Prompt OpenCode terkirim, tetapi turn tidak pernah mulai di server.";
+
+/// Input murni satu keputusan poll. `polls_since_prompt` adalah jumlah
+/// poll `fetch_active` sukses yang tidak memuat sesi ini sebelum sesi
+/// pernah terlihat aktif (hanya dihitung sebelum `saw_active`, dan hanya
+/// pada poll yang benar-benar memeriksa set aktif — poll yang sedang
+/// menunggu kartu izin/form tidak ikut menghitung).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PollInputs {
+    cancelled: bool,
+    deadline_exceeded: bool,
+    messages_fails: usize,
+    active_fails: usize,
+    saw_active: bool,
+    polls_since_prompt: usize,
+    idle_streak: usize,
+    has_pending: bool,
+}
+
+/// Keputusan terminal satu iterasi poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PollDecision {
+    Continue,
+    /// Turn selesai normal (idle sesudah pernah aktif) → `Ok`.
+    Complete,
+    /// User membatalkan di tengah loop → interrupt + `Ok` diam (semantik
+    /// lama dipertahankan: batal oleh user bukan error).
+    Cancelled,
+    /// Kegagalan → interrupt + `Err`, tidak pernah `Ok` diam.
+    Err(String),
+}
+
+/// Fungsi murni keputusan terminal loop. Presedensi (sengaja, terdokumentasi
+/// di sini dan diuji sebagai tabel):
+/// 1. `cancelled` → `Cancelled`, mengalahkan semua counter/deadline —
+///    batal oleh user selalu diam dan tidak pernah menjadi error.
+/// 2. `deadline_exceeded` → `Err`, bahkan sesudah `saw_active`.
+/// 3. Kegagalan fetch beruntun mencapai batas → `Err` (pesan dulu, lalu
+///    aktif; keduanya independen).
+/// 4. Kartu izin/form tertunda → `Continue` (turn menunggu user; tidak
+///    boleh idle-complete maupun never-active di tengah penantian —
+///    deadline di atas tetap membatasinya).
+/// 5. Belum pernah aktif dan grace poll habis → `Err` (turn tak pernah
+///    mulai), BUKAN `Complete` — inilah yang menghilangkan idle-break
+///    prematur 2-poll lama.
+/// 6. Pernah aktif dan idle beruntun mencapai ambang → `Complete`.
+/// 7. Selainnya → `Continue`.
+fn poll_decision(input: &PollInputs) -> PollDecision {
+    if input.cancelled {
+        return PollDecision::Cancelled;
+    }
+    if input.deadline_exceeded {
+        return PollDecision::Err(POLL_DEADLINE_ERROR.to_string());
+    }
+    if input.messages_fails >= POLL_FETCH_FAIL_LIMIT {
+        return PollDecision::Err(POLL_MESSAGES_ERROR.to_string());
+    }
+    if input.active_fails >= POLL_FETCH_FAIL_LIMIT {
+        return PollDecision::Err(POLL_ACTIVE_ERROR.to_string());
+    }
+    if input.has_pending {
+        return PollDecision::Continue;
+    }
+    if !input.saw_active {
+        if input.polls_since_prompt >= NEVER_ACTIVE_GRACE_POLLS {
+            return PollDecision::Err(POLL_NEVER_ACTIVE_ERROR.to_string());
+        }
+        return PollDecision::Continue;
+    }
+    if input.idle_streak >= IDLE_COMPLETE_STREAK {
+        return PollDecision::Complete;
+    }
+    PollDecision::Continue
+}
+
+/// Gerbang batal sebelum prompt (C-I5), sebagai predikat murni supaya
+/// titik keputusannya bisa diuji sebagai tabel. `run_chat` memeriksanya
+/// dua kali pra-POST: tepat sesudah start kembali, dan tepat sebelum POST
+/// prompt. Tunggu `START_LOCK` sendiri tidak bisa disela (diterima sejak
+/// T6a) — pemeriksaan kedua inilah yang mencegah prompt yang tak
+/// diinginkan terkirim sesudah penantian itu.
+fn pre_prompt_cancelled(cancelled: bool) -> bool {
+    cancelled
+}
+
+/// Minta server menghentikan turn sesi ini; kegagalan diabaikan (server
+/// mungkin sudah mati — justru itu penyebab sebagian `Err`).
+fn interrupt_session(oc_sid: &str) {
+    let _ = http(
+        "POST",
+        &format!("/api/session/{}/interrupt", percent_encode(oc_sid)),
+        "",
+        15,
+    );
+}
+
 /// Jalankan satu turn chat lewat server OpenCode dan teruskan snapshot pesan
 /// + kartu izin/form selagi berjalan. Dipanggil dari thread latar UI.
 pub fn run_chat(
@@ -1997,11 +2241,29 @@ pub fn run_chat(
     let _in_flight =
         InFlightGuard::register(in_flight_registry(), job.arka_session.clone());
     start_for_workspace_as(Some(job.arka_session.as_str()), &job.workspace)?;
+    // C-I5 (1/2): Stop yang ditekan selama start yang lambat (atau selama
+    // menunggu START_LOCK, yang tidak bisa disela) tidak boleh diam-diam
+    // berubah menjadi turn yang sungguh berjalan. Belum ada prompt yang
+    // terkirim, jadi tidak perlu interrupt — dan tidak ada snapshot yang
+    // di-emit. `Ok` diam sama seperti batal di tengah loop.
+    if pre_prompt_cancelled(cancelled.load(Ordering::SeqCst)) {
+        return Ok(());
+    }
     let oc_sid = get_or_create_mapped_session(&job.arka_session)?;
     if let Some(entry) = job.model_entry.as_deref() {
-        let _ = apply_model(&oc_sid, entry);
+        // C-M3: penolakan model oleh server (401/404/5xx/transport) kini
+        // menggugurkan turn SEBELUM prompt, bukan menjalankan model lain
+        // secara diam-diam. No-op entri tanpa `/` di dalam `apply_model`
+        // dipertahankan (lihat dokumentasinya).
+        apply_model(&oc_sid, entry)
+            .map_err(|e| format!("Gagal menerapkan model {entry} ke sesi OpenCode: {e}"))?;
     }
     let files = prepare_files(&job.attachments, emit);
+    // C-I5 (2/2): periksa lagi tepat sebelum POST prompt — cancel bisa
+    // tiba selama get-or-create/apply-model/prepare-files di atas.
+    if pre_prompt_cancelled(cancelled.load(Ordering::SeqCst)) {
+        return Ok(());
+    }
     let mut body = json!({ "text": job.text });
     if !files.is_empty() {
         body["files"] = Value::Array(files);
@@ -2019,13 +2281,45 @@ pub fn run_chat(
     let mut last_form: Option<String> = None;
     let mut idle_streak = 0usize;
     let mut active_fails = 0usize;
+    let mut messages_fails = 0usize;
+    let mut saw_active = false;
+    let mut polls_since_prompt = 0usize;
+    // Apakah snapshot yang sudah di-emit pernah memuat teks assistant?
+    // Menentukan nasib fetch akhir pada jalur Complete (lihat bawah).
+    let mut emitted_assistant_text = false;
+    // Diisi pada setiap jalur `break` di bawah sebelum loop keluar.
+    let terminal: PollDecision;
     loop {
+        // Batal di awal iterasi: keluar tanpa fetch tambahan, sama seperti
+        // perilaku lama. Cancel yang tiba DI TENGAH iterasi ditangkap
+        // `poll_decision` di akhir iterasi yang sama.
         if cancelled.load(Ordering::SeqCst) {
+            terminal = PollDecision::Cancelled;
             break;
         }
-        if let Ok(msgs) = fetch_messages(&oc_sid) {
-            emit(ChatEvent::Messages(msgs));
+        match fetch_messages(&oc_sid) {
+            Ok(msgs) => {
+                messages_fails = 0;
+                if msgs
+                    .iter()
+                    .any(|m| m.kind == "assistant" && !m.text.trim().is_empty())
+                {
+                    emitted_assistant_text = true;
+                }
+                emit(ChatEvent::Messages(msgs));
+            }
+            // C-I6: kegagalan fetch pesan tidak lagi ditelan diam-diam;
+            // ia dihitung dan `poll_decision` menghentikannya pada batas.
+            Err(_) => messages_fails += 1,
         }
+        // Izin/form: `Err` tetap ditelan per iterasi (keputusan sadar).
+        // Satu hiccup fetch kartu tidak boleh membunuh turn yang sehat —
+        // poll berikutnya mencoba lagi, dedup kartu tidak berubah pada
+        // jalur Err, dan deadline di `poll_decision` tetap menjamin
+        // turn yang benar-benar macet karena kartu hilang akhirnya
+        // terlihat sebagai `Err` timeout, bukan `Ok` diam. Ketiga fetch
+        // ini berbagi server yang sama; bila server mati,
+        // `fetch_messages`/`fetch_active` yang menghitung kegagalan.
         match fetch_permission(&oc_sid) {
             Ok(Some(p)) => {
                 if last_perm.as_deref() != Some(p.id.as_str()) {
@@ -2052,43 +2346,91 @@ pub fn run_chat(
                 Ok(active) => {
                     active_fails = 0;
                     if active.contains(&oc_sid) {
+                        saw_active = true;
                         idle_streak = 0;
                     } else {
                         idle_streak += 1;
-                        // Dua kali idle berturut-turut: prompt baru saja
-                        // dikirim bisa sesaat belum tercatat aktif.
-                        if idle_streak >= 2 {
-                            break;
+                        if !saw_active {
+                            polls_since_prompt += 1;
                         }
                     }
                 }
-                Err(_) => {
-                    active_fails += 1;
-                    if active_fails >= 4 {
-                        return Err("Server OpenCode tidak terjangkau".to_string());
-                    }
-                }
+                Err(_) => active_fails += 1,
             }
         } else {
+            // Menunggu user menjawab kartu: turn hidup yang tertahan,
+            // bukan idle dan bukan "belum pernah mulai" — kedua counter
+            // itu dibiarkan, hanya deadline yang membatasinya.
             idle_streak = 0;
         }
-        if Instant::now() >= deadline {
-            break;
+        let decision = poll_decision(&PollInputs {
+            cancelled: cancelled.load(Ordering::SeqCst),
+            deadline_exceeded: Instant::now() >= deadline,
+            messages_fails,
+            active_fails,
+            saw_active,
+            polls_since_prompt,
+            idle_streak,
+            has_pending,
+        });
+        match decision {
+            PollDecision::Continue => {}
+            done => {
+                terminal = done;
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(1500));
     }
-    if cancelled.load(Ordering::SeqCst) {
-        let _ = http(
-            "POST",
-            &format!("/api/session/{}/interrupt", percent_encode(&oc_sid)),
-            "",
-            15,
-        );
+    match terminal {
+        PollDecision::Cancelled => {
+            // Batal oleh user (semantik lama): interrupt + `Ok` diam,
+            // fetch akhir tetap dicoba untuk menampilkan keadaan terakhir
+            // tapi kegagalannya tidak mengubah hasil diam ini.
+            interrupt_session(&oc_sid);
+            if let Ok(msgs) = fetch_messages(&oc_sid) {
+                emit(ChatEvent::Messages(msgs));
+            }
+            Ok(())
+        }
+        PollDecision::Err(message) => {
+            // Kegagalan terminal (deadline / fetch beruntun / tak pernah
+            // mulai): turn mungkin masih berjalan di server, jadi minta
+            // interrupt, coba tampilkan snapshot terakhir apa adanya,
+            // lalu kembalikan error utama — fetch akhir yang sukses tidak
+            // menutupi penyebab kegagalannya, yang gagal pun tidak.
+            interrupt_session(&oc_sid);
+            if let Ok(msgs) = fetch_messages(&oc_sid) {
+                emit(ChatEvent::Messages(msgs));
+            }
+            Err(message)
+        }
+        PollDecision::Complete => {
+            // Prinsip fetch akhir: hanya jalur Complete yang nasibnya
+            // ditentukan fetch ini. Gagal + belum pernah ada snapshot
+            // teks assistant ter-emit → balasan mungkin hilang → `Err`.
+            // Gagal tapi teks assistant sudah pernah tampil → `Ok`
+            // (pengguna sudah menerima jawabannya). Sukses → emit + `Ok`.
+            match fetch_messages(&oc_sid) {
+                Ok(msgs) => {
+                    emit(ChatEvent::Messages(msgs));
+                    Ok(())
+                }
+                Err(e) => {
+                    if emitted_assistant_text {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "Turn OpenCode selesai, tetapi balasan akhirnya gagal diambil dari server: {e}"
+                        ))
+                    }
+                }
+            }
+        }
+        // Loop hanya keluar lewat keputusan terminal atau cancel di awal
+        // iterasi (yang mengisi `Cancelled`); `Continue` tak tercapai.
+        PollDecision::Continue => Ok(()),
     }
-    if let Ok(msgs) = fetch_messages(&oc_sid) {
-        emit(ChatEvent::Messages(msgs));
-    }
-    Ok(())
 }
 
 fn last_assistant_text(messages: &[OcMessage]) -> Option<String> {
@@ -2106,11 +2448,34 @@ fn last_assistant_text(messages: &[OcMessage]) -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
+/// Identitas semu tes Setelan di registry turn (T6b/E). Bukan sesi Arka
+/// sungguhan; hanya kunci agar restart beda-workspace oleh turn lain
+/// ditolak selama tes berjalan, dan start tes sendiri ditolak selama turn
+/// nyata lain berjalan — sama seperti `run_chat` untuk sesinya sendiri.
+const TEST_CHAT_SESSION_ID: &str = "__test_chat__";
+
 /// Tes chat langsung (kartu Setelan): satu prompt lewat sesi tes khusus.
 pub fn test_chat(prompt: &str, workspace: &str) -> Result<String, String> {
-    start_for_workspace(workspace)?;
+    // E (Minor-1 T6a): daftarkan tes ini di registry turn yang sama dengan
+    // `run_chat`, SEBELUM meminta start, dan teruskan identitas semu itu
+    // sebagai caller supaya start sendiri tidak terhalang pendaftaran
+    // sendiri. Trade-off yang disadari: selama tes berjalan, turn nyata
+    // lintas-workspace ditolak restart-nya secara terlihat (bukan
+    // membunuh prompt tes di tengah jalan); sebaliknya start tes juga
+    // ditolak selama turn nyata lintas-workspace lain berjalan (sudah
+    // berlaku sebelumnya lewat `caller = None` pada `start_for_workspace`).
+    // Turn se-workspace tidak pernah terpengaruh aturan ini.
+    // Tes Setelan tidak punya entri model pilihan pengguna, jadi tidak ada
+    // `apply_model` di sini yang perlu diteruskan (C-M3 hanya menyentuh
+    // jalur yang benar-benar menerapkan model).
+    let _in_flight =
+        InFlightGuard::register(in_flight_registry(), TEST_CHAT_SESSION_ID);
+    start_for_workspace_as(Some(TEST_CHAT_SESSION_ID), workspace)?;
     let oc_sid = match settings::get("oc_test_session").filter(|v| !v.trim().is_empty()) {
-        Some(id) if session_exists(&id) => id,
+        // C-I7: kegagalan probe (status lain/transport) diteruskan —
+        // peta `oc_test_session` tidak ditimpa sesi baru karenanya.
+        // Hanya 404 (`Ok(false)`) yang membuat sesi tes baru.
+        Some(id) if session_exists(&id)? => id,
         _ => {
             let id = create_session()?;
             let _ = settings::set("oc_test_session", &id);
@@ -2126,28 +2491,60 @@ pub fn test_chat(prompt: &str, workspace: &str) -> Result<String, String> {
     )?;
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut idle_streak = 0usize;
+    let mut active_fails = 0usize;
+    let mut saw_active = false;
+    let mut polls_since_prompt = 0usize;
+    // Diisi pada jalur `break` keputusan terminal di bawah.
+    let terminal: PollDecision;
     loop {
+        // Semantik terminal sama dengan `run_chat` lewat `poll_decision`
+        // yang sama (jalur tes ini tanpa cancel dan tanpa fetch pesan per poll):
+        // deadline → Err, fetch aktif beruntun → Err, tak pernah aktif
+        // melewati grace → Err, idle sesudah aktif → Complete. Kartu tes
+        // karena itu tidak bisa false-succeed pada turn yang mati.
         match fetch_active() {
             Ok(active) => {
-                if !active.contains(&oc_sid) {
-                    idle_streak += 1;
-                    if idle_streak >= 2 {
-                        break;
-                    }
-                } else {
+                active_fails = 0;
+                if active.contains(&oc_sid) {
+                    saw_active = true;
                     idle_streak = 0;
+                } else {
+                    idle_streak += 1;
+                    if !saw_active {
+                        polls_since_prompt += 1;
+                    }
                 }
             }
-            Err(_) => idle_streak += 1,
+            Err(_) => active_fails += 1,
         }
-        if idle_streak >= 2 {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
+        let decision = poll_decision(&PollInputs {
+            cancelled: false,
+            deadline_exceeded: Instant::now() >= deadline,
+            messages_fails: 0,
+            active_fails,
+            saw_active,
+            polls_since_prompt,
+            idle_streak,
+            has_pending: false,
+        });
+        match decision {
+            PollDecision::Continue => {}
+            done => {
+                terminal = done;
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(1500));
     }
+    if let PollDecision::Err(message) = terminal {
+        // Turn tes mungkin masih berjalan di server: minta berhenti,
+        // lalu laporkan kegagalannya — jangan lanjut mengambil "balasan"
+        // yang bisa jadi sisa prompt tes sebelumnya.
+        interrupt_session(&oc_sid);
+        return Err(message);
+    }
+    // Complete (atau, tak tercapai, Continue): fetch akhir bersifat
+    // menentukan di jalur tes — kegagalannya sudah `?` menjadi `Err`.
     let msgs = fetch_messages(&oc_sid)?;
     last_assistant_text(&msgs).ok_or_else(|| "Balasan OpenCode kosong".to_string())
 }
@@ -2756,5 +3153,224 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10))
             .expect("stop() harus selesai setelah START_LOCK dilepas");
         handle.join().expect("thread stop harus selesai");
+    }
+
+    /// Input poll sehat sebagai titik awal tabel: turn aktif, tak ada
+    /// kegagalan, belum idle/deadline/cancel/kartu tertunda.
+    fn poll_inputs() -> PollInputs {
+        PollInputs {
+            cancelled: false,
+            deadline_exceeded: false,
+            messages_fails: 0,
+            active_fails: 0,
+            saw_active: true,
+            polls_since_prompt: 0,
+            idle_streak: 0,
+            has_pending: false,
+        }
+    }
+
+    #[test]
+    fn tabel_keputusan_poll_cancel_menang_atas_semua() {
+        // Presedensi 1: cancel oleh user selalu diam (`Cancelled` → Ok),
+        // bahkan ketika deadline lewat DAN semua counter kegagalan penuh
+        // DAN turn tak pernah mulai — tidak pernah menjadi `Err`.
+        let mut i = poll_inputs();
+        i.cancelled = true;
+        i.deadline_exceeded = true;
+        i.messages_fails = 99;
+        i.active_fails = 99;
+        i.saw_active = false;
+        i.polls_since_prompt = 99;
+        i.idle_streak = 99;
+        assert_eq!(poll_decision(&i), PollDecision::Cancelled);
+    }
+
+    #[test]
+    fn tabel_keputusan_poll_deadline_jadi_err_bahkan_sesudah_aktif() {
+        // Presedensi 2 (C-I6): deadline lewat tidak lagi jatuh ke `Ok`.
+        let mut i = poll_inputs();
+        i.deadline_exceeded = true;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_DEADLINE_ERROR.to_string())
+        );
+        // Juga sebelum pernah aktif.
+        i.saw_active = false;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_DEADLINE_ERROR.to_string())
+        );
+        // Dan kartu tertunda tidak menyelamatkannya dari deadline.
+        i.has_pending = true;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_DEADLINE_ERROR.to_string())
+        );
+    }
+
+    #[test]
+    fn tabel_keputusan_poll_kegagalan_fetch_beruntun_jadi_err() {
+        // C-I6: ambang 4 untuk fetch pesan (baru) dan fetch aktif (lama),
+        // independen; di bawah ambang tetap lanjut.
+        let mut i = poll_inputs();
+        i.messages_fails = POLL_FETCH_FAIL_LIMIT - 1;
+        assert_eq!(poll_decision(&i), PollDecision::Continue);
+        i.messages_fails = POLL_FETCH_FAIL_LIMIT;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_MESSAGES_ERROR.to_string())
+        );
+
+        let mut i = poll_inputs();
+        i.active_fails = POLL_FETCH_FAIL_LIMIT - 1;
+        assert_eq!(poll_decision(&i), PollDecision::Continue);
+        i.active_fails = POLL_FETCH_FAIL_LIMIT;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_ACTIVE_ERROR.to_string())
+        );
+        // Pesan kegagalan aktif lama dipertahankan persis.
+        assert_eq!(POLL_ACTIVE_ERROR, "Server OpenCode tidak terjangkau");
+    }
+
+    #[test]
+    fn tabel_keputusan_poll_tak_pernah_aktif_grace_lalu_err() {
+        // C-I6 grace: idle 2 poll SEBELUM pernah aktif bukan lagi
+        // `Complete` (bug lama: silent Ok). Di dalam grace → Continue;
+        // grace habis → Err "tidak pernah mulai".
+        let mut i = poll_inputs();
+        i.saw_active = false;
+        i.idle_streak = IDLE_COMPLETE_STREAK;
+        i.polls_since_prompt = NEVER_ACTIVE_GRACE_POLLS - 1;
+        assert_eq!(poll_decision(&i), PollDecision::Continue);
+        i.polls_since_prompt = NEVER_ACTIVE_GRACE_POLLS;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_NEVER_ACTIVE_ERROR.to_string())
+        );
+        // Ambang grace tetap dalam rentang wajar yang dijustifikasi di
+        // konstanta: jauh di atas 2 poll lama, jauh di bawah deadline.
+        assert!(
+            (8..=20).contains(&NEVER_ACTIVE_GRACE_POLLS),
+            "NEVER_ACTIVE_GRACE_POLLS={NEVER_ACTIVE_GRACE_POLLS}"
+        );
+        assert!(NEVER_ACTIVE_GRACE_POLLS > IDLE_COMPLETE_STREAK);
+    }
+
+    #[test]
+    fn tabel_keputusan_poll_idle_sesudah_aktif_complete() {
+        // Happy path selesai: pernah aktif lalu idle beruntun → Complete.
+        let mut i = poll_inputs();
+        i.idle_streak = IDLE_COMPLETE_STREAK - 1;
+        assert_eq!(poll_decision(&i), PollDecision::Continue);
+        i.idle_streak = IDLE_COMPLETE_STREAK;
+        assert_eq!(poll_decision(&i), PollDecision::Complete);
+        // Polls-since-prompt tak relevan lagi sesudah pernah aktif.
+        i.polls_since_prompt = 999;
+        assert_eq!(poll_decision(&i), PollDecision::Complete);
+    }
+
+    #[test]
+    fn tabel_keputusan_poll_lanjut_dan_kartu_tertunda() {
+        // Turn sehat yang masih aktif: Continue.
+        assert_eq!(poll_decision(&poll_inputs()), PollDecision::Continue);
+        // Belum pernah aktif tetapi masih dalam grace: Continue.
+        let mut i = poll_inputs();
+        i.saw_active = false;
+        i.polls_since_prompt = 1;
+        assert_eq!(poll_decision(&i), PollDecision::Continue);
+        // Kartu izin/form tertunda menahan penyelesaian apa pun (turn
+        // menunggu jawaban user) — tanpa cancel/deadline/kegagalan.
+        let mut i = poll_inputs();
+        i.has_pending = true;
+        i.idle_streak = 99;
+        assert_eq!(poll_decision(&i), PollDecision::Continue);
+        let mut i = poll_inputs();
+        i.has_pending = true;
+        i.saw_active = false;
+        i.polls_since_prompt = 999;
+        assert_eq!(poll_decision(&i), PollDecision::Continue);
+    }
+
+    #[test]
+    fn tabel_klasifikasi_session_exists() {
+        // C-I7: hanya 2xx dan 404 yang pasti; sisanya gagal-teruskan.
+        assert_eq!(
+            classify_session_existence(&HttpOutcome::Ok("{}".to_string())),
+            SessionExistence::Exists
+        );
+        assert_eq!(
+            classify_session_existence(&HttpOutcome::Status(404, "not found".to_string())),
+            SessionExistence::NotFound
+        );
+        for code in [500u16, 401, 403, 502] {
+            assert!(
+                matches!(
+                    classify_session_existence(&HttpOutcome::Status(code, "x".to_string())),
+                    SessionExistence::Failed(_)
+                ),
+                "status {code} harus Failed, bukan NotFound/Exists"
+            );
+        }
+        // Transport diteruskan verbatim (pesan kontrak lama http_on_port).
+        assert_eq!(
+            classify_session_existence(&HttpOutcome::Transport(
+                "Server OpenCode tidak terjangkau: timeout".to_string()
+            )),
+            SessionExistence::Failed(
+                "Server OpenCode tidak terjangkau: timeout".to_string()
+            )
+        );
+        // Kegagalan status membawa string kontrak lama "HTTP {status}: …".
+        match classify_session_existence(&HttpOutcome::Status(500, "boom".to_string())) {
+            SessionExistence::Failed(e) => {
+                assert!(e.starts_with("HTTP 500"), "pesan status lama: {e}");
+                assert!(e.contains("boom"), "cuplikan body ikut terbawa: {e}");
+            }
+            other => panic!("500 harus Failed, dapat {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_error_status_mempertahankan_kontrak_lama() {
+        // `http_on_port` lama: `HTTP {status}: {snippet}` dengan tampilan
+        // reqwest ("404 Not Found"); probe_port bergantung pada awalan ini.
+        assert_eq!(
+            http_status_error(404, "hilang"),
+            "HTTP 404 Not Found: hilang"
+        );
+        assert!(http_status_error(500, "").starts_with("HTTP 500"));
+    }
+
+    #[test]
+    fn tabel_gerbang_batal_sebelum_prompt() {
+        // C-I5: titik keputusan pra-POST sebagai predikat murni.
+        assert!(pre_prompt_cancelled(true));
+        assert!(!pre_prompt_cancelled(false));
+    }
+
+    #[test]
+    fn identitas_tes_chat_sintetis_untuk_registry() {
+        // E: id semu tes terdaftar sebagai "sesi lain" bagi turn nyata
+        // (restart lintas-workspace turn nyata ditolak selama tes jalan)
+        // dan turn nyata terdaftar menghalangi restart tes
+        // (restart_blocked_by dengan caller = id semu ini).
+        let set = |ids: &[&str]| -> HashSet<String> {
+            ids.iter().map(|i| i.to_string()).collect()
+        };
+        assert_eq!(TEST_CHAT_SESSION_ID, "__test_chat__");
+        assert!(restart_blocked_by(
+            &set(&[TEST_CHAT_SESSION_ID]),
+            Some("sesi-nyata")
+        ));
+        assert!(restart_blocked_by(
+            &set(&["sesi-nyata"]),
+            Some(TEST_CHAT_SESSION_ID)
+        ));
+        assert!(!restart_blocked_by(
+            &set(&[TEST_CHAT_SESSION_ID]),
+            Some(TEST_CHAT_SESSION_ID)
+        ));
     }
 }
