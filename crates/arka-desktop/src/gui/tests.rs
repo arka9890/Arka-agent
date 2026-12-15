@@ -83,6 +83,13 @@ impl Harness {
     }
 
     fn frame_with(&mut self, events: Vec<Event>) -> Vec<Shape> {
+        flatten(&self.frame_clipped_with(events))
+    }
+
+    /// Seperti `frame_with`, tapi mempertahankan `clip_rect` tiap
+    /// bentuk — uji posisi gulir butuh tepi viewport ScrollArea
+    /// yang sebenarnya, bukan tepi layar.
+    fn frame_clipped_with(&mut self, events: Vec<Event>) -> Vec<ClippedShape> {
         self.time += 1.0 / 60.0;
         // `RawInput::default()` sudah memuat ROOT; menimpa peta dengan peta
         // kosong membuat egui panik ("Failed to find current viewport").
@@ -112,7 +119,7 @@ impl Harness {
                 .iter()
                 .any(|c| matches!(c, egui::ViewportCommand::CancelClose))
         });
-        flatten(&out.shapes)
+        out.shapes
     }
 
     /// Frame dengan permintaan tutup jendela (tombol X).
@@ -151,6 +158,10 @@ impl Harness {
 
     fn frame(&mut self) -> Vec<Shape> {
         self.frame_with(Vec::new())
+    }
+
+    fn frame_clipped(&mut self) -> Vec<ClippedShape> {
+        self.frame_clipped_with(Vec::new())
     }
 
     /// Klik kiri pada satu titik: tekan di satu frame, lepas di frame berikut.
@@ -622,6 +633,219 @@ fn sumber_pesan_mengikuti_asal_sesi_bukan_picker() {
         "pesan server tampil di sesi core: {:?}",
         texts(&shapes).iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()
     );
+}
+
+/// T5b: posisi teks terakhir beserta clip_rect bentuknya. Clip
+/// konten ScrollArea pesan = viewport gulir sebenarnya (tepi dalam
+/// plus margin clip egui), jadi "mendarat di bawah" bisa dibuktikan
+/// sebagai: bawah teks terakhir menempel ke tepi bawah clip (selisih
+/// hanya chrome di bawah teks bubble terakhir — baris footer
+/// Salin/Balas, padding bawah panel, spasi antar-bubble, margin clip
+/// — terukur ~78px di harness, jadi epsilon 100px; tetap jauh di
+/// bawah carry-over 280px dan overflow konten ribuan px). Itu
+/// setara dengan `offset >= max_offset - epsilon` untuk konten yang
+/// lebih tinggi dari viewport, tanpa perlu menebus Id internal
+/// ScrollArea. (Teks pertama tidak bisa dipakai sebagai bukti
+/// sebaliknya: egui membuang bentuk yang sepenuhnya di luar clip,
+/// jadi pesan pertama memang tidak muncul sama sekali di bawah.)
+fn teks_dan_clip(shapes: &[ClippedShape], needle: &str) -> (Rect, Rect) {
+    fn walk(s: &Shape, clip: Rect, needle: &str, out: &mut Option<(Rect, Rect)>) {
+        match s {
+            Shape::Vec(v) => {
+                for x in v {
+                    walk(x, clip, needle, out);
+                }
+            }
+            Shape::Text(t) if t.galley.job.text == needle => {
+                *out = Some((Rect::from_min_size(t.pos, t.galley.size()), clip));
+            }
+            _ => {}
+        }
+    }
+    let mut out = None;
+    for c in shapes {
+        walk(&c.shape, c.clip_rect, needle, &mut out);
+    }
+    out.unwrap_or_else(|| panic!("teks {needle:?} tidak ditemukan"))
+}
+
+fn teks_tergambar(shapes: &[ClippedShape], needle: &str) -> bool {
+    fn walk(s: &Shape, needle: &str) -> bool {
+        match s {
+            Shape::Vec(v) => v.iter().any(|x| walk(x, needle)),
+            Shape::Text(t) => t.galley.job.text == needle,
+            _ => false,
+        }
+    }
+    shapes.iter().any(|c| walk(&c.shape, needle))
+}
+
+fn seed_pesan(prefix: &str, n: usize) -> Vec<MsgView> {
+    (0..n)
+        .map(|i| pesan(&i.to_string(), "assistant", &format!("{prefix}{i}")))
+        .collect()
+}
+
+/// Buka sesi lewat jalur produksi (`open_session`: nonce naik +
+/// pending terpasang), lalu isi riwayat lewat field state — pola
+/// seed DB-less yang sama dengan test harness lain. Seed dilakukan
+/// sebelum frame pertama, jadi konten sudah ada di frame pembuka
+/// persis seperti sesi sungguhan yang dimuat sinkron oleh
+/// `open_session` dari database.
+fn buka_sesi_core(h: &mut Harness, id: &str, prefix: &str, n: usize) {
+    h.state_mut().open_session(id.to_string());
+    h.state_mut().chat.messages = seed_pesan(prefix, n);
+}
+
+/// Jalankan frame-frame pembuka lalu tuntut posisi "di bawah":
+/// teks terakhir menempel ke tepi bawah viewport gulir. Mengembalikan
+/// rect teks terakhir (baseline untuk uji gulir-ke-atas sesudahnya).
+fn assert_mendarat_di_bawah(h: &mut Harness, terakhir: &str) -> Rect {
+    let mut shapes = h.frame_clipped();
+    for _ in 0..3 {
+        shapes = h.frame_clipped();
+    }
+    let (rect_terakhir, clip) = teks_dan_clip(&shapes, terakhir);
+    assert!(
+        rect_terakhir.max.y <= clip.max.y + 1.0 && rect_terakhir.max.y >= clip.max.y - 100.0,
+        "teks terakhir {terakhir:?} tidak menempel di bawah viewport: rect={rect_terakhir:?} clip={clip:?}"
+    );
+    rect_terakhir
+}
+
+/// T5b (M3): membuka sesi mendarat di bawah TERLEPAS dari
+/// `auto_scroll`, gulir-ke-atas di tengah sesi tidak ditarik balik,
+/// dan posisi gulir sesi A tidak terbawa ke sesi B maupun ke
+/// pembukaan ulang A.
+#[test]
+fn sesi_dibuka_mendarat_di_bawah_dan_tidak_terbawa_antar_sesi() {
+    let mut h = Harness::with_default_state();
+    // Sengaja: preferensi mati — pendaratan di bawah adalah syarat
+    // pembukaan, bukan turunan auto_scroll.
+    h.state_mut().chat.auto_scroll = false;
+
+    buka_sesi_core(&mut h, "sesi-a", "pesanA", 60);
+    assert_eq!(h.state().chat.scroll_nonce, 1);
+    assert!(h.state().chat.scroll_to_bottom_pending);
+    let bawah_a = assert_mendarat_di_bawah(&mut h, "pesanA59");
+    assert!(
+        !h.state().chat.scroll_to_bottom_pending,
+        "pending harus bersih setelah mendarat"
+    );
+
+    // Bukti pendaratan itu TEPAT di max_offset, bukan sekadar dekat:
+    // roda mouse ke bawah tidak boleh menggeser konten sama sekali
+    // (egui hanya menerapkan gulir-bawah bila offset < max_offset).
+    h.frame_with(vec![Event::PointerMoved(Pos2::new(800.0, 300.0))]);
+    for _ in 0..10 {
+        h.frame_with(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -7.0),
+            modifiers: Modifiers::default(),
+        }]);
+    }
+    let shapes = h.frame_clipped();
+    let (rect_terakhir, _) = teks_dan_clip(&shapes, "pesanA59");
+    assert!(
+        (rect_terakhir.max.y - bawah_a.max.y).abs() < 2.0,
+        "sudah di bawah tapi roda-bawah masih menggeser: rect={rect_terakhir:?} baseline={bawah_a:?}"
+    );
+
+    // Gulir ke atas di tengah sesi (roda mouse sungguhan di atas
+    // area pesan): konten bergerak turun dan bertahan — pending
+    // yang sudah bersih tidak boleh menariknya kembali ke bawah.
+    h.frame_with(vec![Event::PointerMoved(Pos2::new(800.0, 300.0))]);
+    for _ in 0..40 {
+        h.frame_with(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, 7.0),
+            modifiers: Modifiers::default(),
+        }]);
+    }
+    // Setelah ~280px gulir ke atas, teks terakhir sudah di bawah
+    // viewport (egui membuang bentuk di luar clip, jadi ia ABSEN)
+    // dan pesan beberapa baris sebelumnya tetap di dalam viewport.
+    // Pasangan absen/hadir ini mustahil terjadi bila pending
+    // menarik posisi kembali ke bawah (atau bila roda mouse sama
+    // sekali tidak diterapkan).
+    let shapes = h.frame_clipped();
+    let (rect_50, clip) = teks_dan_clip(&shapes, "pesanA55");
+    assert!(
+        rect_50.min.y >= clip.min.y - 1.0 && rect_50.max.y <= clip.max.y + 1.0,
+        "pesanA55 tidak di dalam viewport sesudah gulir ke atas: rect={rect_50:?} clip={clip:?}"
+    );
+    assert!(
+        !teks_tergambar(&shapes, "pesanA59"),
+        "pesan terakhir masih tergambar sesudah gulir ke atas: tertarik balik ke bawah"
+    );
+    assert!(!h.state().chat.scroll_to_bottom_pending);
+    assert!(!h.state().chat.auto_scroll);
+
+    // Sesi B: posisi "ke atas" sesi A tidak boleh terbawa.
+    buka_sesi_core(&mut h, "sesi-b", "pesanB", 60);
+    assert_eq!(h.state().chat.scroll_nonce, 2);
+    assert!(h.state().chat.scroll_to_bottom_pending);
+    assert_mendarat_di_bawah(&mut h, "pesanB59");
+
+    // Buka ulang A: tetap mendarat di bawah (per-open, bukan
+    // posisi terakhir yang diingat per sesi).
+    buka_sesi_core(&mut h, "sesi-a", "pesanA", 60);
+    assert_eq!(h.state().chat.scroll_nonce, 3);
+    assert_mendarat_di_bawah(&mut h, "pesanA59");
+}
+
+/// T5b: jalur lokal memakai ScrollArea yang sama — sesi OpenCode
+/// yang dibuka juga mendarat di bawah; chat tanpa sesi aktif
+/// (kosong) tetap bisa digambar; konten pendek tidak mengikat
+/// pending selamanya.
+#[test]
+fn sesi_lokal_dibuka_di_bawah_dan_konten_pendek_aman() {
+    // Tanpa sesi aktif: frame kosong biasa, tanpa panic.
+    let mut h = Harness::with_default_state();
+    h.frame();
+    h.frame();
+
+    h.state_mut().chat.auto_scroll = false;
+    h.state_mut().open_session("sesi-lokal".to_string());
+    h.state_mut().chat.session_is_local = true;
+    // Penanda termuat menghindari spawn thread muat lokal di harness.
+    h.state_mut().chat.oc_loaded_for = Some("sesi-lokal".to_string());
+    h.state_mut().chat.oc_messages = seed_pesan("pesanL", 60);
+    assert_mendarat_di_bawah(&mut h, "pesanL59");
+    assert!(!h.state().chat.scroll_to_bottom_pending);
+
+    // Konten lebih pendek dari viewport: max_offset = 0, pending
+    // harus bersih oleh frame-frame awal dan kedua pesan terlihat.
+    let mut h = Harness::with_default_state();
+    h.state_mut().chat.auto_scroll = false;
+    buka_sesi_core(&mut h, "sesi-pendek", "pesanP", 2);
+    let mut shapes = h.frame();
+    for _ in 0..3 {
+        shapes = h.frame();
+    }
+    find_text(&shapes, "pesanP0");
+    find_text(&shapes, "pesanP1");
+    assert!(
+        !h.state().chat.scroll_to_bottom_pending,
+        "pending konten pendek harus bersih"
+    );
+}
+
+/// T5b: purge sesi aktif membersihkan pending gulir; pembukaan
+/// berikutnya (nonce berikutnya) yang memasangnya lagi.
+#[test]
+fn purge_sesi_aktif_membersihkan_pending_scroll() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().open_session("sesi-purge".to_string());
+    assert!(h.state().chat.scroll_to_bottom_pending);
+
+    h.state_mut().purge_session_runtime("sesi-purge");
+    assert!(!h.state().chat.scroll_to_bottom_pending);
+    assert!(h.state().active_session.is_none());
+
+    // Chat kosong tanpa sesi tetap tergambar setelah purge.
+    h.frame();
+    h.frame();
 }
 
 fn baris_picker_uji() -> Vec<crate::gui::state::ProviderRow> {

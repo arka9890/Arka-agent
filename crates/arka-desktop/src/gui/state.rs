@@ -346,6 +346,19 @@ pub struct ChatState {
     /// dalamnya tidak pernah bisa dipakai mengetik.
     pub model_input: Option<String>,
     pub auto_scroll: bool,
+    /// Nonce scroll daftar pesan: dinaikkan di setiap `open_session`
+    /// (termasuk pembuatan sesi baru yang berakhir di `open_session`)
+    /// dan dipakai sebagai bagian `id_salt` ScrollArea pesan. Id yang
+    /// baru berarti `ScrollAreaState` egui yang segar untuk sesi yang
+    /// dibuka — offset/stuck sesi sebelumnya tidak terbawa.
+    pub scroll_nonce: u64,
+    /// Sesi yang baru dibuka harus mendarat di bawah daftar pesan
+    /// terlepas dari `auto_scroll`. Di-set `true` oleh `open_session`,
+    /// dan hanya dibersihkan oleh `messages()` setelah frame yang
+    /// benar-benar mendarat di bawah (`offset >= max_offset`). Sekali
+    /// bersih, posisi gulir dikuasai lagi oleh pengguna + `auto_scroll`
+    /// — tidak ada penarikan paksa berulang ke bawah.
+    pub scroll_to_bottom_pending: bool,
     /// Kartu persetujuan yang menunggu, urut kedatangan. Satu slot dulu:
     /// permintaan sesi kedua menimpa sesi pertama, dan sesi yang tertimpa
     /// menunggu sia-sia sampai batas waktu core.
@@ -411,6 +424,8 @@ impl Default for ChatState {
             model_popup_rect: None,
             model_input: None,
             auto_scroll: true,
+            scroll_nonce: 0,
+            scroll_to_bottom_pending: false,
             approvals: Vec::new(),
             questions: Vec::new(),
             attachments: Vec::new(),
@@ -1711,6 +1726,13 @@ impl AppState {
     /// Buka sesi: muat riwayat, provider, dan model yang dipakai sesi itu.
     pub fn open_session(&mut self, id: String) {
         self.active_session = Some(id.clone());
+        // Setiap pembukaan (pertama maupun buka-ulang sesi yang sama)
+        // mulai dari bawah: nonce baru memberi ScrollArea pesan state
+        // egui yang segar, dan pending memaksa stick satu kali sampai
+        // frame pertama terkonfirmasi mendarat di bawah — keduanya
+        // berlaku walau `auto_scroll` pengguna mati.
+        self.chat.scroll_nonce = self.chat.scroll_nonce.wrapping_add(1);
+        self.chat.scroll_to_bottom_pending = true;
         self.chat.streaming.clear();
         self.chat.unread.remove(&id);
         // Pandangan OpenCode mengikuti sesi yang dibuka, tapi kartu form
@@ -2107,6 +2129,10 @@ impl AppState {
         }
         if was_active {
             self.active_session = None;
+            // Tanpa sesi aktif tidak ada yang perlu dipaksa ke bawah;
+            // pembukaan berikutnya menaikkan nonce + memasang pending
+            // lagi lewat `open_session`.
+            self.chat.scroll_to_bottom_pending = false;
             // Tanpa sesi aktif tidak ada asal: picker bebas lagi untuk
             // sesi yang akan dibuat berikutnya.
             self.chat.session_is_local = false;

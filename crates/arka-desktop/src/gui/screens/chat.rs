@@ -649,7 +649,21 @@ fn composer_extra_height(ui: &Ui, state: &AppState) -> f32 {
 fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // Komposer sudah mengambil ruangnya sebagai panel bawah.
     let avail = ui.available_height().max(0.0);
-    let stick = state.chat.auto_scroll;
+    // Pembukaan sesi selalu mendarat di bawah (syarat pengguna),
+    // terlepas dari preferensi `auto_scroll`; preferensi itu tetap
+    // yang mengatur stickiness selama sesi berjalan sesudahnya.
+    let stick = state.chat.auto_scroll || state.chat.scroll_to_bottom_pending;
+    // Salt per-pembukaan: sesi A yang ter-gulir ke atas tidak boleh
+    // mewariskan offset/stuck-nya ke sesi B (atau ke pembukaan ulang
+    // sesi yang sama). State egui untuk id yang baru ini segar —
+    // `scroll_stuck_to_end = true` bawaan (egui 0.32.3
+    // `scroll_area.rs` `State::default`), jadi stick di frame
+    // pembuka menggeser offset ke bawah saat `end()` frame itu juga.
+    let scroll_salt = (
+        "chat-messages",
+        state.active_session.clone().unwrap_or_default(),
+        state.chat.scroll_nonce,
+    );
     // Sumber pesan dari ASAL sesi, bukan picker: membalik picker tidak
     // boleh menukar riwayat yang terlihat (sesi lokal menampilkan pesan
     // server, sesi core menampilkan database Arka).
@@ -658,9 +672,10 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         state.oc_ensure_local_loaded(ui.ctx());
     }
 
-    egui::ScrollArea::vertical()
+    let scroll_out = egui::ScrollArea::vertical()
         .max_height(avail)
         .auto_shrink([false, false])
+        .id_salt(scroll_salt)
         .stick_to_bottom(stick)
         .show(ui, |ui| {
             // Sesi lokal menampilkan pesan server OpenCode; sesi biasa
@@ -699,6 +714,22 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
                     .request_repaint_after(std::time::Duration::from_millis(120));
             }
         });
+
+    // One-shot: pending hanya dibuang setelah frame ini terbukti
+    // mendarat di bawah (offset akhir menyentuh max_offset, atau
+    // konten lebih pendek dari viewport sehingga max_offset = 0).
+    // Frame pembuka egui melukis dari offset lama (0 untuk state
+    // segar) karena tinggi konten baru diketahui di `end()` —
+    // pendaratan visualnya terlihat mulai frame berikutnya, dan
+    // pemeriksaan ini memastikan tidak ada frame terbuang yang
+    // menganggap sudah selesai. Sesudah bersih, gulir-usai-pengguna
+    // tidak pernah ditarik paksa kembali ke bawah oleh pending.
+    if state.chat.scroll_to_bottom_pending {
+        let max_offset = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+        if scroll_out.state.offset.y >= max_offset - 0.5 {
+            state.chat.scroll_to_bottom_pending = false;
+        }
+    }
 
     if let Some(e) = &state.db_error {
         ui.label(RichText::new(e).size(fs(ui, 11.0)).color(colors.danger));
