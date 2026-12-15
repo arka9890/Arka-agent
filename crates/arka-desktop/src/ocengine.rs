@@ -1365,6 +1365,11 @@ fn kill_port_owner(_port: u16) -> Result<(), String> {
 /// `start_inner`) tidak boleh memanggil fungsi ini — ia memanggil
 /// [`stop_inner`] langsung. Mutex std tidak reentrant; mengambil kunci
 /// yang sama dua kali dari thread yang sama adalah deadlock.
+///
+/// Fungsi ini sengaja TIDAK digerbang registry turn (`restart_blocked_by`):
+/// pemanggilnya adalah aksi eksplisit pengguna/pengelola (tombol Stop
+/// Setelan, `update()`), bukan restart otomatis — gerbang hanya berlaku
+/// untuk restart otomatis OAuth (T9, lihat [`oauth_poll_and_restart`]).
 pub fn stop() -> Result<String, String> {
     let _guard = lock_recover(start_lock());
     stop_inner()
@@ -2627,11 +2632,246 @@ pub struct OAuthAttempt {
     pub integration_id: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OAuthPoll {
     Pending(String),
     Complete,
     Failed(String),
+}
+
+// ── Restart tertunda sesudah login OAuth complete (C-I9/T9) ─────────────────
+//
+// Login yang complete dan restart server yang memuat kredensial barunya
+// adalah dua hasil yang berbeda dan tidak boleh dicampur: dulu, `Complete`
+// yang diikuti restart gagal dilaporkan sebagai `Err` (login tampak gagal
+// padahal berhasil), lalu poll berikutnya menanyai server yang sudah mati
+// dan error selamanya — attempt tidak pernah pulih kecuali user membatalkan
+// atau menyalakan server manual. Sekarang, sesudah `Complete` teramati
+// sungguhan, kegagalan stop/start dilaporkan sebagai
+// `Pending("Login berhasil, tetapi server gagal di-restart: …")` — UI
+// mempertahankan attempt pada Pending — dan penanda di bawah membuat poll
+// berikutnya langsung mencoba restart lagi TANPA menanyai status auth
+// (server bisa sedang mati; menanyainya adalah brick lama). Penanda hanya
+// di memori proses: attempt UI juga mati bersama aplikasi, jadi tidak ada
+// keadaan yang perlu bertahan lewat restart aplikasi.
+
+/// Penanda "login sudah complete, restart untuk memuat kredensial baru
+/// belum berhasil" untuk satu workspace + attempt tertentu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAuthPendingRestart {
+    workspace: String,
+    attempt_id: String,
+}
+
+static OAUTH_PENDING_RESTART: OnceLock<Mutex<Option<OAuthPendingRestart>>> = OnceLock::new();
+
+fn oauth_pending_restart_slot() -> &'static Mutex<Option<OAuthPendingRestart>> {
+    OAUTH_PENDING_RESTART.get_or_init(|| Mutex::new(None))
+}
+
+/// Snapshot penanda untuk workspace ini, bila ada. Workspace dibandingkan
+/// sesudah trim, sama seperti normalisasi di `start_inner`.
+fn oauth_pending_restart_for(workspace: &str) -> Option<OAuthPendingRestart> {
+    let ws = workspace.trim();
+    lock_recover(oauth_pending_restart_slot())
+        .as_ref()
+        .filter(|m| m.workspace == ws)
+        .cloned()
+}
+
+fn set_oauth_pending_restart(workspace: &str, attempt_id: &str) {
+    *lock_recover(oauth_pending_restart_slot()) = Some(OAuthPendingRestart {
+        workspace: workspace.trim().to_string(),
+        attempt_id: attempt_id.to_string(),
+    });
+}
+
+/// Cabut penanda tanpa syarat (dipakai jalur begin-login baru).
+fn clear_oauth_pending_restart() {
+    *lock_recover(oauth_pending_restart_slot()) = None;
+}
+
+/// Cabut penanda hanya bila ia milik workspace ini, supaya hasil `false`
+/// untuk workspace lain tidak menghapus penanda workspace yang berbeda.
+fn clear_oauth_pending_restart_for_workspace(workspace: &str) {
+    let ws = workspace.trim();
+    let mut slot = lock_recover(oauth_pending_restart_slot());
+    if slot.as_ref().is_some_and(|m| m.workspace == ws) {
+        *slot = None;
+    }
+}
+
+/// Cabut penanda hanya bila ia milik attempt yang dibatalkan user —
+/// membatalkan attempt lama tidak boleh menghapus penanda attempt lain.
+fn clear_oauth_pending_restart_for_attempt(attempt_id: &str) {
+    let mut slot = lock_recover(oauth_pending_restart_slot());
+    if slot.as_ref().is_some_and(|m| m.attempt_id == attempt_id) {
+        *slot = None;
+    }
+}
+
+/// Hasil auth yang relevan untuk keputusan restart OAuth.
+///
+/// `SkippedForMarker` berarti poll auth tidak ditanya sama sekali karena
+/// penanda tertunda sudah ada untuk workspace ini (jalur penanda di
+/// `oauth_poll_and_restart`): perlakuannya sama dengan `Complete` untuk
+/// restart, tanpa risiko query ke server yang mungkin sedang mati.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OAuthAuthOutcome {
+    Complete,
+    SkippedForMarker,
+    Pending(String),
+    Failed(String),
+    Err(String),
+}
+
+/// Input murni satu keputusan restart OAuth. Sebagian field adalah hasil
+/// yang sudah dicatat executor dari panggilan nyata sebelumnya
+/// (`stop`/`start`), sebagian snapshot sekali di awal poll (`marker_set`,
+/// `blocked`) — supaya urutan keputusan yang sama bisa diuji sebagai tabel
+/// tanpa jaringan/proses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAuthRestartInputs {
+    auth: OAuthAuthOutcome,
+    /// Penanda tertunda untuk workspace ini sudah terpasang di awal poll.
+    marker_set: bool,
+    /// `restart_blocked_by(&in_flight_snapshot(), None)` disnapshot
+    /// executor SEKALI sebelum stop apa pun; hanya bermakna selama stop
+    /// belum dicoba (sesudah stop berhasil, restart wajib diteruskan).
+    blocked: bool,
+    /// Hasil `stop()` yang sudah dicatat executor; `None` = belum dicoba.
+    stop: Option<Result<(), String>>,
+    /// Hasil `start_for_workspace` yang sudah dicatat; `None` = belum
+    /// dicoba. Executor hanya mengisinya sesudah stop `Ok`.
+    start: Option<Result<(), String>>,
+}
+
+/// Langkah berikutnya yang harus dilakukan executor untuk satu keputusan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OAuthRestartStep {
+    /// Executor wajib memanggil `stop()` lalu mencatat hasilnya.
+    AttemptStop,
+    /// Executor wajib memanggil `start_for_workspace(..)` lalu mencatat
+    /// hasilnya (hanya sesudah stop `Ok`).
+    AttemptStart,
+    /// Keputusan selesai: `outcome` adalah hasil poll untuk UI dan
+    /// `marker_set_after` adalah transisi penanda yang diterapkan executor.
+    Done,
+}
+
+/// Keputusan restart OAuth dari [`oauth_restart_decision`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OAuthRestartDecision {
+    step: OAuthRestartStep,
+    /// Keadaan penanda untuk workspace ini sesudah keputusan ini.
+    /// Bermakna pada langkah `Done`; pada langkah `Attempt*` ia hanya
+    /// menggemakan `marker_set` input (belum ada yang berubah) dan
+    /// executor tidak menerapkannya.
+    marker_set_after: bool,
+    /// Hasil poll untuk UI; `Some` hanya pada langkah `Done`.
+    outcome: Option<Result<OAuthPoll, String>>,
+}
+
+/// Pesan defer gerbang registry (T6a residual): turn lokal sesi lain
+/// sedang berjalan, restart ditunda — BUKAN complete (Complete tanpa
+/// restart akan menghapus attempt dan melewatkan pemuatan kredensial).
+const OAUTH_RESTART_DEFERRED_MESSAGE: &str =
+    "Sesi lokal lain sedang berjalan… restart ditunda…";
+
+/// Pesan retry sesudah login teramati complete tetapi restart gagal:
+/// login dilaporkan berhasil apa adanya, kegagalan restart terpisah.
+fn oauth_restart_retry_message(error: &str) -> String {
+    format!("Login berhasil, tetapi server gagal di-restart: {error}. Mencoba lagi…")
+}
+
+fn oauth_restart_done(
+    marker_set_after: bool,
+    outcome: Result<OAuthPoll, String>,
+) -> OAuthRestartDecision {
+    OAuthRestartDecision {
+        step: OAuthRestartStep::Done,
+        marker_set_after,
+        outcome: Some(outcome),
+    }
+}
+
+/// Fungsi murni keputusan restart OAuth (C-I9/T9). Presedensi (sengaja,
+/// terdokumentasi di sini dan diuji sebagai tabel):
+///
+/// 1. Auth bukan-`Complete` (dan bukan jalur penanda) → `Done`
+///    passthrough persis apa adanya: `Pending`/`Failed` sebagai `Ok`,
+///    error transport dari query auth itu sendiri sebagai `Err`.
+///    Penanda tidak berubah.
+/// 2. `stop` sudah dicatat: `Err` → `Done` `Pending`(retry), penanda
+///    dipasang; `Ok` tanpa `start` → `AttemptStart`; `Ok` + `start Ok`
+///    → `Done` `Complete`, penanda dicabut; `Ok` + `start Err` → `Done`
+///    `Pending`(retry), penanda dipasang. Login yang teramati complete
+///    tidak pernah menjadi `Err` hanya karena restart gagal.
+/// 3. Belum ada stop dan gerbang registry menolak (`blocked`) → `Done`
+///    `Pending`(deferred) SEBELUM stop apa pun: langkahnya `Done`, bukan
+///    `AttemptStop`, jadi executor tidak memanggil `stop()` untuk baris
+///    ini. Pada jalur auth penanda TIDAK dipasang (server masih hidup;
+///    poll berikutnya mengamati `Complete` lagi); pada jalur penanda
+///    penanda tetap terpasang.
+/// 4. Selainnya → `AttemptStop`.
+///
+/// Executor ([`oauth_poll_and_restart`]) menerapkan persis langkah ini:
+/// ia hanya memanggil `stop()` pada `AttemptStop` dan
+/// `start_for_workspace` pada `AttemptStart`, mencatat hasilnya ke input
+/// berikutnya, dan pada `Done` menerapkan `marker_set_after` lalu
+/// mengembalikan `outcome` apa adanya.
+fn oauth_restart_decision(input: &OAuthRestartInputs) -> OAuthRestartDecision {
+    match &input.auth {
+        OAuthAuthOutcome::Pending(msg) => {
+            return oauth_restart_done(
+                input.marker_set,
+                Ok(OAuthPoll::Pending(msg.clone())),
+            );
+        }
+        OAuthAuthOutcome::Failed(msg) => {
+            return oauth_restart_done(
+                input.marker_set,
+                Ok(OAuthPoll::Failed(msg.clone())),
+            );
+        }
+        OAuthAuthOutcome::Err(e) => {
+            return oauth_restart_done(input.marker_set, Err(e.clone()));
+        }
+        OAuthAuthOutcome::Complete | OAuthAuthOutcome::SkippedForMarker => {}
+    }
+    if let Some(stop) = &input.stop {
+        return match stop {
+            Err(e) => oauth_restart_done(
+                true,
+                Ok(OAuthPoll::Pending(oauth_restart_retry_message(e))),
+            ),
+            Ok(()) => match &input.start {
+                None => OAuthRestartDecision {
+                    step: OAuthRestartStep::AttemptStart,
+                    marker_set_after: input.marker_set,
+                    outcome: None,
+                },
+                Some(Ok(())) => oauth_restart_done(false, Ok(OAuthPoll::Complete)),
+                Some(Err(e)) => oauth_restart_done(
+                    true,
+                    Ok(OAuthPoll::Pending(oauth_restart_retry_message(e))),
+                ),
+            },
+        };
+    }
+    if input.blocked {
+        return oauth_restart_done(
+            input.marker_set,
+            Ok(OAuthPoll::Pending(
+                OAUTH_RESTART_DEFERRED_MESSAGE.to_string(),
+            )),
+        );
+    }
+    OAuthRestartDecision {
+        step: OAuthRestartStep::AttemptStop,
+        marker_set_after: input.marker_set,
+        outcome: None,
+    }
 }
 
 /// Parse satu `Integration.Info`. Toleran terhadap alias field
@@ -2810,7 +3050,13 @@ pub fn begin_oauth() -> Result<OAuthAttempt, String> {
 /// workspace sesi aktif supaya lokasi integrasinya benar.
 pub fn begin_oauth_for_workspace(workspace: &str) -> Result<OAuthAttempt, String> {
     start_for_workspace(workspace)?;
-    begin_oauth()
+    let attempt = begin_oauth()?;
+    // Titik mulai attempt baru (C-I9/T9): sisa restart login sebelumnya
+    // yang belum tuntas digantikan attempt ini, yang poll-nya sendiri
+    // akan menyelesaikan pemuatan kredensial — penanda lama dicabut di
+    // sini, hanya sesudah attempt baru sungguhan lahir.
+    clear_oauth_pending_restart();
+    Ok(attempt)
 }
 
 pub fn oauth_poll(attempt: &OAuthAttempt) -> Result<OAuthPoll, String> {
@@ -2854,6 +3100,12 @@ pub fn oauth_complete(attempt: &OAuthAttempt, code: &str) -> Result<(), String> 
 }
 
 pub fn oauth_cancel(attempt: &OAuthAttempt) -> Result<(), String> {
+    // User membatalkan attempt ini: sisa restart miliknya tidak lagi
+    // dikejar (pemanggil UI sudah mencabut attempt lokal sebelum thread
+    // ini jalan). Dibersihkan sebelum HTTP supaya tetap bersih walau
+    // server sedang mati dan DELETE gagal — justru di keadaan penanda
+    // terpasang itulah server sering tidak terjangkau (C-I9/T9).
+    clear_oauth_pending_restart_for_attempt(&attempt.attempt_id);
     http(
         "DELETE",
         &format!(
@@ -2869,13 +3121,86 @@ pub fn oauth_cancel(attempt: &OAuthAttempt) -> Result<(), String> {
 
 /// Selesaikan polling login: setelah `complete`, server di-restart agar
 /// kredensial baru termuat. Dipakai thread latar UI.
+///
+/// Login dan restart adalah dua hasil terpisah (C-I9/T9): sesudah
+/// `complete` teramati sungguhan, kegagalan stop/start menjadi
+/// `Pending("Login berhasil, tetapi server gagal di-restart: …")` dengan
+/// penanda tertunda terpasang — tidak pernah `Err` yang menyamar sebagai
+/// login gagal. Poll berikutnya dengan penanda terpasang langsung
+/// mencoba `stop()` + `start_for_workspace` lagi tanpa menanyai status
+/// auth (server bisa sedang mati); stop pada server yang memang mati
+/// adalah `Ok` ("Server memang tidak berjalan", [`stop_inner`]), jadi
+/// percobaan ulang ini idempoten. `Complete` hanya dikembalikan sesudah
+/// urutan stop+start itu sungguh berhasil — tidak pernah dari sekadar
+/// adopsi server sehat, karena kredensial baru butuh restart untuk
+/// termuat.
+///
+/// Sebelum stop apa pun, gerbang registry T6a diperiksa dengan pemanggil
+/// `None` (residual yang ditunjuk review): bila turn lokal sesi lain
+/// sedang berjalan, restart ditunda sebagai `Pending` dan server yang
+/// hidup tidak disentuh. Gerbang ini hanya untuk restart otomatis di
+/// sini — tombol Stop Setelan dan stop di `update()` adalah aksi
+/// eksplisit pengguna dan sengaja tidak digerbang.
 pub fn oauth_poll_and_restart(attempt: &OAuthAttempt, workspace: &str) -> Result<OAuthPoll, String> {
-    let poll = oauth_poll(attempt)?;
-    if matches!(poll, OAuthPoll::Complete) {
-        let _ = stop();
-        start_for_workspace(workspace)?;
+    let ws = workspace.trim();
+    let marker_set = oauth_pending_restart_for(ws).is_some();
+    let auth = if marker_set {
+        // Jalur penanda: JANGAN tanya status auth — server bisa sedang
+        // mati justru karena restart terakhir gagal; menanyainya
+        // mengembalikan error transport selamanya (brick lama C-I9).
+        OAuthAuthOutcome::SkippedForMarker
+    } else {
+        match oauth_poll(attempt) {
+            Ok(OAuthPoll::Complete) => OAuthAuthOutcome::Complete,
+            Ok(OAuthPoll::Pending(msg)) => OAuthAuthOutcome::Pending(msg),
+            Ok(OAuthPoll::Failed(msg)) => OAuthAuthOutcome::Failed(msg),
+            Err(e) => OAuthAuthOutcome::Err(e),
+        }
+    };
+    // Snapshot gerbang registry SEKALI, sebelum stop apa pun, dan hanya
+    // bila restart memang mungkin dicoba dari poll ini.
+    let blocked = matches!(
+        auth,
+        OAuthAuthOutcome::Complete | OAuthAuthOutcome::SkippedForMarker
+    ) && restart_blocked_by(&in_flight_snapshot(), None);
+    let mut stop_result: Option<Result<(), String>> = None;
+    let mut start_result: Option<Result<(), String>> = None;
+    // Mesin keputusan murni: setiap langkah Attempt* mengisi satu slot
+    // hasil yang masih None (lihat `oauth_restart_decision`), jadi loop
+    // ini paling banyak tiga putaran dan tidak bisa berputar selamanya.
+    // Kunci penanda tidak pernah dipegang melintasi stop/start — helper
+    // penanda hanya menguncinya sebentar di awal dan di akhir.
+    loop {
+        let decision = oauth_restart_decision(&OAuthRestartInputs {
+            auth: auth.clone(),
+            marker_set,
+            blocked,
+            stop: stop_result.clone(),
+            start: start_result.clone(),
+        });
+        match decision.step {
+            OAuthRestartStep::AttemptStop => {
+                stop_result = Some(stop().map(|_| ()));
+            }
+            OAuthRestartStep::AttemptStart => {
+                start_result = Some(start_for_workspace(ws).map(|_| ()));
+            }
+            OAuthRestartStep::Done => {
+                if decision.marker_set_after {
+                    set_oauth_pending_restart(ws, &attempt.attempt_id);
+                } else {
+                    clear_oauth_pending_restart_for_workspace(ws);
+                }
+                return match decision.outcome {
+                    Some(outcome) => outcome,
+                    None => Err(
+                        "Keputusan restart OAuth tidak membawa hasil (internal)"
+                            .to_string(),
+                    ),
+                };
+            }
+        }
     }
-    Ok(poll)
 }
 
 // ── Pekerjaan latar untuk UI ────────────────────────────────────────────────
@@ -3517,5 +3842,261 @@ mod tests {
             &set(&[TEST_CHAT_SESSION_ID]),
             Some(TEST_CHAT_SESSION_ID)
         ));
+    }
+
+    fn oauth_restart_inputs(
+        auth: OAuthAuthOutcome,
+        marker_set: bool,
+        blocked: bool,
+        stop: Option<Result<(), String>>,
+        start: Option<Result<(), String>>,
+    ) -> OAuthRestartInputs {
+        OAuthRestartInputs {
+            auth,
+            marker_set,
+            blocked,
+            stop,
+            start,
+        }
+    }
+
+    #[test]
+    fn tabel_restart_oauth_complete() {
+        // C-I9/T9 jalur auth: Complete teramati sungguhan, belum ada penanda.
+        let complete = OAuthAuthOutcome::Complete;
+        // Complete + tergerbang registry: Pending deferred SEBELUM stop —
+        // langkahnya Done (bukan AttemptStop), jadi executor tidak
+        // memanggil stop() untuk baris ini; penanda TIDAK dipasang.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            complete.clone(),
+            false,
+            true,
+            None,
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert_ne!(d.step, OAuthRestartStep::AttemptStop);
+        assert!(!d.marker_set_after);
+        assert_eq!(
+            d.outcome,
+            Some(Ok(OAuthPoll::Pending(
+                "Sesi lokal lain sedang berjalan… restart ditunda…".to_string()
+            )))
+        );
+        // Complete + tidak tergerbang, stop belum dicoba: AttemptStop.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            complete.clone(),
+            false,
+            false,
+            None,
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::AttemptStop);
+        assert_eq!(d.outcome, None);
+        // Complete + stop Err: login dilaporkan berhasil sebagai Pending
+        // retry (bukan Err) dan penanda dipasang; start tidak dicoba.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            complete.clone(),
+            false,
+            false,
+            Some(Err("stop mati total".to_string())),
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(d.marker_set_after);
+        assert_eq!(
+            d.outcome,
+            Some(Ok(OAuthPoll::Pending(
+                "Login berhasil, tetapi server gagal di-restart: stop mati total. Mencoba lagi…"
+                    .to_string()
+            )))
+        );
+        // Complete + stop Ok, start belum dicoba: AttemptStart.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            complete.clone(),
+            false,
+            false,
+            Some(Ok(())),
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::AttemptStart);
+        assert_eq!(d.outcome, None);
+        // Complete + stop Ok + start Err: Pending retry, penanda dipasang.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            complete.clone(),
+            false,
+            false,
+            Some(Ok(())),
+            Some(Err("start gagal".to_string())),
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(d.marker_set_after);
+        assert_eq!(
+            d.outcome,
+            Some(Ok(OAuthPoll::Pending(
+                "Login berhasil, tetapi server gagal di-restart: start gagal. Mencoba lagi…"
+                    .to_string()
+            )))
+        );
+        // Complete + stop Ok + start Ok: Complete, penanda dicabut.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            complete,
+            false,
+            false,
+            Some(Ok(())),
+            Some(Ok(())),
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(!d.marker_set_after);
+        assert_eq!(d.outcome, Some(Ok(OAuthPoll::Complete)));
+    }
+
+    #[test]
+    fn tabel_restart_oauth_jalur_penanda() {
+        // C-I9/T9 jalur penanda: auth dilewati (SkippedForMarker),
+        // penanda terpasang di awal poll.
+        let marker = OAuthAuthOutcome::SkippedForMarker;
+        // Penanda + tergerbang: Pending deferred, penanda tetap, tanpa stop.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            marker.clone(),
+            true,
+            true,
+            None,
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert_ne!(d.step, OAuthRestartStep::AttemptStop);
+        assert!(d.marker_set_after, "penanda jalur penanda harus tetap");
+        assert_eq!(
+            d.outcome,
+            Some(Ok(OAuthPoll::Pending(
+                "Sesi lokal lain sedang berjalan… restart ditunda…".to_string()
+            )))
+        );
+        // Penanda + stop Err: Pending retry, penanda tetap.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            marker.clone(),
+            true,
+            false,
+            Some(Err("masih mati".to_string())),
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(d.marker_set_after);
+        assert_eq!(
+            d.outcome,
+            Some(Ok(OAuthPoll::Pending(
+                "Login berhasil, tetapi server gagal di-restart: masih mati. Mencoba lagi…"
+                    .to_string()
+            )))
+        );
+        // Penanda + stop Ok + start Err: Pending retry, penanda tetap.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            marker.clone(),
+            true,
+            false,
+            Some(Ok(())),
+            Some(Err("port penuh".to_string())),
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(d.marker_set_after);
+        assert_eq!(
+            d.outcome,
+            Some(Ok(OAuthPoll::Pending(
+                "Login berhasil, tetapi server gagal di-restart: port penuh. Mencoba lagi…"
+                    .to_string()
+            )))
+        );
+        // Penanda + stop Ok + start Ok: Complete, penanda dicabut.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            marker,
+            true,
+            false,
+            Some(Ok(())),
+            Some(Ok(())),
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(!d.marker_set_after);
+        assert_eq!(d.outcome, Some(Ok(OAuthPoll::Complete)));
+    }
+
+    #[test]
+    fn tabel_restart_oauth_passthrough_auth() {
+        // Tanpa penanda, auth bukan-Complete diteruskan apa adanya dan
+        // gerbang registry tidak mengubahnya; penanda tidak berubah.
+        for blocked in [false, true] {
+            let d = oauth_restart_decision(&oauth_restart_inputs(
+                OAuthAuthOutcome::Pending("menunggu browser".to_string()),
+                false,
+                blocked,
+                None,
+                None,
+            ));
+            assert_eq!(d.step, OAuthRestartStep::Done);
+            assert!(!d.marker_set_after);
+            assert_eq!(
+                d.outcome,
+                Some(Ok(OAuthPoll::Pending(
+                    "menunggu browser".to_string()
+                )))
+            );
+        }
+        // Error transport dari query auth itu sendiri: Err passthrough
+        // (semantik lama), bukan Pending retry — penanda belum dipasang
+        // karena Complete belum pernah teramati.
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            OAuthAuthOutcome::Err("transport putus".to_string()),
+            false,
+            false,
+            None,
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(!d.marker_set_after);
+        assert_eq!(
+            d.outcome,
+            Some(Err("transport putus".to_string()))
+        );
+        // Failed passthrough apa adanya (UI mencabut attempt untuknya).
+        let d = oauth_restart_decision(&oauth_restart_inputs(
+            OAuthAuthOutcome::Failed("login gagal".to_string()),
+            false,
+            false,
+            None,
+            None,
+        ));
+        assert_eq!(d.step, OAuthRestartStep::Done);
+        assert!(!d.marker_set_after);
+        assert_eq!(
+            d.outcome,
+            Some(Ok(OAuthPoll::Failed("login gagal".to_string())))
+        );
+    }
+
+    #[test]
+    fn penanda_restart_oauth_siklus_hidup() {
+        // Penanda hanya diuji di sini; pastikan mulai dan berakhir kosong.
+        clear_oauth_pending_restart();
+        assert!(oauth_pending_restart_for("ws-a").is_none());
+        set_oauth_pending_restart("ws-a", "att-1");
+        let m = oauth_pending_restart_for("ws-a").expect("penanda ws-a terpasang");
+        assert_eq!(m.attempt_id, "att-1");
+        assert_eq!(m.workspace, "ws-a");
+        // Workspace lain tidak melihat penanda ws-a, dan trim berlaku.
+        assert!(oauth_pending_restart_for("ws-b").is_none());
+        assert!(oauth_pending_restart_for("  ws-a  ").is_some());
+        // Cabut per-workspace untuk workspace lain: penanda utuh.
+        clear_oauth_pending_restart_for_workspace("ws-b");
+        assert!(oauth_pending_restart_for("ws-a").is_some());
+        // Cabut per-attempt untuk attempt lain: penanda utuh.
+        clear_oauth_pending_restart_for_attempt("att-lain");
+        assert!(oauth_pending_restart_for("ws-a").is_some());
+        // Cabut per-attempt yang cocok (jalur cancel): bersih.
+        clear_oauth_pending_restart_for_attempt("att-1");
+        assert!(oauth_pending_restart_for("ws-a").is_none());
+        // Cabut tanpa syarat (jalur begin baru): bersih.
+        set_oauth_pending_restart("ws-a", "att-2");
+        clear_oauth_pending_restart();
+        assert!(oauth_pending_restart_for("ws-a").is_none());
     }
 }
