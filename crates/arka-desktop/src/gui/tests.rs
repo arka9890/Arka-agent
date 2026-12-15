@@ -559,6 +559,71 @@ fn indikator_mengetik_muncul_sebelum_token() {
     find_text(&shapes, "AI sedang berpikir");
 }
 
+/// T5a/A-I1: sesi lokal yang sedang menjawab tidak boleh menampilkan
+/// bubble "AI sedang berpikir" kosong di bawah jawaban parsial dari
+/// snapshot server — buffer streaming jalur lokal memang selalu kosong.
+/// Pasangannya (sesi core tetap menampilkan indikator itu) adalah
+/// `indikator_mengetik_muncul_sebelum_token` di atas.
+#[test]
+fn sesi_lokal_tidak_menampilkan_bubble_mengetik() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().active_session = Some("s1".into());
+    h.state_mut().chat.session_is_local = true;
+    h.state_mut().chat.oc_messages =
+        vec![pesan("1", "assistant", "jawaban parsial lokal")];
+    h.state().chat.engine.mark_running("s1");
+
+    let shapes = h.frame();
+
+    find_text(&shapes, "jawaban parsial lokal");
+    assert!(
+        !texts(&shapes).iter().any(|(_, t)| t == "AI sedang berpikir"),
+        "bubble mengetik kosong tampil di sesi lokal: {:?}",
+        texts(&shapes).iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()
+    );
+}
+
+/// T5a/A-I2: sumber pesan mengikuti asal sesi, bukan picker. Sesi lokal
+/// dengan picker yang terwarisi cloud tetap menampilkan pesan server;
+/// sebaliknya sesi core dengan picker lokal warisan tetap menampilkan
+/// riwayat database.
+#[test]
+fn sumber_pesan_mengikuti_asal_sesi_bukan_picker() {
+    // Arah lokal: asal lokal, picker cloud, riwayat database terisi.
+    let mut h = Harness::with_default_state();
+    h.state_mut().active_session = Some("s1".into());
+    h.state_mut().chat.session_is_local = true;
+    h.state_mut().chat.provider_id = "provider-cloud".into();
+    h.state_mut().chat.messages = vec![pesan("db1", "assistant", "pesan database arka")];
+    h.state_mut().chat.oc_messages = vec![pesan("oc1", "assistant", "pesan server lokal")];
+    // Penanda termuat menghindari spawn thread muat lokal di harness.
+    h.state_mut().chat.oc_loaded_for = Some("s1".into());
+
+    let shapes = h.frame();
+    find_text(&shapes, "pesan server lokal");
+    assert!(
+        !texts(&shapes).iter().any(|(_, t)| t == "pesan database arka"),
+        "riwayat database tampil di sesi lokal: {:?}",
+        texts(&shapes).iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()
+    );
+
+    // Arah core: asal core, picker lokal, pesan server terisi.
+    let mut h = Harness::with_default_state();
+    h.state_mut().active_session = Some("s1".into());
+    h.state_mut().chat.session_is_local = false;
+    h.state_mut().chat.provider_id = crate::ocengine::LOCAL_PROVIDER_ID.into();
+    h.state_mut().chat.messages = vec![pesan("db1", "assistant", "pesan database arka")];
+    h.state_mut().chat.oc_messages = vec![pesan("oc1", "assistant", "pesan server lokal")];
+
+    let shapes = h.frame();
+    find_text(&shapes, "pesan database arka");
+    assert!(
+        !texts(&shapes).iter().any(|(_, t)| t == "pesan server lokal"),
+        "pesan server tampil di sesi core: {:?}",
+        texts(&shapes).iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()
+    );
+}
+
 /// Tombol kirim tanpa sesi memberi tahu, bukan diam saja.
 #[test]
 fn kirim_tanpa_sesi_memberi_notice() {

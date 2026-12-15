@@ -535,7 +535,13 @@ impl ArkaGui {
                 });
             }
             Msg::OcMessages { session, messages } => {
-                if active.as_deref() == Some(session.as_str()) && self.state.active_is_oc_local() {
+                // Penjaga dari ASAL sesi aktif, bukan picker: snapshot
+                // sesi lokal tidak boleh dibuang hanya karena picker
+                // terwarisi provider cloud (atau sebaliknya diterima
+                // sesi core yang pickernya lokal warisan).
+                if active.as_deref() == Some(session.as_str())
+                    && self.state.chat.session_is_local
+                {
                     self.state.chat.oc_messages =
                         state::AppState::oc_convert(&messages);
                     self.state.chat.oc_loaded_for = Some(session);

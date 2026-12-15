@@ -74,60 +74,73 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         Action::NewSession => state.request_new_session(),
         Action::AttachViaDialog => attach_via_dialog(state),
         Action::SetProviderModel(pid, m) => {
-            let to_local = pid == crate::ocengine::LOCAL_PROVIDER_ID
-                && state.chat.provider_id != crate::ocengine::LOCAL_PROVIDER_ID;
-            state.chat.provider_id = pid;
-            state.chat.model = m.trim().to_string();
-            // Pilihan sudah dipakai: kosongkan pencarian supaya dropdown
-            // berikutnya menampilkan daftar penuh.
-            state.chat.model_query.clear();
-            state.persist_active_model();
-            if to_local {
-                state.reset_oc_view();
+            // Kunci asal engine: dengan sesi aktif, picker tidak boleh
+            // pindah ke engine lain — riwayat sesi ini hanya ada di satu
+            // sumber (server OpenCode atau database Arka), jadi pindah
+            // engine di tengah sesi membelah percakapan jadi dua.
+            if picker_cross_origin_refused(&state, &pid) {
+                notify_engine_locked(state);
+            } else {
+                let to_local = pid == crate::ocengine::LOCAL_PROVIDER_ID
+                    && state.chat.provider_id != crate::ocengine::LOCAL_PROVIDER_ID;
+                state.chat.provider_id = pid;
+                state.chat.model = m.trim().to_string();
+                // Pilihan sudah dipakai: kosongkan pencarian supaya dropdown
+                // berikutnya menampilkan daftar penuh.
+                state.chat.model_query.clear();
+                state.persist_active_model();
+                if to_local {
+                    state.reset_oc_view();
+                }
             }
         }
         Action::SetProvider(pid) => {
-            let to_local = pid == crate::ocengine::LOCAL_PROVIDER_ID
-                && state.chat.provider_id != crate::ocengine::LOCAL_PROVIDER_ID;
-            state.chat.provider_id = pid;
-            if to_local {
-                state.reset_oc_view();
-            }
-            
-            // Jangan selalu kosongkan model saat ganti provider
-            // Hanya kosongkan jika model lama tidak tersedia di provider baru
-            let new_provider = state
-                .chat
-                .providers
-                .iter()
-                .find(|p| p.id == state.chat.provider_id)
-                .cloned();
-            
-            // Cek apakah model saat ini tersedia di provider baru
-            let current_model = state.chat.model.trim().to_string();
-            let model_available_in_new_provider = new_provider.as_ref()
-                .map(|p| {
-                    p.models.contains(&current_model) || 
-                    p.model.trim() == current_model
-                })
-                .unwrap_or(false);
-            
-            // Jika model tidak tersedia di provider baru, kosongkan
-            if !model_available_in_new_provider && !current_model.is_empty() {
-                state.chat.model.clear();
-                state.chat.model_query.clear();
-            }
-            
-            if let Some(p) = new_provider {
-                if !p.model.trim().is_empty() && state.chat.model.trim().is_empty() {
-                    state.chat.model = p.model.trim().to_string();
-                } else if state.chat.model.trim().is_empty() {
-                    if let Some(first) = p.models.first() {
-                        state.chat.model = first.clone();
+            if picker_cross_origin_refused(&state, &pid) {
+                notify_engine_locked(state);
+            } else {
+                let to_local = pid == crate::ocengine::LOCAL_PROVIDER_ID
+                    && state.chat.provider_id != crate::ocengine::LOCAL_PROVIDER_ID;
+                state.chat.provider_id = pid;
+                if to_local {
+                    state.reset_oc_view();
+                }
+
+                // Jangan selalu kosongkan model saat ganti provider
+                // Hanya kosongkan jika model lama tidak tersedia di provider baru
+                let new_provider = state
+                    .chat
+                    .providers
+                    .iter()
+                    .find(|p| p.id == state.chat.provider_id)
+                    .cloned();
+
+                // Cek apakah model saat ini tersedia di provider baru
+                let current_model = state.chat.model.trim().to_string();
+                let model_available_in_new_provider = new_provider
+                    .as_ref()
+                    .map(|p| {
+                        p.models.contains(&current_model)
+                            || p.model.trim() == current_model
+                    })
+                    .unwrap_or(false);
+
+                // Jika model tidak tersedia di provider baru, kosongkan
+                if !model_available_in_new_provider && !current_model.is_empty() {
+                    state.chat.model.clear();
+                    state.chat.model_query.clear();
+                }
+
+                if let Some(p) = new_provider {
+                    if !p.model.trim().is_empty() && state.chat.model.trim().is_empty() {
+                        state.chat.model = p.model.trim().to_string();
+                    } else if state.chat.model.trim().is_empty() {
+                        if let Some(first) = p.models.first() {
+                            state.chat.model = first.clone();
+                        }
                     }
                 }
+                state.persist_active_model();
             }
-            state.persist_active_model();
         }
         Action::ManualModel => {
             state.chat.model_input = Some(state.chat.model.clone());
@@ -155,6 +168,28 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             }
         }
     }
+}
+
+/// Target picker ini asal enginenya berbeda dari asal sesi aktif, jadi
+/// pilihan ditolak: tanpa perubahan provider/model, tanpa persist, tanpa
+/// reset pandangan OpenCode. Tanpa sesi aktif (chat baru belum disimpan)
+/// tidak ada yang ditolak — asal sesi ditentukan saat pembuatan.
+fn picker_cross_origin_refused(state: &AppState, target_pid: &str) -> bool {
+    crate::gui::state::picker_cross_origin_refused(
+        state.active_session.is_some(),
+        state.chat.session_is_local,
+        target_pid == crate::ocengine::LOCAL_PROVIDER_ID,
+    )
+}
+
+/// Beri tahu pengguna mengapa pilihan picker ditolak, dan jalan keluarnya:
+/// engine hanya bisa diganti lewat sesi baru, bukan di tengah sesi.
+fn notify_engine_locked(state: &mut AppState) {
+    state.notify(state.tr(
+        "Engine sesi ini terkunci ke asal sesinya. Buat sesi baru untuk pindah engine.",
+        "This session's engine is locked to its origin. Create a new session to switch engines.",
+        "このセッションのエンジンは元のエンジンに固定されています。エンジンを切り替えるには新しいセッションを作成してください。",
+    ));
 }
 
 fn running(state: &AppState) -> bool {
@@ -611,7 +646,10 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // Komposer sudah mengambil ruangnya sebagai panel bawah.
     let avail = ui.available_height().max(0.0);
     let stick = state.chat.auto_scroll;
-    let is_local = state.active_is_oc_local();
+    // Sumber pesan dari ASAL sesi, bukan picker: membalik picker tidak
+    // boleh menukar riwayat yang terlihat (sesi lokal menampilkan pesan
+    // server, sesi core menampilkan database Arka).
+    let is_local = state.chat.session_is_local;
     if is_local {
         state.oc_ensure_local_loaded(ui.ctx());
     }
@@ -644,7 +682,13 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
                 state.chat.reply_target = reply_to;
             }
 
-            if running(state) {
+            // Bubble streaming hanya untuk jalur core: jawaban lokal
+            // parsial sudah tiba lewat snapshot `oc_messages`, sedangkan
+            // buffer `streaming` jalur lokal selalu kosong — bubble ini
+            // akan tampil sebagai indikator mengetik kosong di bawah
+            // jawaban parsial. Jalur core tetap butuh indikator ini
+            // sebelum token pertama tiba.
+            if running(state) && !is_local {
                 let text = state.chat.streaming.clone();
                 bubble::streaming(ui, colors, &text);
                 ui.ctx()
@@ -1105,7 +1149,11 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
     // Provider lokal OpenCode: tidak lewat loop Arka dan tidak disimpan ke
     // riwayat database — server-nya sendiri yang menyimpan percakapan.
     // Sesi Arka ini dipetakan ke satu sesi OpenCode (lihat `ocengine`).
-    if state.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID {
+    // Dispatch mengikuti ASAL sesi (`session_is_local`), bukan picker:
+    // sesi aktif selalu punya asal (ditetapkan saat dibuka/dibuat), dan
+    // kunci picker di atas menjaga picker tetap seasal — cabang ini
+    // adalah pengaman kedua bila picker terwarisi lain dari asal.
+    if state.chat.session_is_local {
         if body.is_empty() && state.chat.attachments.is_empty() {
             return;
         }

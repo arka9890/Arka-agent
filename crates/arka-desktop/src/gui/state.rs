@@ -365,6 +365,12 @@ pub struct ChatState {
     pub unread: std::collections::HashSet<String>,
     /// Folder yang sedang dibuka di pemilih berkas lampiran.
     pub pick_dir: PathBuf,
+    /// Asal engine sesi aktif: `true` = sesi OpenCode lokal, `false` = core.
+    /// Ditentukan sekali saat sesi dibuka/dibuat (lihat
+    /// [`session_origin_is_local`]) dan SENGAJA tidak berubah saat picker
+    /// header diganti: sumber pesan, dispatch kirim, dan penjaga snapshot
+    /// mengikuti asal ini, bukan provider yang sedang dipilih picker.
+    pub session_is_local: bool,
     /// Pesan sesi OpenCode lokal yang sedang dibuka. Dipisah dari
     /// [`Self::messages`] (riwayat database Arka) karena sumber kebenaran
     /// sesi lokal ada di server OpenCode — sama seperti Android yang
@@ -415,6 +421,7 @@ impl Default for ChatState {
             focus_input: false,
             unread: std::collections::HashSet::new(),
             pick_dir: PathBuf::new(),
+            session_is_local: false,
             oc_messages: Vec::new(),
             oc_loaded_for: None,
             oc_forms: Vec::new(),
@@ -1171,7 +1178,13 @@ impl AppState {
             self.notify("Sesi tidak ditemukan.");
             return;
         };
-        if s.provider_id.as_deref() == Some(crate::ocengine::LOCAL_PROVIDER_ID) {
+        // Asal sesi, bukan pid tersimpan saja: sesi lokal lama yang pid-nya
+        // tertimpa picker cloud tetap punya peta OpenCode, jadi ringkasan
+        // konteksnya tetap milik engine lokal.
+        if session_origin_is_local(
+            s.provider_id.as_deref(),
+            crate::ocengine::mapped_session(&sid).is_some(),
+        ) {
             self.notify(self.tr(
                 "Ringkas konteks tidak tersedia untuk sesi OpenCode lokal; engine yang mengelola konteksnya.",
                 "Context summarization is not available for local OpenCode sessions; the engine manages their context.",
@@ -1720,6 +1733,16 @@ impl AppState {
         // header menampilkan pilihan sesi sebelumnya, sehingga pesan dikirim
         // ke provider yang salah tanpa peringatan.
         let stored = arka_core::session::get(&id).ok();
+        // Asal engine sesi ini diturunkan dari pid tersimpan MENTAH (sebelum
+        // difilter ke daftar provider di bawah) atau peta OpenCode-nya.
+        // Peta menutup kasus baris lama yang providernya tertimpa picker
+        // cloud sebelum kunci picker ada: riwayat sesi seperti itu tetap
+        // di server OpenCode, bukan di database Arka. Asal ini yang
+        // menentukan sumber pesan & dispatch kirim selama sesi terbuka.
+        self.chat.session_is_local = session_origin_is_local(
+            stored.as_ref().and_then(|s| s.provider_id.as_deref()),
+            crate::ocengine::mapped_session(&id).is_some(),
+        );
         let pid = stored
             .as_ref()
             .and_then(|s| s.provider_id.clone())
@@ -1839,6 +1862,10 @@ impl AppState {
     }
 
     fn create_session_in(&mut self, workspace: &str) {
+        // Asal sesi baru = picker yang aktif saat pembuatan: picker lokal
+        // membuat sesi lokal, picker biasa membuat sesi core. Tanpa sesi
+        // aktif picker bebas dipilih (lihat kunci picker di chat.rs).
+        let creation_is_local = self.active_is_oc_local();
         let provider = if self.chat.provider_id.is_empty() {
             None
         } else {
@@ -1858,6 +1885,11 @@ impl AppState {
             Ok(s) => {
                 self.refresh_sessions();
                 self.open_session(s.id);
+                // `open_session` menurunkan asal dari baris tersimpan (yang
+                // ditulis dari picker yang sama di atas); penetapan
+                // eksplisit ini menjaga asal tetap dari picker pembuatan
+                // walau baris tersimpan tidak terbaca saat sesi dibuka.
+                self.chat.session_is_local = creation_is_local;
                 self.chat.focus_input = true;
                 self.modal = Modal::None;
             }
@@ -1962,6 +1994,9 @@ impl AppState {
         }
         if was_active {
             self.active_session = None;
+            // Tanpa sesi aktif tidak ada asal: picker bebas lagi untuk
+            // sesi yang akan dibuat berikutnya.
+            self.chat.session_is_local = false;
             self.chat.messages.clear();
             self.chat.streaming.clear();
             self.chat.activity.clear();
@@ -2340,8 +2375,41 @@ impl AppState {
 
 // ── Engine OpenCode lokal ───────────────────────────────────────────────────
 
+/// Turunkan asal engine sebuah sesi dari pid tersimpan mentah dan ada/
+/// tidaknya peta ke sesi OpenCode (`ocengine::mapped_session`).
+///
+/// Lokal bila pid tersimpan adalah pseudo-provider lokal ATAU sesi ini
+/// punya peta OpenCode. Peta itu penting untuk baris lama: sebelum kunci
+/// picker ada, membalik picker ke provider cloud menimpa pid tersimpan
+/// sesi lokal dengan pid cloud ([`AppState::persist_active_model`]), tapi
+/// riwayatnya tetap di server dan petanya tetap ada — sesi seperti itu
+/// tetap lokal. Sebaliknya sesi cloud murni tidak pernah punya peta
+/// karena peta hanya dibuat saat pesan pertama dikirim lewat engine
+/// lokal ([`crate::ocengine::get_or_create_mapped_session`]).
+pub fn session_origin_is_local(stored_pid: Option<&str>, has_oc_mapping: bool) -> bool {
+    stored_pid.is_some_and(|p| p.trim() == crate::ocengine::LOCAL_PROVIDER_ID) || has_oc_mapping
+}
+
+/// Kunci picker lintas engine: dengan sesi aktif, target picker yang
+/// asal enginenya berbeda dari asal sesi ditolak. Tanpa sesi aktif
+/// (chat baru yang belum disimpan) pilihan apa pun boleh — asal sesi
+/// ditentukan dari picker itu saat pembuatan.
+pub fn picker_cross_origin_refused(
+    has_active_session: bool,
+    session_is_local: bool,
+    target_is_local: bool,
+) -> bool {
+    has_active_session && target_is_local != session_is_local
+}
+
 impl AppState {
-    /// Provider aktif adalah provider semu OpenCode lokal.
+    /// Provider yang SEDANG DIPILIH picker header adalah pseudo-provider
+    /// OpenCode lokal. Ini konteks picker (label model lokal, isi otomatis
+    /// model lokal), BUKAN asal engine sesi — untuk asal sesi pakai
+    /// `chat.session_is_local` (lihat [`session_origin_is_local`]). Picker
+    /// bisa berbeda dari asal hanya lewat jalur pewarisan lama (provider
+    /// tersimpan hilang, `refresh_providers` memilih ulang); sumber pesan,
+    /// dispatch kirim, dan penjaga snapshot mengikuti asal sesi.
     pub fn active_is_oc_local(&self) -> bool {
         self.chat.provider_id == crate::ocengine::LOCAL_PROVIDER_ID
     }
@@ -2534,7 +2602,10 @@ impl AppState {
     /// setelah sesi termuat (atau gagal sekali) supaya UI tidak men-spawn
     /// thread tiap frame.
     pub fn oc_ensure_local_loaded(&mut self, ctx: &eframe::egui::Context) {
-        if !self.active_is_oc_local() {
+        // Penjaga dari ASAL sesi, bukan picker: picker yang terwarisi
+        // cloud (jalur lama) tidak boleh menghentikan pemuatan riwayat
+        // sesi lokal ini.
+        if !self.chat.session_is_local {
             return;
         }
         let Some(sid) = self.active_session.clone() else {
@@ -2733,6 +2804,8 @@ impl AppState {
                         Ok(models) => {
                             self.oc.models = models;
                             self.refresh_providers();
+                            // Konteks picker: isi model picker hanya bila
+                            // picker-nya sendiri yang lokal.
                             if self.active_is_oc_local()
                                 && self.chat.model.trim().is_empty()
                             {
@@ -3338,6 +3411,69 @@ mod tests {
             s.chat.oc_forms[1].texts.get("field-1").map(String::as_str),
             Some("ketikan b")
         );
+    }
+
+    // ── T5a: asal engine sesi & kunci picker lintas engine ──
+
+    /// Tabel asal sesi: pid tersimpan lokal selalu lokal; peta OpenCode
+    /// membuat sesi lokal walau pid tersimpan cloud/hilang (baris lama
+    /// yang pid-nya tertimpa picker cloud); tanpa keduanya sesi core.
+    #[test]
+    fn asal_sesi_dari_pid_tersimpan_dan_peta() {
+        let lokal = crate::ocengine::LOCAL_PROVIDER_ID;
+        assert!(session_origin_is_local(Some(lokal), false));
+        assert!(session_origin_is_local(Some(lokal), true));
+        assert!(session_origin_is_local(Some("provider-cloud"), true));
+        assert!(!session_origin_is_local(Some("provider-cloud"), false));
+        assert!(!session_origin_is_local(None, false));
+        assert!(session_origin_is_local(None, true));
+        assert!(!session_origin_is_local(Some(""), false));
+    }
+
+    /// Tabel kunci picker: dengan sesi aktif, pindah engine ditolak;
+    /// se-origin selalu boleh; tanpa sesi aktif selalu boleh.
+    #[test]
+    fn kunci_picker_menolak_pindah_engine_lintas_asal() {
+        // Sesi aktif.
+        assert!(picker_cross_origin_refused(true, true, false));
+        assert!(picker_cross_origin_refused(true, false, true));
+        assert!(!picker_cross_origin_refused(true, true, true));
+        assert!(!picker_cross_origin_refused(true, false, false));
+        // Tanpa sesi aktif (chat baru belum disimpan): picker bebas.
+        assert!(!picker_cross_origin_refused(false, true, false));
+        assert!(!picker_cross_origin_refused(false, false, true));
+        assert!(!picker_cross_origin_refused(false, true, true));
+        assert!(!picker_cross_origin_refused(false, false, false));
+    }
+
+    /// Tanpa database, `session::get` gagal sehingga pid tersimpan
+    /// terbaca `None` dan id uji tidak punya peta — asal sesi core.
+    /// Kasus pid tersimpan lokal/cloud tidak bisa disuplai DB-less;
+    /// itu dicakup tabel murni [`session_origin_is_local`] di atas.
+    #[test]
+    fn buka_sesi_tanpa_database_asalnya_core() {
+        let mut s = state_untuk_provider();
+        // Sisa asal sesi lokal sebelumnya tidak boleh terbawa.
+        s.chat.session_is_local = true;
+
+        s.open_session("sesi-t5a-tanpa-db".to_string());
+
+        assert_eq!(s.active_session.as_deref(), Some("sesi-t5a-tanpa-db"));
+        assert!(!s.chat.session_is_local);
+    }
+
+    /// Purge sesi aktif mengosongkan asal: tanpa sesi aktif, picker
+    /// bebas lagi untuk sesi berikutnya.
+    #[test]
+    fn purge_sesi_aktif_mengosongkan_asal_sesi() {
+        let mut s = state_untuk_provider();
+        s.active_session = Some("hapus-t5a".to_string());
+        s.chat.session_is_local = true;
+
+        s.purge_session_runtime("hapus-t5a");
+
+        assert!(s.active_session.is_none());
+        assert!(!s.chat.session_is_local);
     }
 
     fn kartu_approval(session: &str, id: &str) -> ApprovalCard {
