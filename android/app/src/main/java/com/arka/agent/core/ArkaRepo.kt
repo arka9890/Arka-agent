@@ -498,15 +498,18 @@ class ArkaRepo(private val context: Context) {
         // filesystem (M-3): tujuan lama tidak disentuh sampai salinan
         // baru terbukti utuh.
         val tempDest = File(root, "$rel.tmp-part")
-        val rootCanonical = root.canonicalFile
-        fun insideWorkspace(file: File): Boolean {
-            val path = file.canonicalFile.path
-            return path == rootCanonical.path ||
-                path.startsWith(rootCanonical.path + File.separator)
-        }
         var total = 0L
         try {
             input.use { ins ->
+                // rootCanonical dihitung DI DALAM use{} (fix round 2 /
+                // N-1): canonicalFile yang throw sesudah stream dibuka
+                // tidak boleh membocorkan input.
+                val rootCanonical = root.canonicalFile
+                fun insideWorkspace(file: File): Boolean {
+                    val path = file.canonicalFile.path
+                    return path == rootCanonical.path ||
+                        path.startsWith(rootCanonical.path + File.separator)
+                }
                 if (!insideWorkspace(dest) || !insideWorkspace(tempDest)) {
                     throw IllegalArgumentException("Path tidak boleh keluar dari workspace")
                 }

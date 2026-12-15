@@ -391,12 +391,17 @@ private fun VideoPreview(preview: FilePreview, autoplay: Boolean) {
         }
         LaunchedEffect(preview.hostPath) {
             thumbnail = withContext(Dispatchers.IO) {
-                val retriever = MediaMetadataRetriever()
+                // Konstruksi retriever DI DALAM try (fix round 2 / N-2):
+                // throw/OOM dari konstruktor tertangkap di bawah, bukan
+                // lolos dari LaunchedEffect; rilis lewat finally ?.release().
+                var retriever: MediaMetadataRetriever? = null
                 try {
-                    retriever.setDataSource(preview.hostPath)
+                    val created = MediaMetadataRetriever()
+                    retriever = created
+                    created.setDataSource(preview.hostPath)
                     // Panggil nama method Java eksplisit: Kotlin menganggap
                     // `frameAtTime` (tanpa argumen) sebagai property Bitmap?.
-                    val frame = retriever.getFrameAtTime(1_000_000L) // ~1 detik, bukan frame hitam
+                    val frame = created.getFrameAtTime(1_000_000L) // ~1 detik, bukan frame hitam
                     if (frame == null || maxOf(frame.width, frame.height) <= 512) {
                         frame
                     } else {
@@ -424,7 +429,7 @@ private fun VideoPreview(preview: FilePreview, autoplay: Boolean) {
                 } catch (_: Exception) {
                     null
                 } finally {
-                    retriever.release()
+                    retriever?.release()
                 }
             }
         }
