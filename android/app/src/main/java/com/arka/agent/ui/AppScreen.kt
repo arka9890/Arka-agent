@@ -147,10 +147,10 @@ fun AppScreen(vm: MainViewModel) {
         ) {
             // Banner persisten kegagalan init/muat awal: snackbar sekali
             // tampil mudah terlewat, banner ini tetap terlihat sampai data
-            // termuat. Catatan keterbatasan: field polos dibaca saat
-            // komposisi — diisi selama init ViewModel sebelum frame pertama
-            // dalam praktiknya; perubahan sesudah itu tidak memicu
-            // recomposition dengan sendirinya.
+            // termuat. Mekanisme kemunculannya: notify() kegagalan memuat
+            // memicu recomposition (notice terkumpul di atas), dan saat
+            // recomposisi itulah field polos ini dibaca ulang — bukan
+            // perubahan field-nya sendiri yang memicu recomposition.
             ArkaApp.initError?.takeIf { it.isNotBlank() }?.let { initError ->
                 Text(
                     text = initError,

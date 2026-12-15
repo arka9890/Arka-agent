@@ -38,12 +38,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
@@ -936,8 +936,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         // buffer bersama: membuka sesi lain tidak lagi
                         // menampilkan perintah yang tidak dijalankan di sana.
                         // Leading newline memisahkan dari output sebelumnya
-                        // yang mungkin belum berakhir dengan newline.
-                        TerminalStore.append(sessionId, "\n\$ $command\n$output\n")
+                        // yang mungkin belum berakhir dengan newline. Event
+                        // tool yang tiba setelah sesi dihapus (dan buffer
+                        // terminalnya di-drop) tidak boleh menghidupkannya
+                        // kembali.
+                        if (!ChatEngine.isCleared(sessionId)) {
+                            TerminalStore.append(sessionId, "\n\$ $command\n$output\n")
+                        }
                         // Refresh daftar file tanpa mengubah folder yang sedang
                         // dibuka pengguna (dulu sesi latar bisa memindahkan
                         // tab File ke direktori lain).
@@ -1024,6 +1029,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         ChatEngine.begin(sessionId, job!!, background)
         job!!.start()
+        // publish() di dalam begin berjalan sebelum start (job LAZY state
+        // New terfilter dari _running); publikasikan ulang sesudah start
+        // supaya sesi ini langsung tercatat berjalan.
+        ChatEngine.publishRunning()
         return true
     }
 

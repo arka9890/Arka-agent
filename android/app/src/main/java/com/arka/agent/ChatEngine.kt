@@ -110,6 +110,15 @@ object ChatEngine {
     fun isCurrentJob(sessionId: String, job: Job): Boolean =
         synchronized(stateLock) { jobs[sessionId] === job }
 
+    /**
+     * True kalau sesi ini sudah dibersihkan lewat [clearSession] (tombstone
+     * terpasang). Dipakai pemanggil di luar ChatEngine untuk tidak
+     * menghidupkan kembali state sesi yang sudah dihapus (mis. append
+     * buffer terminal dari event tool yang terlambat).
+     */
+    fun isCleared(sessionId: String): Boolean =
+        synchronized(stateLock) { sessionId in tombstoned }
+
     /** True kalau jawaban sesi ini tidak sedang dilihat pengguna. */
     fun isHidden(sessionId: String): Boolean =
         synchronized(stateLock) { sessionId !in visible }
@@ -122,10 +131,12 @@ object ChatEngine {
      * dinyalakan (pengguna bisa mematikannya di Setelan → Agent).
      */
     fun begin(sessionId: String, job: Job, background: Boolean) {
-        // Job LAZY yang belum di-start() pun aktif di sini (belum
-        // complete/cancel) dan didaftarkan; job yang sudah selesai/cancel
-        // sebelum begin tidak didaftarkan.
-        if (!job.isActive) return
+        // Semantik state New: job LAZY yang belum di-start() berada di
+        // state New dengan isActive=false (konstruktor JobSupport
+        // active=false) TETAPI isCompleted=false, jadi gerbang ini
+        // mendaftarkannya. Job yang dibatalkan sebelum start berakhir
+        // CompletedExceptionally (isCompleted=true) dan ditolak di sini.
+        if (job.isCompleted) return
         synchronized(stateLock) {
             tombstoned.remove(sessionId)
             jobs[sessionId] = job
@@ -149,7 +160,12 @@ object ChatEngine {
         publish()
     }
 
-    /** Reset buffer untuk sesi (dipanggil setelah pesan assistant disimpan). */
+    /**
+     * Reset buffer untuk sesi (dipanggil setelah pesan assistant disimpan).
+     * Sengaja tidak digerbang tombstone: satu-satunya pemanggil adalah
+     * pintu masuk send() untuk sesi hidup, dan begin() mereset buffer ini
+     * lagi sesudahnya.
+     */
     fun clearBuffer(sessionId: String) {
         synchronized(stateLock) {
             buffers[sessionId] = StringBuilder()
@@ -329,4 +345,12 @@ object ChatEngine {
         // nilai, tapi Set hasil `filterValues` selalu objek baru.
         if (active != _running.value) _running.value = active
     }
+
+    /**
+     * Publikasikan ulang daftar sesi berjalan dari luar. Dipakai setelah
+     * job LAZY di-start(): publish() di dalam [begin] berjalan sebelum
+     * start — job state New terfilter keluar oleh `isActive` — jadi
+     * [_running] baru memuat sesi ini setelah panggilan ini.
+     */
+    fun publishRunning() = publish()
 }
