@@ -2126,6 +2126,11 @@ const POLL_MESSAGES_ERROR: &str = "Gagal mengambil pesan OpenCode dari server se
 const POLL_ACTIVE_ERROR: &str = "Server OpenCode tidak terjangkau";
 const POLL_NEVER_ACTIVE_ERROR: &str =
     "Prompt OpenCode terkirim, tetapi turn tidak pernah mulai di server.";
+/// Penjaga invarian (Minor-3 fix round 1): `Continue` seharusnya tidak
+/// pernah menjadi keputusan terminal loop. Bila suatu `break` masa depan
+/// keliru membawa `Continue` keluar loop, ia wajib gagal keras dengan
+/// pesan ini — tidak pernah jatuh ke `Ok` diam-diam.
+const POLL_INTERNAL_ERROR: &str = "Keputusan polling tidak terminal (bug internal).";
 
 /// Input murni satu keputusan poll. `polls_since_prompt` adalah jumlah
 /// poll `fetch_active` sukses yang tidak memuat sesi ini sebelum sesi
@@ -2221,6 +2226,24 @@ fn interrupt_session(oc_sid: &str) {
     );
 }
 
+/// Apakah snapshot ini memuat teks assistant BARU untuk turn ini
+/// (Minor-2 fix round 1)? Murni: `true` hanya bila ada pesan `assistant`
+/// berteks non-kosong (sesudah trim) yang id-nya tidak ada di baseline.
+/// Baseline adalah himpunan id pesan dari fetch sukses PERTAMA loop
+/// `run_chat` — fetch itu sendiri hanya mendefinisikan baseline dan tidak
+/// pernah menghasilkan `true` dari helper ini di pemanggilnya, sehingga
+/// teks assistant turn-turn sebelumnya pada sesi yang dipakai ulang tidak
+/// ikut terhitung. Konsekuensi yang disadari (arah aman, terdokumentasi):
+/// bila turn sangat cepat sehingga fetch pertama sudah memuat teks
+/// assistant barunya, teks itu masuk baseline, flag tetap `false`, dan
+/// bila fetch akhir kemudian gagal jalurnya menjadi `Err` terlihat —
+/// bukan `Ok` diam berdasarkan teks yang belum terbukti milik turn ini.
+fn turn_has_new_assistant_text(baseline_ids: &HashSet<String>, messages: &[OcMessage]) -> bool {
+    messages.iter().any(|m| {
+        m.kind == "assistant" && !m.text.trim().is_empty() && !baseline_ids.contains(&m.id)
+    })
+}
+
 /// Jalankan satu turn chat lewat server OpenCode dan teruskan snapshot pesan
 /// + kartu izin/form selagi berjalan. Dipanggil dari thread latar UI.
 pub fn run_chat(
@@ -2284,9 +2307,16 @@ pub fn run_chat(
     let mut messages_fails = 0usize;
     let mut saw_active = false;
     let mut polls_since_prompt = 0usize;
-    // Apakah snapshot yang sudah di-emit pernah memuat teks assistant?
-    // Menentukan nasib fetch akhir pada jalur Complete (lihat bawah).
-    let mut emitted_assistant_text = false;
+    // Baseline turn-scoped untuk deteksi teks assistant turn ini
+    // (Minor-2): id pesan pada fetch sukses pertama loop ini. Fetch
+    // pertama hanya mengisi baseline (bila fetch pertama gagal, baseline
+    // tetap `None`/kosong sampai sukses pertama); fetch berikutnya
+    // diperiksa terhadapnya lewat `turn_has_new_assistant_text`. Race
+    // turn-cepat (fetch pertama sudah memuat balasan baru) membuat flag
+    // tetap false — arah aman: fetch akhir yang gagal lalu `Err` terlihat
+    // (lihat akhir loop).
+    let mut turn_baseline_ids: Option<HashSet<String>> = None;
+    let mut emitted_turn_assistant_text = false;
     // Diisi pada setiap jalur `break` di bawah sebelum loop keluar.
     let terminal: PollDecision;
     loop {
@@ -2300,11 +2330,19 @@ pub fn run_chat(
         match fetch_messages(&oc_sid) {
             Ok(msgs) => {
                 messages_fails = 0;
-                if msgs
-                    .iter()
-                    .any(|m| m.kind == "assistant" && !m.text.trim().is_empty())
-                {
-                    emitted_assistant_text = true;
+                match &turn_baseline_ids {
+                    // Fetch sukses pertama turn ini: definisikan baseline
+                    // saja, jangan nilai teksnya (bisa milik turn lalu
+                    // pada sesi terpakai-ulang, atau race turn-cepat).
+                    None => {
+                        turn_baseline_ids =
+                            Some(msgs.iter().map(|m| m.id.clone()).collect());
+                    }
+                    Some(baseline) => {
+                        if turn_has_new_assistant_text(baseline, &msgs) {
+                            emitted_turn_assistant_text = true;
+                        }
+                    }
                 }
                 emit(ChatEvent::Messages(msgs));
             }
@@ -2408,16 +2446,18 @@ pub fn run_chat(
         PollDecision::Complete => {
             // Prinsip fetch akhir: hanya jalur Complete yang nasibnya
             // ditentukan fetch ini. Gagal + belum pernah ada snapshot
-            // teks assistant ter-emit → balasan mungkin hilang → `Err`.
-            // Gagal tapi teks assistant sudah pernah tampil → `Ok`
-            // (pengguna sudah menerima jawabannya). Sukses → emit + `Ok`.
+            // teks assistant BARU turn ini ter-emit (turn-scoped terhadap
+            // baseline fetch pertama, Minor-2) → balasan mungkin hilang
+            // → `Err`. Gagal tapi teks assistant baru turn ini sudah
+            // pernah tampil → `Ok` (pengguna sudah menerima jawabannya).
+            // Sukses → emit + `Ok`.
             match fetch_messages(&oc_sid) {
                 Ok(msgs) => {
                     emit(ChatEvent::Messages(msgs));
                     Ok(())
                 }
                 Err(e) => {
-                    if emitted_assistant_text {
+                    if emitted_turn_assistant_text {
                         Ok(())
                     } else {
                         Err(format!(
@@ -2429,7 +2469,10 @@ pub fn run_chat(
         }
         // Loop hanya keluar lewat keputusan terminal atau cancel di awal
         // iterasi (yang mengisi `Cancelled`); `Continue` tak tercapai.
-        PollDecision::Continue => Ok(()),
+        // Minor-3: lengan ini sengaja `Err`, bukan `Ok` — `break` masa
+        // depan yang keliru membawa `Continue` keluar loop harus gagal
+        // keras dan terlihat, tidak pernah bisa sukses diam-diam.
+        PollDecision::Continue => Err(POLL_INTERNAL_ERROR.to_string()),
     }
 }
 
@@ -2536,15 +2579,31 @@ pub fn test_chat(prompt: &str, workspace: &str) -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(1500));
     }
-    if let PollDecision::Err(message) = terminal {
-        // Turn tes mungkin masih berjalan di server: minta berhenti,
-        // lalu laporkan kegagalannya — jangan lanjut mengambil "balasan"
-        // yang bisa jadi sisa prompt tes sebelumnya.
-        interrupt_session(&oc_sid);
-        return Err(message);
+    match terminal {
+        PollDecision::Err(message) => {
+            // Turn tes mungkin masih berjalan di server: minta berhenti,
+            // lalu laporkan kegagalannya — jangan lanjut mengambil "balasan"
+            // yang bisa jadi sisa prompt tes sebelumnya.
+            interrupt_session(&oc_sid);
+            return Err(message);
+        }
+        // Minor-3 (cermin `run_chat`): `Continue` tak tercapai sebagai
+        // terminal — loop hanya `break` pada keputusan terminal. Lengan
+        // ini dan `Cancelled` (juga tak tercapai di jalur tes: input
+        // `cancelled` selalu false) sengaja `Err` internal, bukan jatuh
+        // ke fetch akhir/sukses: `break` masa depan yang keliru membawa
+        // keputusan non-terminal keluar loop harus gagal keras, tidak
+        // pernah sukses diam (apalagi dari balasan sisa turn tes lalu).
+        PollDecision::Continue | PollDecision::Cancelled => {
+            return Err(POLL_INTERNAL_ERROR.to_string());
+        }
+        PollDecision::Complete => {}
     }
-    // Complete (atau, tak tercapai, Continue): fetch akhir bersifat
-    // menentukan di jalur tes — kegagalannya sudah `?` menjadi `Err`.
+    // Complete: fetch akhir bersifat menentukan di jalur tes —
+    // kegagalannya sudah `?` menjadi `Err`. (Jalur tes tidak punya flag
+    // teks-assistant turn-scoped: tidak ada snapshot per-poll yang
+    // di-emit di sini, jadi tidak ada yang perlu dibandingkan —
+    // fetch akhir yang `?` sudah persis semantik yang benar.)
     let msgs = fetch_messages(&oc_sid)?;
     last_assistant_text(&msgs).ok_or_else(|| "Balasan OpenCode kosong".to_string())
 }
@@ -3211,21 +3270,21 @@ mod tests {
 
     #[test]
     fn tabel_keputusan_poll_kegagalan_fetch_beruntun_jadi_err() {
-        // C-I6: ambang 4 untuk fetch pesan (baru) dan fetch aktif (lama),
-        // independen; di bawah ambang tetap lanjut.
+        // C-I6: ambang literal 4 untuk fetch pesan (baru) dan fetch aktif
+        // (lama), independen; di bawah ambang tetap lanjut.
         let mut i = poll_inputs();
-        i.messages_fails = POLL_FETCH_FAIL_LIMIT - 1;
+        i.messages_fails = 3;
         assert_eq!(poll_decision(&i), PollDecision::Continue);
-        i.messages_fails = POLL_FETCH_FAIL_LIMIT;
+        i.messages_fails = 4;
         assert_eq!(
             poll_decision(&i),
             PollDecision::Err(POLL_MESSAGES_ERROR.to_string())
         );
 
         let mut i = poll_inputs();
-        i.active_fails = POLL_FETCH_FAIL_LIMIT - 1;
+        i.active_fails = 3;
         assert_eq!(poll_decision(&i), PollDecision::Continue);
-        i.active_fails = POLL_FETCH_FAIL_LIMIT;
+        i.active_fails = 4;
         assert_eq!(
             poll_decision(&i),
             PollDecision::Err(POLL_ACTIVE_ERROR.to_string())
@@ -3241,30 +3300,23 @@ mod tests {
         // grace habis → Err "tidak pernah mulai".
         let mut i = poll_inputs();
         i.saw_active = false;
-        i.idle_streak = IDLE_COMPLETE_STREAK;
-        i.polls_since_prompt = NEVER_ACTIVE_GRACE_POLLS - 1;
+        i.idle_streak = 2;
+        i.polls_since_prompt = 9;
         assert_eq!(poll_decision(&i), PollDecision::Continue);
-        i.polls_since_prompt = NEVER_ACTIVE_GRACE_POLLS;
+        i.polls_since_prompt = 10;
         assert_eq!(
             poll_decision(&i),
             PollDecision::Err(POLL_NEVER_ACTIVE_ERROR.to_string())
         );
-        // Ambang grace tetap dalam rentang wajar yang dijustifikasi di
-        // konstanta: jauh di atas 2 poll lama, jauh di bawah deadline.
-        assert!(
-            (8..=20).contains(&NEVER_ACTIVE_GRACE_POLLS),
-            "NEVER_ACTIVE_GRACE_POLLS={NEVER_ACTIVE_GRACE_POLLS}"
-        );
-        assert!(NEVER_ACTIVE_GRACE_POLLS > IDLE_COMPLETE_STREAK);
     }
 
     #[test]
     fn tabel_keputusan_poll_idle_sesudah_aktif_complete() {
         // Happy path selesai: pernah aktif lalu idle beruntun → Complete.
         let mut i = poll_inputs();
-        i.idle_streak = IDLE_COMPLETE_STREAK - 1;
+        i.idle_streak = 1;
         assert_eq!(poll_decision(&i), PollDecision::Continue);
-        i.idle_streak = IDLE_COMPLETE_STREAK;
+        i.idle_streak = 2;
         assert_eq!(poll_decision(&i), PollDecision::Complete);
         // Polls-since-prompt tak relevan lagi sesudah pernah aktif.
         i.polls_since_prompt = 999;
@@ -3291,6 +3343,99 @@ mod tests {
         i.saw_active = false;
         i.polls_since_prompt = 999;
         assert_eq!(poll_decision(&i), PollDecision::Continue);
+    }
+
+    #[test]
+    fn ambang_poll_terpin_literal() {
+        // Minor-1 fix round 1: konstanta ambang dipin ke nilai literal
+        // yang dijustifikasi di definisinya — perubahan ambang apa pun
+        // harus disengaja dan terlihat di sini, bukan bergeser diam-diam
+        // lewat konstruksi CONST-1 di tabel keputusan.
+        assert_eq!(POLL_FETCH_FAIL_LIMIT, 4);
+        assert_eq!(IDLE_COMPLETE_STREAK, 2);
+        assert_eq!(NEVER_ACTIVE_GRACE_POLLS, 10);
+    }
+
+    #[test]
+    fn tabel_keputusan_poll_presedensi_tambahan() {
+        // (a) Fetch gagal mencapai ambang mengalahkan kartu tertunda:
+        // pending TIDAK menyelamatkan turn dari kegagalan fetch.
+        let mut i = poll_inputs();
+        i.has_pending = true;
+        i.messages_fails = 4;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_MESSAGES_ERROR.to_string())
+        );
+        let mut i = poll_inputs();
+        i.has_pending = true;
+        i.active_fails = 4;
+        assert_eq!(
+            poll_decision(&i),
+            PollDecision::Err(POLL_ACTIVE_ERROR.to_string())
+        );
+        // (b) Kedua counter penuh: pesan error FETCH_PESAN yang menang
+        // (identitas pesan diasersikan, bukan sekadar "ada Err").
+        let mut i = poll_inputs();
+        i.messages_fails = 4;
+        i.active_fails = 4;
+        let d = poll_decision(&i);
+        assert_eq!(d, PollDecision::Err(POLL_MESSAGES_ERROR.to_string()));
+        assert_ne!(d, PollDecision::Err(POLL_ACTIVE_ERROR.to_string()));
+        // (c) Cancel + kartu tertunda: tetap `Cancelled` (diam), pending
+        // tidak mengubah nasib cancel.
+        let mut i = poll_inputs();
+        i.cancelled = true;
+        i.has_pending = true;
+        assert_eq!(poll_decision(&i), PollDecision::Cancelled);
+    }
+
+    #[test]
+    fn tabel_deteksi_teks_assistant_turn_baru() {
+        // Minor-2: deteksi turn-scoped murni terhadap baseline id dari
+        // fetch sukses pertama `run_chat`.
+        fn oc_msg(id: &str, kind: &str, text: &str, tools: &[&str]) -> OcMessage {
+            OcMessage {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                text: text.to_string(),
+                tools: tools.iter().map(|t| t.to_string()).collect(),
+            }
+        }
+        let baseline: HashSet<String> = ["m1".to_string(), "m2".to_string()]
+            .into_iter()
+            .collect();
+        // Hanya teks baseline (turn lalu di sesi terpakai-ulang): false.
+        assert!(!turn_has_new_assistant_text(
+            &baseline,
+            &[oc_msg("m1", "assistant", "jawaban turn lalu", &[])],
+        ));
+        // Id baru dengan teks assistant: true.
+        assert!(turn_has_new_assistant_text(
+            &baseline,
+            &[
+                oc_msg("m1", "assistant", "jawaban turn lalu", &[]),
+                oc_msg("m3", "assistant", "jawaban turn ini", &[]),
+            ],
+        ));
+        // Id baru tool-only (teks kosong/whitespace): false.
+        assert!(!turn_has_new_assistant_text(
+            &baseline,
+            &[
+                oc_msg("m1", "assistant", "jawaban turn lalu", &[]),
+                oc_msg("m3", "assistant", "   ", &["bash (completed)"]),
+            ],
+        ));
+        // Baseline kosong + teks assistant: true (sesi benar-benar baru).
+        assert!(turn_has_new_assistant_text(
+            &HashSet::new(),
+            &[oc_msg("m9", "assistant", "halo", &[])],
+        ));
+        // Id baru berjenis user dengan teks: false (bukan assistant).
+        assert!(!turn_has_new_assistant_text(
+            &baseline,
+            &[oc_msg("m3", "user", "pesan user baru", &[])],
+        ));
     }
 
     #[test]
