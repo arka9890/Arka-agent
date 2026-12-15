@@ -16,7 +16,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -58,6 +61,7 @@ fun OpenCodeMessageList(
     messages: List<OpenCodeChatItem>,
     modifier: Modifier = Modifier,
     onReplyClick: ((OpenCodeChatItem) -> Unit)? = null,
+    onCopy: ((String) -> Unit)? = null,
     busy: Boolean = false,
     sessionKey: String? = null,
 ) {
@@ -124,6 +128,7 @@ fun OpenCodeMessageList(
             OpenCodeBubble(
                 item,
                 onReply = if (onReplyClick != null) ({ onReplyClick(item) }) else null,
+                onCopy = onCopy,
             )
         }
         if (showThinking) {
@@ -218,8 +223,19 @@ fun OpenCodeFormCard(
     }
 }
 
+/**
+ * Teks yang disalin tombol Salin bubble OpenCode: isi pesan; pesan yang
+ * hanya berisi langkah tool menyalin ringkasan tool-nya.
+ */
+fun openCodeCopyText(item: OpenCodeChatItem): String =
+    item.text.ifBlank { item.tools.joinToString("\n") }
+
 @Composable
-fun OpenCodeBubble(item: OpenCodeChatItem, onReply: (() -> Unit)? = null) {
+fun OpenCodeBubble(
+    item: OpenCodeChatItem,
+    onReply: (() -> Unit)? = null,
+    onCopy: ((String) -> Unit)? = null,
+) {
     val isUser = item.kind == "user"
     Box(
         modifier = Modifier.fillMaxWidth(),
@@ -244,13 +260,37 @@ fun OpenCodeBubble(item: OpenCodeChatItem, onReply: (() -> Unit)? = null) {
                     color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
                 )
             }
-            if (onReply != null) {
-                TextButton(onClick = onReply) {
-                    Text(
-                        "↩ " + tr("Balas", "Reply", "返信"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
-                    )
+            // Aksi pesan: Balas + Salin, sejajar bubble Arka/desktop. Label
+            // teks ("Salin"), bukan ikon kecil saja — target klik ikon
+            // mungil mudah terlewat. Bubble lama hanya punya Balas.
+            val copyText = openCodeCopyText(item)
+            if (onReply != null || (onCopy != null && copyText.isNotBlank())) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    if (onReply != null) {
+                        TextButton(onClick = onReply) {
+                            Text(
+                                "↩ " + tr("Balas", "Reply", "返信"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                            )
+                        }
+                    }
+                    if (onCopy != null && copyText.isNotBlank()) {
+                        TextButton(onClick = { onCopy(copyText) }) {
+                            Icon(
+                                Icons.Outlined.ContentCopy,
+                                tr("Salin pesan", "Copy message", "メッセージをコピー"),
+                                modifier = Modifier.size(14.dp),
+                                tint = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                            )
+                            Spacer(Modifier.width(Space.xs))
+                            Text(
+                                tr("Salin", "Copy", "コピー"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                            )
+                        }
+                    }
                 }
             }
         }

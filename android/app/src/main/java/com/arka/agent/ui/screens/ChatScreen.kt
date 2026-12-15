@@ -370,6 +370,7 @@ fun ChatScreen(vm: MainViewModel) {
                     if (viaOpenCode) {
                         OpenCodeMessageList(
                             messages = ocMessages,
+                            onCopy = onCopy,
                             modifier = Modifier.fillMaxSize(),
                             // "Berpikir…" hanya untuk turn sesi ini (fix
                             // round 1 / Minor-9): _ocBusy global bisa
