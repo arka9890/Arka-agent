@@ -407,6 +407,12 @@ impl ArkaGui {
         for m in self.state.chat.engine.drain() {
             self.handle(m, ctx);
         }
+        // Hasil POST balasan izin/form OpenCode: dikeringkan di hook
+        // pusat ini setiap frame di semua tab (bukan di layar Provider
+        // seperti poll_provider_job) supaya kartu langsung hilang saat
+        // server menerima — atau tetap tampil dengan notice bila gagal —
+        // di tab mana pun pengguna berada.
+        self.state.poll_oc_replies();
         self.state.poll_compact();
         self.state.poll_oc(ctx);
     }

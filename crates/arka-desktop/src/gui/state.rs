@@ -249,6 +249,30 @@ pub struct OcFormCard {
     pub selections: HashMap<String, Vec<String>>,
 }
 
+/// Jenis kartu OpenCode yang balasannya sedang dikirim lewat HTTP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OcReplyKind {
+    Permission,
+    Form,
+}
+
+/// Hasil satu pengiriman jawaban OpenCode dari thread latar ke UI.
+///
+/// `session` adalah sesi Arka pemilik kartu (bukan sesi server OpenCode),
+/// `id` adalah id izin/form — pasangan keduanya kunci di
+/// [`ChatState::oc_reply_inflight`] dan kunci pencocokan kartu saat hasil
+/// diterapkan. `choice` hanya bermakna untuk izin (0 = tolak, 1 = sekali,
+/// 2 = sesi), untuk memilih teks sukses yang dulu dikirim optimistis saat
+/// klik; form tidak pernah memberi notice sukses.
+#[derive(Clone, Debug)]
+pub struct OcReplyOutcome {
+    pub session: String,
+    pub id: String,
+    pub kind: OcReplyKind,
+    pub choice: i32,
+    pub result: Result<(), String>,
+}
+
 impl QuestionCard {
     /// Judul sesi asal kartu, kalau masih ada di daftar sesi.
     pub fn session_title<'a>(&self, sessions: &'a [SessionRow]) -> Option<&'a str> {
@@ -393,6 +417,20 @@ pub struct ChatState {
     pub oc_loaded_for: Option<String>,
     /// Kartu form OpenCode yang menunggu jawaban, urut kedatangan.
     pub oc_forms: Vec<OcFormCard>,
+    /// Balasan OpenCode (izin/form) yang POST-nya sedang berjalan, sebagai
+    /// pasangan `(sesi Arka, id izin/form)`. Selama kartu ada di sini
+    /// tombolnya nonaktif dan klik duplikat ditolak
+    /// ([`AppState::oc_reply_begin`]); kartu hanya dihapus saat hasilnya
+    /// diterapkan ([`AppState::apply_oc_reply_result`]) — tidak pernah
+    /// saat klik, supaya kegagalan POST tidak membuang kartu yang masih
+    /// menunggu jawaban di server.
+    pub oc_reply_inflight: HashSet<(String, String)>,
+    /// Saluran hasil POST balasan OpenCode dari thread latar ke frame UI.
+    /// Pemiliknya di sini (dibuat di `Default`); pengirim di-clone per
+    /// spawn. Dikeringkan tiap frame di semua tab oleh
+    /// [`AppState::poll_oc_replies`].
+    pub oc_reply_tx: std::sync::mpsc::Sender<OcReplyOutcome>,
+    pub oc_reply_rx: std::sync::mpsc::Receiver<OcReplyOutcome>,
     /// Sesi yang sudah dihapus (`purge_session_runtime`): turn-nya bisa
     /// masih mengirim kejadian susulan (Delta/Tool/Finished/dll.) yang
     /// harus dibuang di `handle()` supaya tidak menghidupkan lagi state
@@ -408,6 +446,7 @@ pub struct ChatState {
 
 impl Default for ChatState {
     fn default() -> Self {
+        let (oc_reply_tx, oc_reply_rx) = std::sync::mpsc::channel();
         Self {
             messages: Vec::new(),
             streaming: String::new(),
@@ -440,6 +479,9 @@ impl Default for ChatState {
             oc_messages: Vec::new(),
             oc_loaded_for: None,
             oc_forms: Vec::new(),
+            oc_reply_inflight: HashSet::new(),
+            oc_reply_tx,
+            oc_reply_rx,
             dead_sessions: HashSet::new(),
         }
     }
@@ -2120,6 +2162,13 @@ impl AppState {
         self.chat.approvals.retain(|c| c.root_session() != id);
         self.chat.questions.retain(|c| c.root_session() != id);
         self.chat.oc_forms.retain(|c| c.session != id);
+        // Entri balasan OpenCode yang sedang terbang milik sesi ini ikut
+        // dibuang: hasil POST-nya yang susulan nanti hanya menemukan
+        // tombstone di apply_oc_reply_result dan tidak menghidupkan apa
+        // pun. Kunci adalah sesi akar, jadi sub-agent ikut ter-cover.
+        self.chat
+            .oc_reply_inflight
+            .retain(|(s, _)| root_session_id(s) != id);
         // 5. Badge belum-dibaca sesi ini.
         self.chat.unread.remove(id);
         // 6. Pandangan OpenCode lokal hanya dibuang bila menunjuk sesi ini.
@@ -2139,6 +2188,124 @@ impl AppState {
             self.chat.messages.clear();
             self.chat.streaming.clear();
             self.chat.activity.clear();
+        }
+    }
+
+    /// Daftarkan satu balasan OpenCode sebagai sedang terbang. Mengembalikan
+    /// `false` bila `(session, id)` sudah terdaftar — klik duplikat selama
+    /// POST pertama masih berjalan ditolak senyap (tombol kartu juga
+    /// dimatikan selama itu), supaya server tidak menerima jawaban ganda
+    /// dan hasil pertama tidak tertimpa hasil kedua.
+    pub fn oc_reply_begin(&mut self, session: &str, id: &str) -> bool {
+        self.chat
+            .oc_reply_inflight
+            .insert((session.to_string(), id.to_string()))
+    }
+
+    pub fn oc_reply_in_flight(&self, session: &str, id: &str) -> bool {
+        self.chat
+            .oc_reply_inflight
+            .contains(&(session.to_string(), id.to_string()))
+    }
+
+    /// Terapkan hasil POST balasan OpenCode dari thread latar.
+    ///
+    /// Kartu SENGAJA tidak dihapus saat klik — hanya di sini:
+    /// - `Ok` → kartu dicocokkan dengan `(session, id)` dihapus; notice
+    ///   sukses izin baru muncul sekarang (dulu optimistis saat klik,
+    ///   jadi kegagalan tidak terlihat). Form tetap tanpa notice sukses,
+    ///   sama seperti sebelumnya.
+    /// - `Err` → kartu dibiarkan persis apa adanya (ketikan/pilihan
+    ///   utuh), entri in-flight dibersihkan supaya bisa dicoba lagi, dan
+    ///   kesalahan diberitahukan dengan jelas.
+    /// - Sesi mati (tombstone) → hanya entri in-flight dibersihkan; tanpa
+    ///   notice dan tanpa menghidupkan lagi kartu sesi yang sudah dihapus
+    ///   (kartunya sudah dibuang `purge_session_runtime`).
+    ///
+    /// Interaksi dedup `run_chat` (`last_perm`/`last_form` di ocengine):
+    /// kartu yang dipertahankan saat gagal tetap tampil, jadi dedup yang
+    /// menekan emisi ulang id yang sama tidak berbahaya — pengguna masih
+    /// punya kartu untuk mencoba lagi. Balasan yang berhasil membersihkan
+    /// pending di server, sehingga poll `None` berikutnya me-reset dedup
+    /// seperti sebelumnya.
+    ///
+    /// Notice sukses/gagal hanya muncul bila kartu yang cocok memang
+    /// masih tampil: `Finished` bisa saja lebih dulu membuang kartu turn
+    /// yang sudah berakhir selagi POST masih terbang, dan hasil susulan
+    /// itu tidak perlu memberi tahu apa pun.
+    pub fn apply_oc_reply_result(&mut self, outcome: OcReplyOutcome) {
+        self.chat
+            .oc_reply_inflight
+            .remove(&(outcome.session.clone(), outcome.id.clone()));
+        if self.chat.is_dead_session(&outcome.session) {
+            return;
+        }
+        match outcome.result {
+            Ok(()) => match outcome.kind {
+                OcReplyKind::Permission => {
+                    let before = self.chat.approvals.len();
+                    self.chat.approvals.retain(|c| {
+                        !(c.local && c.session == outcome.session && c.id == outcome.id)
+                    });
+                    if self.chat.approvals.len() != before {
+                        self.notify(match outcome.choice {
+                            2 => self.tr(
+                                "Diizinkan selalu di OpenCode.",
+                                "Always allowed in OpenCode.",
+                                "OpenCode で常に許可しました。",
+                            ),
+                            1 => self.tr(
+                                "Diizinkan sekali.",
+                                "Allowed once.",
+                                "1 回だけ許可しました。",
+                            ),
+                            _ => self.tr("Ditolak.", "Rejected.", "拒否しました。"),
+                        });
+                    }
+                }
+                OcReplyKind::Form => {
+                    self.chat
+                        .oc_forms
+                        .retain(|c| !(c.session == outcome.session && c.form.id == outcome.id));
+                }
+            },
+            Err(e) => {
+                let still_shown = match outcome.kind {
+                    OcReplyKind::Permission => self.chat.approvals.iter().any(|c| {
+                        c.local && c.session == outcome.session && c.id == outcome.id
+                    }),
+                    OcReplyKind::Form => self.chat.oc_forms.iter().any(|c| {
+                        c.session == outcome.session && c.form.id == outcome.id
+                    }),
+                };
+                if still_shown {
+                    let msg = self.tr(
+                        &format!(
+                            "Gagal mengirim jawaban OpenCode ({e}). Kartu tetap terbuka — coba lagi."
+                        ),
+                        &format!(
+                            "Failed to send the OpenCode reply ({e}). The card stays open — try again."
+                        ),
+                        &format!(
+                            "OpenCode の回答を送信できませんでした ({e})。カードは開いたままです — もう一度お試しください。"
+                        ),
+                    );
+                    self.notify(msg);
+                }
+            }
+        }
+    }
+
+    /// Keringkan hasil POST balasan OpenCode yang sudah tiba.
+    ///
+    /// Dipanggil dari `poll_engine` di `gui/mod.rs` setiap frame, di
+    /// SEMUA tab — hasil balasan tidak boleh menunggu pengguna membuka
+    /// tab tertentu (beda dengan `poll_provider_job` yang hanya hidup di
+    /// tab Provider).
+    pub fn poll_oc_replies(&mut self) {
+        let outcomes: Vec<OcReplyOutcome> = self.chat.oc_reply_rx.try_iter().collect();
+        for outcome in outcomes {
+            self.apply_oc_reply_result(outcome);
         }
     }
 
@@ -4008,5 +4175,221 @@ mod tests {
         assert!(!s.chat.is_dead_session("ab"));
         assert!(!s.chat.is_dead_session("ab:sub1"));
         assert_eq!(s.active_session.as_deref(), Some("ab"));
+    }
+
+    // ── Balasan izin/form OpenCode (T7) ──────────────────────────────
+    //
+    // Seam jujur: thread POST HTTP sungguhan tidak dijalankan di sini.
+    // Uji mengemudikan begin + apply_oc_reply_result/poll_oc_replies
+    // (pembagian keputusan yang sama dengan yang dipakai window/dialog),
+    // persis pola uji state/dialogs yang sudah ada.
+
+    fn kartu_approval_lokal(session: &str, id: &str) -> ApprovalCard {
+        let mut c = kartu_approval(session, id);
+        c.local = true;
+        c.oc_session = format!("oc-{session}");
+        c
+    }
+
+    fn hasil_reply(
+        session: &str,
+        id: &str,
+        kind: OcReplyKind,
+        choice: i32,
+        result: Result<(), String>,
+    ) -> OcReplyOutcome {
+        OcReplyOutcome {
+            session: session.to_string(),
+            id: id.to_string(),
+            kind,
+            choice,
+            result,
+        }
+    }
+
+    /// Ok izin: kartu baru hilang KETIKA hasil diterapkan, dan notice
+    /// sukses muncul hanya pada titik itu (tidak optimistis saat klik).
+    #[test]
+    fn reply_izin_ok_menghapus_kartu_dan_memberi_notice_saat_berhasil() {
+        let mut s = state_untuk_provider();
+        s.chat.approvals = vec![kartu_approval_lokal("sesi-a", "perm-1")];
+        assert!(s.oc_reply_begin("sesi-a", "perm-1"));
+        // Begin saja tidak memberi notice apa pun.
+        assert_eq!(s.notice, None);
+        assert_eq!(s.chat.approvals.len(), 1);
+
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "perm-1",
+            OcReplyKind::Permission,
+            2,
+            Ok(()),
+        ));
+
+        assert!(s.chat.approvals.is_empty(), "kartu lokal harus hilang saat Ok");
+        assert!(!s.oc_reply_in_flight("sesi-a", "perm-1"));
+        let notice = s.notice.clone().expect("sukses izin harus memberitahu");
+        assert!(notice.contains("selalu"), "{notice}");
+    }
+
+    /// Ok form: kartu hilang, in-flight bersih, tanpa notice (seperti
+    /// perilaku lama di jalur form).
+    #[test]
+    fn reply_form_ok_menghapus_kartu_tanpa_notice() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![kartu_form("sesi-a", "form-1", "ketikan")];
+        assert!(s.oc_reply_begin("sesi-a", "form-1"));
+
+        s.apply_oc_reply_result(hasil_reply("sesi-a", "form-1", OcReplyKind::Form, 0, Ok(())));
+
+        assert!(s.chat.oc_forms.is_empty());
+        assert!(!s.oc_reply_in_flight("sesi-a", "form-1"));
+        assert_eq!(s.notice, None);
+    }
+
+    /// Drain saluran: hasil yang dikirim tx clone diterapkan
+    /// poll_oc_replies — jalur yang sama dengan probe tiap frame mod.rs.
+    #[test]
+    fn poll_oc_replies_menerapkan_hasil_dari_saluran() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![kartu_form("sesi-a", "form-1", "")];
+        assert!(s.oc_reply_begin("sesi-a", "form-1"));
+        let tx = s.chat.oc_reply_tx.clone();
+        tx.send(hasil_reply("sesi-a", "form-1", OcReplyKind::Form, 0, Ok(())))
+            .unwrap();
+
+        s.poll_oc_replies();
+
+        assert!(s.chat.oc_forms.is_empty());
+        assert!(!s.oc_reply_in_flight("sesi-a", "form-1"));
+    }
+
+    /// Err izin: kartu TETAP (bisa dicoba lagi), begin kedua selama
+    /// in-flight ditolak, kesalahan diberitahukan, lalu begin retry
+    /// berhasil dan Ok akhirnya menghapus kartu.
+    #[test]
+    fn reply_izin_gagal_kartu_tetap_dan_bisa_retry() {
+        let mut s = state_untuk_provider();
+        s.chat.approvals = vec![kartu_approval_lokal("sesi-a", "perm-1")];
+        assert!(s.oc_reply_begin("sesi-a", "perm-1"));
+        assert!(!s.oc_reply_begin("sesi-a", "perm-1"), "duplikat selama in-flight ditolak");
+
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "perm-1",
+            OcReplyKind::Permission,
+            1,
+            Err("server sibuk 503".to_string()),
+        ));
+
+        assert_eq!(s.chat.approvals.len(), 1, "kartu izin harus tetap saat POST gagal");
+        assert_eq!(s.chat.approvals[0].id, "perm-1");
+        assert!(!s.oc_reply_in_flight("sesi-a", "perm-1"), "in-flight harus dibersihkan");
+        let notice = s.notice.clone().expect("gagal harus memberitahu");
+        assert!(notice.contains("server sibuk 503"), "{notice}");
+
+        assert!(s.oc_reply_begin("sesi-a", "perm-1"), "retry setelah gagal harus boleh");
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "perm-1",
+            OcReplyKind::Permission,
+            1,
+            Ok(()),
+        ));
+        assert!(s.chat.approvals.is_empty());
+    }
+
+    /// Err form: kartu beserta ketikan yang sudah diketik utuh, notice
+    /// kesalahan muncul, in-flight bersih untuk retry.
+    #[test]
+    fn reply_form_gagal_kartu_dan_ketikan_intact() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![kartu_form("sesi-a", "form-1", "jawaban diketik")];
+        assert!(s.oc_reply_begin("sesi-a", "form-1"));
+
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "form-1",
+            OcReplyKind::Form,
+            0,
+            Err("koneksi putus".to_string()),
+        ));
+
+        assert_eq!(s.chat.oc_forms.len(), 1, "kartu form harus tetap saat POST gagal");
+        assert_eq!(
+            s.chat.oc_forms[0].texts.get("field-1").map(String::as_str),
+            Some("jawaban diketik"),
+            "ketikan tidak boleh hilang saat gagal"
+        );
+        assert!(!s.oc_reply_in_flight("sesi-a", "form-1"));
+        assert!(
+            s.notice.as_deref().is_some_and(|n| n.contains("koneksi putus")),
+            "gagal harus terlihat: {:?}",
+            s.notice
+        );
+        assert!(s.oc_reply_begin("sesi-a", "form-1"), "retry form harus boleh");
+    }
+
+    /// Hasil untuk sesi tombstone: hanya in-flight dibersihkan — tanpa
+    /// notice, tanpa menyentuh/menghidupkan kartu. (Di produksi kartu
+    /// sesi mati sudah dibuang purge; di sini tombstone dipasang
+    /// langsung agar cabang apply-nya terisolasi.)
+    #[test]
+    fn hasil_reply_sesi_mati_tanpa_notice_atau_efek_kartu() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![kartu_form("hapus", "form-1", "x")];
+        assert!(s.oc_reply_begin("hapus", "form-1"));
+        s.chat.dead_sessions.insert("hapus".to_string());
+
+        s.apply_oc_reply_result(hasil_reply(
+            "hapus",
+            "form-1",
+            OcReplyKind::Form,
+            0,
+            Err("terlambat".to_string()),
+        ));
+
+        assert!(!s.oc_reply_in_flight("hapus", "form-1"));
+        assert_eq!(s.notice, None, "sesi mati tidak boleh memberi notice");
+        assert_eq!(s.chat.oc_forms.len(), 1, "apply tidak menyentuh kartu sesi mati");
+    }
+
+    /// Urutan produksi tombstone: begin → purge (kartu + in-flight
+    /// sesi itu dibuang) → hasil susulan tiba → tidak ada notice dan
+    /// tidak ada kartu yang hidup lagi.
+    #[test]
+    fn hasil_reply_setelah_purge_tidak_menghidupkan_kartu() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![kartu_form("hapus", "form-1", "x")];
+        assert!(s.oc_reply_begin("hapus", "form-1"));
+
+        s.purge_session_runtime("hapus");
+        s.apply_oc_reply_result(hasil_reply(
+            "hapus",
+            "form-1",
+            OcReplyKind::Form,
+            0,
+            Ok(()),
+        ));
+
+        assert!(s.chat.oc_forms.is_empty());
+        assert!(!s.oc_reply_in_flight("hapus", "form-1"));
+        assert_eq!(s.notice, None);
+    }
+
+    /// Purge hanya membersihkan entri in-flight sesi yang dihapus;
+    /// sesi lain yang balasan-nya juga sedang terbang tetap terdaftar.
+    #[test]
+    fn purge_membersihkan_inflight_reply_sesinya_saja() {
+        let mut s = state_untuk_provider();
+        assert!(s.oc_reply_begin("hapus", "form-1"));
+        assert!(s.oc_reply_begin("tetap", "form-2"));
+        assert!(s.oc_reply_begin("tetap", "perm-9"));
+
+        s.purge_session_runtime("hapus");
+
+        assert!(!s.oc_reply_in_flight("hapus", "form-1"));
+        assert!(s.oc_reply_in_flight("tetap", "form-2"));
+        assert!(s.oc_reply_in_flight("tetap", "perm-9"));
     }
 }

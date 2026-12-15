@@ -10,42 +10,114 @@
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::state::{AppState, ApprovalCard, QuestionCard};
+use std::collections::HashMap;
+
+use super::state::{AppState, ApprovalCard, OcReplyKind, OcReplyOutcome, QuestionCard};
 use super::theme::{self, fs, ClayColors};
 use super::widgets;
 use arka_core::ui;
+
+/// Daftarkan balasan OpenCode `(session, id)` sebagai sedang terbang.
+/// Dipakai jalur jawab DAN jalur lewati form — keduanya keputusan klik
+/// yang sama: satu POST per kartu, klik duplikat selama POST berjalan
+/// ditolak ([`AppState::oc_reply_begin`]).
+fn begin_oc_reply(state: &mut AppState, session: &str, id: &str) -> bool {
+    state.oc_reply_begin(session, id)
+}
+
+/// Kirim jawaban izin OpenCode di thread latar; hasilnya kembali lewat
+/// saluran `ChatState` dan diterapkan `apply_oc_reply_result` (kartu
+/// hanya dihapus di sana, saat POST berhasil). Panic di thread POST
+/// diubah menjadi `Err` supaya kartu tidak terjebak nonaktif selamanya
+/// tanpa hasil.
+fn spawn_oc_permission_reply(
+    state: &AppState,
+    session: String,
+    oc_session: String,
+    perm_id: String,
+    reply: &'static str,
+    choice: i32,
+) {
+    let tx = state.chat.oc_reply_tx.clone();
+    std::thread::spawn(move || {
+        let outcome_id = perm_id.clone();
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            crate::ocengine::reply_permission(&oc_session, &perm_id, reply)
+        })) {
+            Ok(r) => r,
+            Err(_) => Err("thread jawaban izin OpenCode berhenti".to_string()),
+        };
+        let _ = tx.send(OcReplyOutcome {
+            session,
+            id: outcome_id,
+            kind: OcReplyKind::Permission,
+            choice,
+            result,
+        });
+    });
+}
+
+/// Kirim jawaban form OpenCode di thread latar; sama seperti izin,
+/// hasilnya diterapkan `apply_oc_reply_result` — kartu (beserta
+/// ketikannya) tetap tampil sampai POST berhasil.
+fn spawn_oc_form_reply(
+    state: &AppState,
+    session: String,
+    oc_session: String,
+    form_id: String,
+    answer: serde_json::Value,
+) {
+    let tx = state.chat.oc_reply_tx.clone();
+    std::thread::spawn(move || {
+        let outcome_id = form_id.clone();
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            crate::ocengine::reply_form(&oc_session, &form_id, &answer)
+        })) {
+            Ok(r) => r,
+            Err(_) => Err("thread jawaban form OpenCode berhenti".to_string()),
+        };
+        let _ = tx.send(OcReplyOutcome {
+            session,
+            id: outcome_id,
+            kind: OcReplyKind::Form,
+            choice: 0,
+            result,
+        });
+    });
+}
 
 pub fn apply_approval_choice(state: &mut AppState, choice: i32) {
     if state.chat.approvals.is_empty() {
         return;
     }
-    let card = state.chat.approvals.remove(0);
-    if card.local {
+    if state.chat.approvals[0].local {
         // Kartu dari engine OpenCode: jawab lewat HTTP di thread latar
-        // supaya UI tidak membeku menunggu server.
+        // supaya UI tidak membeku menunggu server. Kartu TIDAK dihapus
+        // sekarang — ia tetap tampil (tombol nonaktif) sampai hasil POST
+        // diterapkan apply_oc_reply_result. Kalau POST gagal, kartu
+        // masih ada untuk dicoba lagi; dedup `last_perm` di run_chat
+        // yang menekan emisi ulang id yang sama jadi tidak berbahaya
+        // karena kartu yang sama memang masih tampil.
+        let card = state.chat.approvals[0].clone();
+        if !begin_oc_reply(state, &card.session, &card.id) {
+            return;
+        }
         let reply = match choice {
             2 => "always",
             1 => "once",
             _ => "reject",
         };
-        let oc_session = card.oc_session.clone();
-        let perm_id = card.id.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = crate::ocengine::reply_permission(&oc_session, &perm_id, reply) {
-                eprintln!("gagal menjawab izin OpenCode: {e}");
-            }
-        });
-        state.notify(match choice {
-            2 => state.tr(
-                "Diizinkan selalu di OpenCode.",
-                "Always allowed in OpenCode.",
-                "OpenCode で常に許可しました。",
-            ),
-            1 => state.tr("Diizinkan sekali.", "Allowed once.", "1 回だけ許可しました。"),
-            _ => state.tr("Ditolak.", "Rejected.", "拒否しました。"),
-        });
+        spawn_oc_permission_reply(
+            state,
+            card.session.clone(),
+            card.oc_session.clone(),
+            card.id.clone(),
+            reply,
+            choice,
+        );
         return;
     }
+    let card = state.chat.approvals.remove(0);
     ui::resolve_approval_choice(&card.id, choice);
     state.notify(match choice {
         2 => state.tr(
@@ -117,6 +189,10 @@ fn approval_window(
         });
     let other_session = !card.session.trim().is_empty()
         && state.active_session.as_deref() != Some(card.root_session());
+    // POST jawaban kartu ini sedang berjalan: tombol dimatikan supaya
+    // tidak ada jawaban ganda; kartu sendiri tetap tampil sampai hasil
+    // POST diterapkan (berhasil → hilang, gagal → bisa dicoba lagi).
+    let inflight = card.local && state.oc_reply_in_flight(&card.session, &card.id);
 
     let mut answer: Option<i32> = None;
     egui::Window::new(state.tr("Izin diperlukan", "Permission needed", "許可が必要です"))
@@ -169,7 +245,7 @@ fn approval_window(
                 } else {
                     state.tr("Setujui", "Approve", "承認")
                 };
-                if widgets::clay_button(ui, colors, &once, true).clicked() {
+                if widgets::clay_button(ui, colors, &once, !inflight).clicked() {
                     answer = Some(1);
                 }
                 if card.allow_session
@@ -177,13 +253,13 @@ fn approval_window(
                         ui,
                         colors,
                         &state.tr("Izinkan sesi ini", "Allow for session", "このセッションで許可"),
-                        true,
+                        !inflight,
                     )
                     .clicked()
                 {
                     answer = Some(2);
                 }
-                if widgets::clay_button(ui, colors, &state.tr("Tolak", "Reject", "拒否"), true)
+                if widgets::clay_button(ui, colors, &state.tr("Tolak", "Reject", "拒否"), !inflight)
                     .clicked()
                 {
                     answer = Some(0);
@@ -311,6 +387,32 @@ fn oc_form_value(raw: &str, ftype: &str) -> serde_json::Value {
     }
 }
 
+/// Jawaban kosong untuk "Lewati": objek `{}` biasa, dikirim lewat jalur
+/// balasan yang sama seperti jawaban sungguhan (in-flight + POST +
+/// hapus-hanya-saat-berhasil). Tidak pernah sekadar menyembunyikan kartu
+/// secara lokal — turn server akan menggantung menunggu jawaban.
+fn oc_form_skip_answer() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
+/// Ada field wajib (`OcField.required` — konsepnya memang ada di struct
+/// dan diisi dari respons server) yang belum dijawab? Field pilihan
+/// belum dijawab bila tidak ada pilihan terpilih; field teks bila
+/// kosong/whitespace saja. Selama true, tombol "Jawab" dimatikan.
+fn oc_form_required_missing(
+    fields: &[crate::ocengine::OcField],
+    texts: &HashMap<String, String>,
+    selections: &HashMap<String, Vec<String>>,
+) -> bool {
+    fields.iter().filter(|f| f.required).any(|f| {
+        if !f.options.is_empty() {
+            selections.get(&f.key).map_or(true, |v| v.is_empty())
+        } else {
+            texts.get(&f.key).map_or(true, |t| t.trim().is_empty())
+        }
+    })
+}
+
 /// Jendela form pertanyaan OpenCode (question tool v2). Field pilihan bisa
 /// tunggal/multi; field tanpa pilihan adalah kotak teks. Tombol "Jawab"
 /// mengirim objek jawaban ke server di thread latar.
@@ -337,6 +439,10 @@ fn oc_form_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
     let mut texts = card.texts.clone();
     let mut selections = card.selections.clone();
     let mut answer = false;
+    let mut skip = false;
+    // POST balasan kartu ini sedang berjalan: kedua tombol dimatikan,
+    // kartu tetap tampil sampai hasilnya diterapkan.
+    let inflight = state.oc_reply_in_flight(&card.session, &card.form.id);
 
     egui::Window::new(state.tr("Pertanyaan OpenCode", "OpenCode question", "OpenCode の質問"))
         .collapsible(false)
@@ -422,19 +528,49 @@ fn oc_form_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
                 });
 
             ui.add_space(theme::SP_MD);
-            if widgets::clay_button(
-                ui,
-                colors,
-                &state.tr("Jawab", "Answer", "回答"),
-                true,
-            )
-            .clicked()
-            {
-                answer = true;
-            }
+            // Field wajib yang belum dijawab mematikan "Jawab" (konsep
+            // `required` ada di OcField). Tanpa field wajib, "Jawab"
+            // tetap aktif walau semua kosong — himpunan jawaban kosong
+            // bisa sah, dan bila server menolaknya jalur gagal akan
+            // mempertahankan kartu ini.
+            let required_missing =
+                oc_form_required_missing(&card.form.fields, &texts, &selections);
+            ui.horizontal(|ui| {
+                if widgets::clay_button(
+                    ui,
+                    colors,
+                    &state.tr("Jawab", "Answer", "回答"),
+                    !inflight && !required_missing,
+                )
+                .clicked()
+                {
+                    answer = true;
+                }
+                // "Lewati" meniru label/pattern tombol Lewati kartu
+                // pertanyaan core (dismiss_question). Semantiknya BEDA:
+                // di sini Lewati mengirim {} lewat jalur POST yang sama
+                // (lihat oc_form_skip_answer) — bukan tutup lokal.
+                if ui
+                    .add_enabled(
+                        !inflight,
+                        egui::Button::new(
+                            RichText::new(state.tr("Lewati", "Skip", "スキップ"))
+                                .size(fs(ui, 12.5))
+                                .color(colors.muted),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    skip = true;
+                }
+            });
         });
 
-    if answer {
+    // Bangun jawaban (atau {} untuk Lewati) dari salinan lokal frame ini.
+    let answer_value = if skip {
+        Some(oc_form_skip_answer())
+    } else if answer {
         let mut obj = serde_json::Map::new();
         for field in &card.form.fields {
             if !field.options.is_empty() {
@@ -472,33 +608,47 @@ fn oc_form_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
                 }
             }
         }
-        let answer_value = serde_json::Value::Object(obj);
-        let form = card.form.clone();
-        // Kartu ditutup sekarang; pengiriman berjalan di latar. Kalau gagal,
-        // form masih menunggu di server dan muncul lagi saat sesi dimuat ulang.
-        if state
-            .chat
-            .oc_forms
-            .first()
-            .is_some_and(|c| c.form.id == form.id)
-        {
-            state.chat.oc_forms.remove(0);
-        }
-        std::thread::spawn(move || {
-            if let Err(e) =
-                crate::ocengine::reply_form(&form.oc_session, &form.id, &answer_value)
-            {
-                eprintln!("gagal menjawab form OpenCode: {e}");
-            }
-        });
-    } else if state
+        Some(serde_json::Value::Object(obj))
+    } else {
+        None
+    };
+
+    // Tulis balik ketikan/pilihan frame ini ke kartu — SELALU, juga saat
+    // jawaban/Lewati baru diklik — supaya kartu yang dipertahankan saat
+    // POST gagal tetap menampilkan apa yang sudah diketik pengguna.
+    // Penjaga kini (sesi, id): kartu lain yang kebetulan ber-id sama di
+    // sesi lain tidak boleh tertimpa.
+    if state
         .chat
         .oc_forms
         .first()
-        .is_some_and(|c| c.form.id == card.form.id)
+        .is_some_and(|c| c.session == card.session && c.form.id == card.form.id)
     {
         state.chat.oc_forms[0].texts = texts;
         state.chat.oc_forms[0].selections = selections;
+    }
+
+    if let Some(answer_value) = answer_value {
+        // Kartu TIDAK ditutup sekarang: ia tetap tampil (tombol
+        // nonaktif) sampai hasil POST diterapkan
+        // `apply_oc_reply_result`. Bila POST gagal, kartu beserta
+        // ketikannya tetap di sini untuk dicoba lagi — form tidak akan
+        // "muncul lagi saat sesi dimuat ulang" karena `oc_loaded_for`
+        // sudah ter-set untuk sesi ini dan tidak ada pemuatan ulang yang
+        // memicunya. Dedup `last_form` di run_chat yang menekan emisi
+        // ulang id yang sama tidak berbahaya selama kartu yang sama
+        // memang masih tampil; balasan berhasil membersihkan pending di
+        // server sehingga poll `None` berikutnya me-reset dedup itu.
+        // Lewati masuk lewat begin yang sama persis dengan Jawab.
+        if begin_oc_reply(state, &card.session, &card.form.id) {
+            spawn_oc_form_reply(
+                state,
+                card.session.clone(),
+                card.form.oc_session.clone(),
+                card.form.id.clone(),
+                answer_value,
+            );
+        }
     }
 }
 
@@ -719,5 +869,99 @@ mod tests {
         apply_choice(&mut s, 0);
         dismiss_question(&mut s);
         assert_eq!(s.lang, Lang::Id);
+    }
+
+    // ── Form OpenCode (T7): field wajib & Lewati ─────────────────────
+    //
+    // Seam jujur: rendering jendela egui (termasuk tombol Lewati) dan
+    // thread POST HTTP tidak dijalankan di sini; yang diuji adalah
+    // fungsi keputusan murni yang dipakai jendela — pola yang sama
+    // dengan uji queue dialogs yang sudah ada.
+
+    fn field_oc(
+        key: &str,
+        required: bool,
+        options: Vec<crate::ocengine::OcOption>,
+    ) -> crate::ocengine::OcField {
+        crate::ocengine::OcField {
+            key: key.to_string(),
+            title: key.to_string(),
+            description: String::new(),
+            ftype: "string".to_string(),
+            options,
+            required,
+        }
+    }
+
+    /// OcField memang punya `required` dari server: field wajib teks
+    /// kosong/whitespace dan field wajib pilihan tanpa pilihan terpilih
+    /// menghalangi; field opsional tidak pernah menghalangi.
+    #[test]
+    fn field_wajib_kosong_menghalangi_jawab() {
+        let fields = vec![
+            field_oc("wajib-teks", true, Vec::new()),
+            field_oc("bebas-teks", false, Vec::new()),
+            field_oc(
+                "wajib-pilih",
+                true,
+                vec![crate::ocengine::OcOption {
+                    label: "Ya".to_string(),
+                    value: "ya".to_string(),
+                }],
+            ),
+        ];
+        let mut texts: HashMap<String, String> = HashMap::new();
+        let mut selections: HashMap<String, Vec<String>> = HashMap::new();
+
+        assert!(oc_form_required_missing(&fields, &texts, &selections));
+
+        // Whitespace saja tidak memenuhi field wajib teks.
+        texts.insert("wajib-teks".to_string(), "   ".to_string());
+        assert!(oc_form_required_missing(&fields, &texts, &selections));
+
+        texts.insert("wajib-teks".to_string(), "isi".to_string());
+        assert!(
+            oc_form_required_missing(&fields, &texts, &selections),
+            "field wajib pilihan masih kosong"
+        );
+
+        selections.insert("wajib-pilih".to_string(), vec!["Ya".to_string()]);
+        assert!(
+            !oc_form_required_missing(&fields, &texts, &selections),
+            "semua wajib terpenuhi; opsional kosong tidak menghalangi"
+        );
+
+        // Tanpa field wajib sama sekali, semua kosong pun lolos ({} sah
+        // dikirim; jalur gagal menahan kartu bila server menolak).
+        let bebas = vec![field_oc("bebas", false, Vec::new())];
+        assert!(!oc_form_required_missing(
+            &bebas,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
+    }
+
+    /// Lewati berjalan lewat keputusan begin yang sama persis dengan
+    /// Jawab: mendaftarkan in-flight, duplikat ditolak, dan nilainya
+    /// objek kosong `{}`. Helper begin inilah yang dipakai kedua tombol
+    /// di oc_form_window; POST sungguhan sengaja tidak dipalsukan di sini.
+    #[test]
+    fn skip_mendaftar_inflight_sama_seperti_jawab() {
+        let mut s = state();
+        s.chat = ChatState::default();
+
+        assert_eq!(oc_form_skip_answer(), serde_json::json!({}));
+        assert!(
+            oc_form_skip_answer()
+                .as_object()
+                .is_some_and(|o| o.is_empty())
+        );
+
+        assert!(begin_oc_reply(&mut s, "sesi-a", "form-1"));
+        assert!(s.oc_reply_in_flight("sesi-a", "form-1"));
+        assert!(
+            !begin_oc_reply(&mut s, "sesi-a", "form-1"),
+            "klik kedua (Jawab/Lewati) selama POST terbang harus ditolak"
+        );
     }
 }
