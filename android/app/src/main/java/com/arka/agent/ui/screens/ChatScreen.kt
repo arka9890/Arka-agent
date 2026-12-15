@@ -572,62 +572,109 @@ fun ChatScreen(vm: MainViewModel) {
                     shape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp),
                     contentPadding = Space.md,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    // Dua bagian: sesi Arka di perangkat ini selalu bisa
+                    // dipilih dari sini — mode OpenCode tidak lagi
+                    // mengunci pengguna di daftar sesi server saja.
+                    // Isi digulir karena kedua daftar bisa panjang.
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
                         Text(
-                            tr("Sesi OpenCode", "OpenCode sessions", "OpenCode セッション"),
+                            tr("Sesi Arka", "Arka sessions", "Arka セッション"),
                             style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.weight(1f),
                         )
-                        IconButton(onClick = {
-                            vm.newOpenCodeSession()
-                            drawer = false
-                        }) {
-                            Icon(Icons.Outlined.Add, tr("Sesi baru", "New session", "新しいセッション"), tint = clay.accent)
+                        if (sessions.isEmpty()) {
+                            Text(
+                                tr("Belum ada sesi.", "No sessions yet.", "セッションがありません。"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = clay.muted,
+                            )
                         }
-                    }
-                    if (ocSessions.isEmpty()) {
-                        Text(
-                            tr(
-                                "Belum ada sesi. Kirim pesan untuk membuat sesi pertama.",
-                                "No sessions yet. Send a message to create the first one.",
-                                "セッションはまだありません。メッセージを送信して作成します。",
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = clay.muted,
-                        )
-                    }
-                    ocSessions.forEach { sess ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        sessions.forEach { s ->
                             TextButton(
                                 onClick = {
-                                    vm.selectOpenCodeSession(sess.id)
+                                    vm.selectSession(s.id)
                                     drawer = false
                                 },
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    sess.title.ifBlank { sess.id.take(8) },
-                                    color = if (sess.id == ocSessionId) clay.accent else clay.onSurface,
+                                    s.title.ifBlank { s.id.take(8) } +
+                                        if (s.providerId == OPENCODE_LOCAL_PROVIDER_ID) " · OpenCode" else "",
+                                    color = if (s.id == currentId) clay.accent else clay.onSurface,
+                                    modifier = Modifier.weight(1f),
                                     maxLines = 1,
                                 )
                             }
-                            TextButton(onClick = { ocRenameTarget = sess }) {
-                                Text(tr("Nama", "Rename", "名前"))
-                            }
-                            TextButton(onClick = { ocDeleteTarget = sess }) {
-                                Text(tr("Hapus", "Delete", "削除"), color = clay.danger)
+                        }
+                        TextButton(onClick = {
+                            newSessionPicker = true
+                            drawer = false
+                        }) {
+                            Icon(Icons.Outlined.Add, null, tint = clay.accent)
+                            Spacer(Modifier.width(Space.xs))
+                            Text(tr("Sesi Arka baru", "New Arka session", "新しい Arka セッション"))
+                        }
+                        Spacer(Modifier.height(Space.sm))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                tr("Sesi OpenCode", "OpenCode sessions", "OpenCode セッション"),
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = {
+                                vm.newOpenCodeSession()
+                                drawer = false
+                            }) {
+                                Icon(Icons.Outlined.Add, tr("Sesi baru", "New session", "新しいセッション"), tint = clay.accent)
                             }
                         }
+                        if (ocSessions.isEmpty()) {
+                            Text(
+                                tr(
+                                    "Belum ada sesi. Kirim pesan untuk membuat sesi pertama.",
+                                    "No sessions yet. Send a message to create the first one.",
+                                    "セッションはまだありません。メッセージを送信して作成します。",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = clay.muted,
+                            )
+                        }
+                        ocSessions.forEach { sess ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = {
+                                        vm.selectOpenCodeSession(sess.id)
+                                        drawer = false
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        sess.title.ifBlank { sess.id.take(8) },
+                                        color = if (sess.id == ocSessionId) clay.accent else clay.onSurface,
+                                        maxLines = 1,
+                                    )
+                                }
+                                TextButton(onClick = { ocRenameTarget = sess }) {
+                                    Text(tr("Nama", "Rename", "名前"))
+                                }
+                                TextButton(onClick = { ocDeleteTarget = sess }) {
+                                    Text(tr("Hapus", "Delete", "削除"), color = clay.danger)
+                                }
+                            }
+                        }
+                        Text(
+                            tr(
+                                "Hapus hanya menyembunyikan sesi dari perangkat ini.",
+                                "Delete only hides the session on this device.",
+                                "削除はこの端末からセッションを非表示にします。",
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = clay.muted,
+                        )
                     }
-                    Text(
-                        tr(
-                            "Hapus hanya menyembunyikan sesi dari perangkat ini.",
-                            "Delete only hides the session on this device.",
-                            "削除はこの端末からセッションを非表示にします。",
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = clay.muted,
-                    )
                 }
             }
         } else if (drawer) {
@@ -886,43 +933,11 @@ private fun ChatTopBar(
                             )
                         }
                         if (viaOpenCode) {
-                            Text(
-                                tr(
-                                    "Model dari server OpenCode lokal. Di bawah ada provider Arka untuk melepas sesi ini dari OpenCode.",
-                                    "Models from the local OpenCode server. Arka providers below detach this session from OpenCode.",
-                                    "ローカル OpenCode サーバーのモデルです。下の Arka プロバイダーを選ぶとこのセッションを OpenCode から切り離します。",
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = clay.muted,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-                            )
-                            if (models.isEmpty()) {
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(tr(
-                                            "Belum ada model dari server — nyalakan server dulu.",
-                                            "No models from the server yet — start the server first.",
-                                            "サーバーのモデルがまだありません。先にサーバーを起動してください。",
-                                        ))
-                                    },
-                                    onClick = {},
-                                )
-                            }
-                            models.take(MAX_MODEL_ROWS).forEach { m ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            modelLabels[m] ?: m.substringAfterLast('/'),
-                                            maxLines = 1,
-                                        )
-                                    },
-                                    onClick = { onSelectModel(m) },
-                                )
-                            }
                             // Jalan keluar dari mode OpenCode untuk sesi
-                            // yang sudah ada: pilih provider Arka biasa —
-                            // provider sesi diganti dan mapping sesi
-                            // OpenCode-nya dikosongkan (VM).
+                            // yang sudah ada, di paling atas supaya terlihat
+                            // tanpa menggulir daftar model: pilih provider
+                            // Arka biasa — provider sesi diganti dan mapping
+                            // sesi OpenCode-nya dikosongkan (VM).
                             Text(
                                 tr(
                                     "Pindah ke provider Arka (lepas dari OpenCode):",
@@ -952,6 +967,39 @@ private fun ChatTopBar(
                                         onSelectArkaProvider(pid)
                                         onToggleModels()
                                     },
+                                )
+                            }
+                            Text(
+                                tr(
+                                    "Model dari server OpenCode lokal.",
+                                    "Models from the local OpenCode server.",
+                                    "ローカル OpenCode サーバーのモデルです。",
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = clay.muted,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                            )
+                            if (models.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(tr(
+                                            "Belum ada model dari server — nyalakan server dulu.",
+                                            "No models from the server yet — start the server first.",
+                                            "サーバーのモデルがまだありません。先にサーバーを起動してください。",
+                                        ))
+                                    },
+                                    onClick = {},
+                                )
+                            }
+                            models.take(MAX_MODEL_ROWS).forEach { m ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            modelLabels[m] ?: m.substringAfterLast('/'),
+                                            maxLines = 1,
+                                        )
+                                    },
+                                    onClick = { onSelectModel(m) },
                                 )
                             }
                         } else {
