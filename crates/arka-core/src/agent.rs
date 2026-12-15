@@ -2335,7 +2335,7 @@ mod tests {
         // 200 "é" (2 byte) = 400 byte: belum due oleh ukuran pada 0ms.
         assert_eq!("é".repeat(200).len(), 400);
         assert!(!streaming_flush_due(0, "é".repeat(200).len()));
-        // 253 é = 506 byte belum; +57 é lagi (114 byte) → 514 byte due.
+        // 253 é = 506 byte belum; +4 é lagi (8 byte) → 257 é = 514 byte due.
         assert!(!streaming_flush_due(0, "é".repeat(253).len()));
         assert!(streaming_flush_due(0, "é".repeat(257).len()));
 
