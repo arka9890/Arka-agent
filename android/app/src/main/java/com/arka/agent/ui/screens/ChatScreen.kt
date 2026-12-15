@@ -313,6 +313,8 @@ fun ChatScreen(vm: MainViewModel) {
                 viaOpenCode = viaOpenCode,
                 engineInstalled = ocStatus?.installed == true,
                 onSelectLocalProvider = { vm.setLocalOpenCodeProvider() },
+                arkaProviders = providers.map { it.id to it.name },
+                onSelectArkaProvider = { pid -> vm.detachLocalOpenCodeSession(pid) },
                 showModelMenu = showModelMenu,
                 models = topBarModels,
                 modelQuery = modelQuery,
@@ -796,6 +798,9 @@ private fun ChatTopBar(
     viaOpenCode: Boolean = false,
     engineInstalled: Boolean = false,
     onSelectLocalProvider: () -> Unit = {},
+    /** Provider Arka biasa (id ke nama) untuk melepas sesi dari OpenCode lokal. */
+    arkaProviders: List<Pair<String, String>> = emptyList(),
+    onSelectArkaProvider: (String) -> Unit = {},
     modelLabels: Map<String, String> = emptyMap(),
     providerName: String? = null,
 ) {
@@ -878,9 +883,9 @@ private fun ChatTopBar(
                         if (viaOpenCode) {
                             Text(
                                 tr(
-                                    "Model dari server OpenCode lokal. Provider lain dipilih dari tab Provider seperti biasa.",
-                                    "Models from the local OpenCode server. Other providers are chosen in the Provider tab as usual.",
-                                    "ローカル OpenCode サーバーのモデルです。他のプロバイダーは通常どおりプロバイダータブで選択します。",
+                                    "Model dari server OpenCode lokal. Di bawah ada provider Arka untuk melepas sesi ini dari OpenCode.",
+                                    "Models from the local OpenCode server. Arka providers below detach this session from OpenCode.",
+                                    "ローカル OpenCode サーバーのモデルです。下の Arka プロバイダーを選ぶとこのセッションを OpenCode から切り離します。",
                                 ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = clay.muted,
@@ -907,6 +912,41 @@ private fun ChatTopBar(
                                         )
                                     },
                                     onClick = { onSelectModel(m) },
+                                )
+                            }
+                            // Jalan keluar dari mode OpenCode untuk sesi
+                            // yang sudah ada: pilih provider Arka biasa —
+                            // provider sesi diganti dan mapping sesi
+                            // OpenCode-nya dikosongkan (VM).
+                            Text(
+                                tr(
+                                    "Pindah ke provider Arka (lepas dari OpenCode):",
+                                    "Switch to an Arka provider (detach from OpenCode):",
+                                    "Arka プロバイダーへ切り替え（OpenCode を外す）:",
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = clay.muted,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                            )
+                            if (arkaProviders.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(tr(
+                                            "Belum ada provider Arka — buat dulu di tab Provider.",
+                                            "No Arka providers yet — create one in the Provider tab first.",
+                                            "Arka プロバイダーがまだありません — プロバイダータブで作成してください。",
+                                        ))
+                                    },
+                                    onClick = {},
+                                )
+                            }
+                            arkaProviders.forEach { (pid, pname) ->
+                                DropdownMenuItem(
+                                    text = { Text(pname.ifBlank { pid }, maxLines = 1) },
+                                    onClick = {
+                                        onSelectArkaProvider(pid)
+                                        onToggleModels()
+                                    },
                                 )
                             }
                         } else {

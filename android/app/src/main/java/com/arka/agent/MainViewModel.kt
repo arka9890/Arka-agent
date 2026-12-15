@@ -465,6 +465,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onLocalProviderSessionShown(startServer = true)
     }
 
+    /**
+     * Lepaskan sesi aktif dari OpenCode lokal ke provider Arka
+     * [providerId] (dipilih eksplisit dari dropdown model): provider
+     * sesi diganti ke provider biasa dan mapping
+     * `oc_session_for_<id>` dikosongkan, supaya sesi chat ini tidak
+     * lagi punya sesi OpenCode terikat. Slot OpenCode yang tampil
+     * dibersihkan bila sesi ini yang sedang dibuka; riwayat Arka sesi
+     * ini dimuat ulang. Percakapan OpenCode di server tidak dihapus —
+     * memilih OpenCode lokal lagi kelak membuat sesi server baru.
+     * Turn OpenCode sesi ini yang sedang berjalan harus dihentikan
+     * dulu (Stop), supaya poll-nya tidak menulis di tengah pelepasan.
+     */
+    fun detachLocalOpenCodeSession(providerId: String) {
+        val id = _currentSessionId.value ?: return
+        if (id in ocTurnsInFlight) {
+            notify("Hentikan turn OpenCode sesi ini dulu (tombol Stop), lalu pindah provider.")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                val provider = _providers.value.firstOrNull { it.id == providerId }
+                repo.setSessionModel(id, providerId, provider?.model.orEmpty())
+                persistOcSessionMapping(id, "")
+                if (_currentSessionId.value == id) {
+                    _ocSessionId.value = null
+                    _ocMessages.value = emptyList()
+                    _ocPendingPermission.value = null
+                    _ocPendingQuestion.value = null
+                    // Riwayat Arka sesi ini yang akan tampil sesudah
+                    // provider beralih (gerbang sesi yang sama seperti
+                    // muat di selectSession).
+                    val msgs = repo.messages(id)
+                    if (OcSessionRouting.shouldApplyOcWrite(id, _currentSessionId.value)) {
+                        _messages.value = msgs
+                    }
+                }
+                refreshSessions()
+            }.onFailure { notify(it.message ?: "Gagal melepas sesi dari OpenCode lokal") }
+        }
+    }
+
     /** Segarkan daftar model dari server OpenCode (`GET /api/model`). */
     fun refreshOpenCodeModels() = viewModelScope.launch {
         // Gagal: daftar lama dipertahankan, kegagalan diberitahukan
