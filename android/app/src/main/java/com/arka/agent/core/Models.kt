@@ -111,6 +111,14 @@ data class ApprovalRequest(
     val detail: String = "",
     /** Tampilkan tombol "izinkan untuk sesi ini" (tool `run_command`). */
     val allowSession: Boolean = false,
+    /**
+     * Sesi asal persetujuan. Payload core (`onApproval`) tidak membawa sesi,
+     * jadi field ini diisi `MainViewModel` dari closure `onApproval` (sama
+     * seperti [QuestionRequest.sessionId]): satu proses bisa menjalankan
+     * beberapa sesi sekaligus dan kartu harus jelas milik sesi mana.
+     * Default `""` menjaga payload lama (tanpa field) tetap bisa dibaca.
+     */
+    val sessionId: String = "",
 )
 
 /** Lampiran file yang ikut ditampilkan pada kartu pertanyaan. */

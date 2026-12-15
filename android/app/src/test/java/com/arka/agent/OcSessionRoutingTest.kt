@@ -9,7 +9,9 @@ import org.junit.Test
 /**
  * Uji murni [OcSessionRouting] (AND-T4 / C-1 + gerbang tulis I-3):
  * penurunan sesi OpenCode dari mapping persisten per sesi Arka dan
- * gerbang sesi penangkap untuk tulis async muat/poll.
+ * gerbang sesi penangkap untuk tulis async muat/poll. Ditambah gerbang
+ * picker (AND-T5 / I-5), akar sesi tag kartu (I-7), dan [ComposerSend]
+ * penerimaan kirim (I-2) — semuanya keputusan murni tanpa framework.
  */
 class OcSessionRoutingTest {
 
@@ -71,5 +73,83 @@ class OcSessionRoutingTest {
     @Test
     fun gateBothNullAppliesStandaloneContext() {
         assertTrue(OcSessionRouting.shouldApplyOcWrite(capturedArkaId = null, currentArkaId = null))
+    }
+
+    // ------------------------------------------- shouldApplyModelList (I-5)
+
+    @Test
+    fun modelListCapturedEqualsActiveApplies() {
+        assertTrue(OcSessionRouting.shouldApplyModelList(capturedPid = "p1", activePid = "p1"))
+    }
+
+    @Test
+    fun modelListCapturedDiffersFromActiveDrops() {
+        // Provider pindah saat muat/refresh berjalan: daftar provider lama
+        // tidak boleh menimpa daftar provider yang sekarang efektif.
+        assertFalse(OcSessionRouting.shouldApplyModelList(capturedPid = "p1", activePid = "p2"))
+    }
+
+    @Test
+    fun modelListCapturedNullDrops() {
+        assertFalse(OcSessionRouting.shouldApplyModelList(capturedPid = null, activePid = "p1"))
+    }
+
+    @Test
+    fun modelListActiveNullDrops() {
+        assertFalse(OcSessionRouting.shouldApplyModelList(capturedPid = "p1", activePid = null))
+    }
+
+    @Test
+    fun modelListBothNullDrops() {
+        assertFalse(OcSessionRouting.shouldApplyModelList(capturedPid = null, activePid = null))
+    }
+
+    // --------------------------------------------------- rootSessionId (I-7)
+
+    @Test
+    fun rootPlainTagUnchanged() {
+        assertEquals("sesi-a", OcSessionRouting.rootSessionId("sesi-a"))
+    }
+
+    @Test
+    fun rootSubAgentTagStripsToParent() {
+        assertEquals("sesi-a", OcSessionRouting.rootSessionId("sesi-a:sub2"))
+    }
+
+    @Test
+    fun rootStripsAtFirstSubMarker() {
+        assertEquals("sesi-a", OcSessionRouting.rootSessionId("sesi-a:sub1:sub2"))
+    }
+
+    @Test
+    fun rootEmptyTagStaysEmpty() {
+        assertEquals("", OcSessionRouting.rootSessionId(""))
+    }
+
+    // ------------------------------------------------ ComposerSend (I-2)
+
+    @Test
+    fun sendWithTextNoAttachmentsAccepted() {
+        assertTrue(ComposerSend.shouldAcceptSend(body = "halo", attachmentCount = 0))
+    }
+
+    @Test
+    fun sendAttachmentsOnlyAccepted() {
+        assertTrue(ComposerSend.shouldAcceptSend(body = "", attachmentCount = 1))
+    }
+
+    @Test
+    fun sendWhitespaceBodyWithAttachmentsAccepted() {
+        assertTrue(ComposerSend.shouldAcceptSend(body = "   ", attachmentCount = 2))
+    }
+
+    @Test
+    fun sendEmptyNoAttachmentsRefused() {
+        assertFalse(ComposerSend.shouldAcceptSend(body = "", attachmentCount = 0))
+    }
+
+    @Test
+    fun sendWhitespaceNoAttachmentsRefused() {
+        assertFalse(ComposerSend.shouldAcceptSend(body = " \t\n", attachmentCount = 0))
     }
 }

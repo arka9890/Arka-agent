@@ -74,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.arka.agent.ChatEngine
+import com.arka.agent.ComposerSend
 import com.arka.agent.MainViewModel
 import com.arka.agent.ui.LocalLanguage
 import com.arka.agent.ui.tr
@@ -107,11 +108,9 @@ fun ChatScreen(vm: MainViewModel) {
     val turnActive by vm.turnActive.collectAsState()
     val settings by vm.settings.collectAsState()
     val providers by vm.providers.collectAsState()
-    val approval by vm.approval.collectAsState()
+    val approvals by vm.approvals.collectAsState()
     val questions by vm.questions.collectAsState()
     val skills by vm.skills.collectAsState()
-    // Backend ditentukan provider sesi ini: provider lokal OpenCode berarti
-    // chat lewat engine, provider lain lewat loop Arka. Satu tab Chat.
     val ocModels by vm.ocModels.collectAsState()
     val ocMessages by vm.ocMessages.collectAsState()
     val ocBusy by vm.ocBusy.collectAsState()
@@ -121,9 +120,17 @@ fun ChatScreen(vm: MainViewModel) {
     val ocSessionId by vm.ocSessionId.collectAsState()
     val ocStatus by vm.opencodeStatus.collectAsState()
 
+    val current = sessions.firstOrNull { it.id == currentId }
+    // Backend ditentukan provider sesi ini: provider lokal OpenCode berarti
+    // chat lewat engine, provider lain lewat loop Arka. Satu tab Chat.
+    val viaOpenCode = current?.providerId == OPENCODE_LOCAL_PROVIDER_ID
+
     var drawer by remember { mutableStateOf(false) }
-    var input by remember { mutableStateOf("") }
-    var attachments by remember { mutableStateOf<List<AttachmentRef>>(emptyList()) }
+    // Composer di-key per sesi + per engine: draft/lampiran/reply dari sesi
+    // (atau engine) sebelumnya tidak boleh terbawa ke sesi yang dibuka,
+    // apalagi ikut terkirim ke sana. Pindah sesi = composer mulai kosong.
+    var input by remember(currentId, viaOpenCode) { mutableStateOf("") }
+    var attachments by remember(currentId, viaOpenCode) { mutableStateOf<List<AttachmentRef>>(emptyList()) }
     var showModelMenu by remember { mutableStateOf(false) }
     var modelQuery by remember { mutableStateOf("") }
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -134,11 +141,11 @@ fun ChatScreen(vm: MainViewModel) {
     // folder sesi lain yang sudah ada.
     var newSessionPicker by remember { mutableStateOf(false) }
     // Reply state: pesan mana yang sedang dibalas, teksnya untuk preview.
-    var replyingTo by remember { mutableStateOf<Message?>(null) }
-    var replyPreview by remember { mutableStateOf<String?>(null) }
+    var replyingTo by remember(currentId, viaOpenCode) { mutableStateOf<Message?>(null) }
+    var replyPreview by remember(currentId, viaOpenCode) { mutableStateOf<String?>(null) }
     // Reply di mode OpenCode: pesan engine yang sedang dibalas.
-    var ocReplyingTo by remember { mutableStateOf<com.arka.agent.core.OpenCodeChatItem?>(null) }
-    var ocReplyPreview by remember { mutableStateOf<String?>(null) }
+    var ocReplyingTo by remember(currentId, viaOpenCode) { mutableStateOf<com.arka.agent.core.OpenCodeChatItem?>(null) }
+    var ocReplyPreview by remember(currentId, viaOpenCode) { mutableStateOf<String?>(null) }
     // Target rename/hapus sesi OpenCode di drawer.
     var ocRenameTarget by remember { mutableStateOf<com.arka.agent.core.OpenCodeSessionUi?>(null) }
     var ocDeleteTarget by remember { mutableStateOf<com.arka.agent.core.OpenCodeSessionUi?>(null) }
@@ -158,8 +165,6 @@ fun ChatScreen(vm: MainViewModel) {
         }.onFailure { vm.notify(it.message ?: "Gagal menyalin") }
     }
 
-    val current = sessions.firstOrNull { it.id == currentId }
-
     // Pemilih lampiran langsung ke file manager perangkat (SAF). File tidak
     // disalin ke workspace — cukup URI content:// yang dibawa ke pesan.
     val attachLauncher = rememberLauncherForActivityResult(
@@ -178,7 +183,6 @@ fun ChatScreen(vm: MainViewModel) {
         ?: providers.firstOrNull()
     val menuModels = (listOfNotNull(current?.model?.takeIf { it.isNotBlank() }) + models).distinct()
     val filteredModels = menuModels.filter { it.contains(modelQuery, ignoreCase = true) }
-    val viaOpenCode = current?.providerId == OPENCODE_LOCAL_PROVIDER_ID
     val topBarModels = if (viaOpenCode) {
         ocModels.map { it.entry }.filter { it.contains(modelQuery, ignoreCase = true) }
     } else {
@@ -186,6 +190,10 @@ fun ChatScreen(vm: MainViewModel) {
     }
 
     LaunchedEffect(currentId, activeProvider?.id) {
+        // Refresh model sesi/provider lama tidak lagi relevan: indikator
+        // refresh dimatikan di sini karena callback refresh yang digerbang
+        // (provider sudah pindah) tidak akan pernah tiba.
+        refreshingModels = false
         val pid = activeProvider?.id
         if (pid != null) {
             vm.loadModels(pid) { models = it }
@@ -223,6 +231,14 @@ fun ChatScreen(vm: MainViewModel) {
                     ocModels.associate { it.entry to it.name.ifBlank { it.id } }
                 } else {
                     emptyMap()
+                },
+                // Label tombol header: provider efektif + model, supaya
+                // penggantian provider diam-diam (sesi lama/provider terhapus)
+                // terlihat oleh pengguna, bukan cuma modelnya.
+                providerName = if (viaOpenCode) {
+                    "OpenCode"
+                } else {
+                    activeProvider?.name?.takeIf { it.isNotBlank() }
                 },
                 hasSession = viaOpenCode || current != null,
                 viaOpenCode = viaOpenCode,
@@ -391,26 +407,25 @@ fun ChatScreen(vm: MainViewModel) {
                     onRemoveAttachment = { ref -> attachments = attachments - ref },
                     onSend = {
                         val text = input
+                        // Composer hanya dikosongkan kalau VM menerima kirim:
+                        // kirim ditolak (kosong tanpa lampiran / sesi sibuk)
+                        // mempertahankan draft dan lampiran apa adanya.
                         if (viaOpenCode) {
-                            if (text.isNotBlank() || attachments.isNotEmpty()) {
-                                vm.sendOpenCodeChat(
-                                    text,
-                                    attachments,
-                                    ocReplyingTo?.text,
-                                )
+                            if (vm.sendOpenCodeChat(text, attachments, ocReplyingTo?.text)) {
+                                input = ""
+                                attachments = emptyList()
+                                ocReplyingTo = null
+                                ocReplyPreview = null
                             }
-                            input = ""
-                            attachments = emptyList()
-                            ocReplyingTo = null
-                            ocReplyPreview = null
                         } else {
                             val files = attachments
                             val replyId = replyingTo?.id
-                            vm.send(text, files, replyId)
-                            input = ""
-                            attachments = emptyList()
-                            replyingTo = null
-                            replyPreview = null
+                            if (vm.send(text, files, replyId)) {
+                                input = ""
+                                attachments = emptyList()
+                                replyingTo = null
+                                replyPreview = null
+                            }
                         }
                     },
                     onStop = {
@@ -541,7 +556,7 @@ fun ChatScreen(vm: MainViewModel) {
             FilePreviewDialog(vm = vm, file = file, onDismiss = { preview = null })
         }
 
-        approval?.let { request ->
+        approvals.firstOrNull()?.let { request ->
             ApprovalCardDialog(
                 request = request,
                 onApprove = { vm.resolveApprovalChoice(request.id, 1) },
@@ -672,6 +687,7 @@ private fun ChatTopBar(
     engineInstalled: Boolean = false,
     onSelectLocalProvider: () -> Unit = {},
     modelLabels: Map<String, String> = emptyMap(),
+    providerName: String? = null,
 ) {
     Row(
         Modifier
@@ -697,6 +713,7 @@ private fun ChatTopBar(
             Box {
                 Row(
                     Modifier
+                        .widthIn(max = 220.dp)
                         .clip(RoundedCornerShape(50))
                         .background(clay.surface)
                         .clickable { onToggleModels() }
@@ -704,10 +721,14 @@ private fun ChatTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        model?.substringAfterLast('/') ?: tr("Model", "Model", "モデル"),
+                        listOfNotNull(
+                            providerName?.takeIf { it.isNotBlank() },
+                            model?.substringAfterLast('/')?.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ").ifBlank { tr("Model", "Model", "モデル") },
                         style = MaterialTheme.typography.labelSmall,
                         color = clay.accent,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.width(Space.xs))
                     Icon(
@@ -1340,7 +1361,9 @@ private fun InputBar(
                             maxLines = 4,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                             keyboardActions = KeyboardActions(onSend = {
-                                if (!busy && input.isNotBlank()) onSend()
+                                // Jalur IME mengikuti tombol kirim: kirim
+                                // hanya lampiran diterima juga dari keyboard.
+                                if (!busy && ComposerSend.shouldAcceptSend(input, attachments.size)) onSend()
                             }),
                         )
                     }

@@ -95,6 +95,14 @@ object ChatEngine {
     fun isRunning(sessionId: String): Boolean =
         synchronized(stateLock) { jobs[sessionId]?.isActive == true }
 
+    /**
+     * True kalau [job] masih job terdaftar untuk sesi ini. Dipakai `finally`
+     * turn lama supaya tidak mereset UI turn baru setelah Stop lalu kirim
+     * ulang (job lama sudah dicabut/diganti saat `finally`-nya jalan).
+     */
+    fun isCurrentJob(sessionId: String, job: Job): Boolean =
+        synchronized(stateLock) { jobs[sessionId] === job }
+
     /** True kalau jawaban sesi ini tidak sedang dilihat pengguna. */
     fun isHidden(sessionId: String): Boolean =
         synchronized(stateLock) { sessionId !in visible }
@@ -261,6 +269,24 @@ object ChatEngine {
         val job = synchronized(stateLock) { jobs.remove(sessionId) }
         job?.cancel()
         finish(sessionId, job)
+    }
+
+    /**
+     * Buang seluruh state per sesi (job, buffer, langkah tool, output live,
+     * penanda tampil). Dipakai saat sesi dihapus supaya tidak ada sisa yang
+     * tertahan selamanya; pembatalan job-nya sendiri lewat [cancelJob].
+     */
+    fun clearSession(sessionId: String) {
+        synchronized(stateLock) {
+            jobs.remove(sessionId)
+            buffers.remove(sessionId)
+            steps.remove(sessionId)
+            liveOutput.remove(sessionId)
+            lastPublishAt.remove(sessionId)
+            visible.remove(sessionId)
+            _activity.value = _activity.value - sessionId
+        }
+        publish()
     }
 
     /**
