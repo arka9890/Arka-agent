@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Rootfs resmi Ubuntu 24.04 (ubuntu-base, ±30 MB terkompresi / ±110 MB
@@ -410,7 +410,32 @@ fn refresh_lib(src: &Path, dest: &Path) -> Result<(), String> {
 /// dengan error "cannot open shared object". Sekarang persiapan dilakukan
 /// sekali (proses dimulai ulang setelah update aplikasi, jadi file tetap
 /// segar).
-static LIBS_READY: OnceLock<Result<(), String>> = OnceLock::new();
+static LIBS_READY: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+
+/// Cache hanya hasil `Ok` (B-M9): kegagalan `prepare_libs` yang bersifat
+/// transient (mis. file belum ter-copy saat init) dihitung ulang pada
+/// panggilan berikutnya, bukan dikloning selamanya sampai proses mati.
+/// Komputasi berjalan di bawah mutex supaya hanya satu thread yang
+/// menyiapkan pustaka dalam satu waktu. Logika murni terhadap slot yang
+/// diberikan supaya bisa diuji tanpa Android.
+fn libs_ready_cached<F: FnOnce() -> Result<(), String>>(
+    slot: &Mutex<Option<Result<(), String>>>,
+    compute: F,
+) -> Result<(), String> {
+    let mut guard = lock_recover(slot);
+    if let Some(Ok(())) = guard.as_ref() {
+        return Ok(());
+    }
+    let result = compute();
+    if result.is_ok() {
+        *guard = Some(Ok(()));
+    }
+    result
+}
+
+fn prepare_libs_once() -> Result<(), String> {
+    libs_ready_cached(&LIBS_READY, prepare_libs)
+}
 
 fn prepare_libs() -> Result<(), String> {
     let libs = ctx::proot_libs_dir()?;
@@ -444,9 +469,7 @@ fn proot_run_tmp_dir() -> Result<PathBuf, String> {
 /// dalam guest (`env -i ...` di [proot_argv]), host proot memakai path default
 /// hasil kompilasi (mis. `/data/data/com.termux/files/usr/tmp`) dan gagal.
 fn proot_env(tmp: &Path) -> Result<Vec<(String, String)>, String> {
-    if let Err(e) = LIBS_READY.get_or_init(prepare_libs) {
-        return Err(e.clone());
-    }
+    prepare_libs_once()?;
     let libs = ctx::proot_libs_dir()?;
     let native_dir = ctx::native_lib_dir()?;
     let ld_path = format!(
@@ -474,7 +497,7 @@ fn proot_env(tmp: &Path) -> Result<Vec<(String, String)>, String> {
 fn proot_argv(command: &str, tmp: &Path) -> Result<Vec<String>, String> {
     // Jalur daemon (Xvnc/window manager): jangan paksa driver render, supaya
     // desktop tidak hitam saat server VirGL belum siap.
-    proot_argv_in(command, tmp, None, false)
+    proot_argv_in(command, tmp, None, false, None)
 }
 
 /// Sama seperti [`proot_argv`], tetapi folder kerja bisa ditentukan.
@@ -488,6 +511,7 @@ fn proot_argv_in(
     tmp: &Path,
     workspace: Option<&Path>,
     render_env: bool,
+    guest_env: Option<&[(String, String)]>,
 ) -> Result<Vec<String>, String> {
     let proot = ctx::proot_binary()?.ok_or("Binary proot tidak ada di APK ini")?;
     if !is_installed() {
@@ -538,7 +562,16 @@ fn proot_argv_in(
         }
     }
     argv.push("/usr/bin/env".into());
-    argv.push("-i".into());
+    // Tanpa guest_env: env guest dibersihkan (`-i`) seperti semula. Dengan
+    // guest_env (spawn daemon bawa rahasia, B-I3): `-i` DITINGGALKAN supaya
+    // pasangan env yang diset lewat `Command.env` pada proses proot host
+    // diteruskan ke guest; pasangan tetap itu sendiri (HOME/PATH/…) tetap
+    // ditulis eksplisit di bawah sehingga perilakunya tidak berubah selain
+    // pewarisan env host yang memang disengaja. Nilai rahasia tidak pernah
+    // menjadi elemen argv / isi perintah bash.
+    if guest_env.is_none() {
+        argv.push("-i".into());
+    }
     argv.push("HOME=/root".into());
     argv.push("PATH=/opt/arka:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
     argv.push("TERM=xterm-256color".into());
@@ -577,7 +610,7 @@ fn spawn_proot_in(
     workspace: Option<&Path>,
 ) -> Result<std::process::Child, String> {
     // Jalur perintah (terminal/agent/diagnostik): env render otomatis.
-    let argv = proot_argv_in(command, tmp, workspace, true)?;
+    let argv = proot_argv_in(command, tmp, workspace, true, None)?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     for (k, v) in proot_env(tmp)? {
@@ -587,6 +620,11 @@ fn spawn_proot_in(
     // membunuh SELURUH group (proot + bash + apt/dpkg anaknya) dengan
     // kill(-pid). Tanpa ini, anak guest mewarisi pipe stdout/stderr dan
     // reader.join() menggantung selamanya → TOOL_LOCK macet.
+    // SAFETY: closure pre_exec hanya memanggil `setsid()` (async-signal-safe)
+    // dan membaca errno lewat `last_os_error()` bila gagal; tidak menyentuh
+    // memori tak aman maupun state Rust yang bisa ter-lock di thread induk.
+    // Setelah spawn, child adalah leader grupnya sendiri (pgid == pid),
+    // invarian yang dipakai semua situs `kill(-pid)` di modul ini.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -617,6 +655,64 @@ fn spawn_proot_in(
 /// (terminal & panel aktivitas), jadi tidak ada yang hilang dari pengguna.
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
+/// Decoder UTF-8 yang menahan byte sisa antar-potongan baca (B-M12;
+/// pola yang sama dengan `pump::Utf8Decoder` di desktop). `from_utf8_lossy`
+/// per potongan akan merusak karakter multibyte yang terpotong tepat di
+/// batas `read(4096)` menjadi `�` — di terminal itu sekadar jelek, tapi
+/// output yang diparsing logika agent ikut rusak. Urutan yang belum lengkap
+/// di ujung buffer disimpan sampai potongan berikutnya; hanya byte yang
+/// definitif tidak valid yang diganti `�`.
+#[derive(Default, Debug)]
+struct Utf8Decoder {
+    carry: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    /// Umpan byte satu potongan; kembalikan teks yang sudah pasti lengkap.
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.carry.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.carry) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.carry.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(std::str::from_utf8(&self.carry[..valid]).unwrap_or(""));
+                    }
+                    match e.error_len() {
+                        // Urutan belum lengkap di ujung buffer: simpan, tunggu.
+                        None => {
+                            self.carry.drain(..valid);
+                            return out;
+                        }
+                        // Byte benar-benar tidak valid: ganti, lewati.
+                        Some(bad) => {
+                            out.push('\u{FFFD}');
+                            self.carry.drain(..valid + bad);
+                            if self.carry.is_empty() {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Byte sisa saat pipe EOF (mis. urutan terpotong di ujung): sekali
+    /// `from_utf8_lossy` untuk sisa itu saja.
+    fn flush(&mut self) -> String {
+        let out = String::from_utf8_lossy(&self.carry).to_string();
+        self.carry.clear();
+        out
+    }
+}
+
 /// Buang bagian depan [buf] kalau melewati batas, dengan tetap menjaga
 /// karakter UTF-8 utuh. Dipanggil hanya saat ukuran melewati 2× batas,
 /// sehingga biaya salinnya teramortisasi (bukan O(n²) per potongan).
@@ -642,15 +738,62 @@ fn trim_capture(buf: &mut String, truncated: &mut bool) {
 /// milik thread pemanggil (tidak dipindah), jadi aman.
 static TOOL_LOCK: Mutex<()> = Mutex::new(());
 
+/// Kunci mutex dengan pemulihan poison (B-M9): satu panic saat kunci
+/// dipegang tidak boleh mengunci fitur ini selamanya. State yang
+/// terkontaminasi tetap bisa dipakai/dibersihkan lewat `into_inner`.
+pub(crate) fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Bunuh seluruh process group proot. Anak guest (bash/apt/dpkg) mewarisi
 /// pipe stdout/stderr; kalau hanya proot yang mati, reader thread tidak pernah
 /// melihat EOF dan `TOOL_LOCK` tidak dilepas selamanya.
 fn kill_group(child: &mut std::process::Child) {
     let pid = child.id() as i32;
+    // SAFETY: `child` adalah leader sesi-nya sendiri (pre_exec `setsid` di
+    // semua jalur spawn modul ini) sehingga pgid == pid. Pada semua jalur
+    // pemanggilan, child BELUM di-reap (belum ada try_wait/wait sukses) —
+    // pid masih tertahan oleh `Child`, jadi tidak bisa terpakai ulang
+    // sebagai pgid lain di antara pengambilan pid dan sinyal. Cabang
+    // "proot sudah keluar" di run_capture menjaga invarian ini dengan
+    // mengintip via WNOWAIT (tanpa reap) lalu MEMBUNUH grup sebelum reap
+    // terakhir di wait_child_guarded.
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
     }
     let _ = child.kill();
+}
+
+/// Apakah child [pid] sudah keluar, TANPA me-reap-nya (WNOWAIT)? Membiarkan
+/// leader tetap zombie-not-reaped berarti pid/pgid-nya masih milik kita,
+/// sehingga `kill(-pid)` sesudahnya aman dari daur-ulang pid (B-M2).
+fn child_exited_unreaped(pid: i32) -> bool {
+    // SAFETY: waitpid dengan konstanta WNOHANG|WNOWAIT hanya membaca status
+    // anak yang diminta; null_mut aman karena opsi-opsi itu tidak menulis
+    // status. Mengembalikan pid sendiri hanya bila anak itu keluar.
+    let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG | libc::WNOWAIT) };
+    r == pid
+}
+
+/// Tunggu child keluar sampai [timeout], tidak lebih (B-M2). `None` = masih
+/// hidup saat tenggat habis; pemanggil yang memutuskan (sudah dikill semua
+/// jalurnya). Tidak pernah menunggu tanpa batas.
+pub(crate) fn wait_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) | Err(_) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 /// Tunggu child dengan pengaman: `wait()` bisa menggantung kalau proses
@@ -667,14 +810,18 @@ fn wait_child_guarded(
             Ok(None) => {
                 if mulai.elapsed() >= batas {
                     kill_group(child);
-                    let _ = child.wait();
+                    // Fallback terakhir TETAP berbatas (B-M2): proses yang
+                    // tidak mau mati sesudah SIGKILL grup (mis. D-state)
+                    // tidak boleh menggantung pemanggil selamanya. Child
+                    // yang menyerah di sini dibuang apa adanya.
+                    let _ = wait_bounded(child, Duration::from_secs(5));
                     return Err("Proses proot tidak keluar; dihentikan paksa".into());
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
                 kill_group(child);
-                let _ = child.wait();
+                let _ = wait_bounded(child, Duration::from_secs(5));
                 return Err(e.to_string());
             }
         }
@@ -725,9 +872,9 @@ pub fn run_capture_in(
     if cancel.load(Ordering::Relaxed) {
         return Ok((-1, String::new()));
     }
-    let _tool_guard = TOOL_LOCK
-        .lock()
-        .map_err(|e| format!("Lock tool rusak: {e}"))?;
+    // B-M9: poison dipulihkan, bukan Err selamanya — satu panic saat lock
+    // dipegang tidak boleh mematikan semua eksekusi tool seumur proses.
+    let _tool_guard = lock_recover(&TOOL_LOCK);
     if cancel.load(Ordering::Relaxed) {
         return Ok((-1, String::new()));
     }
@@ -737,12 +884,20 @@ pub fn run_capture_in(
     let tmp = proot_run_tmp_dir()?;
     let result = (|| -> Result<(i32, String), String> {
         let mut child = spawn_proot_in(command, &tmp, workspace)?;
+        // pgid disimpan saat spawn (setsid leader => pgid == pid) untuk
+        // kill-grup SEBELUM reap pada semua jalur keluar loop di bawah.
+        let pgid = child.id() as i32;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
         // Baca kedua pipe di thread terpisah: kalau hanya satu yang dibaca, proses
-        // bisa deadlock ketika pipe yang lain penuh.
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // bisa deadlock ketika pipe yang lain penuh. Channel TERBATAS (64)
+        // + flag abandon (B-I5): reader tidak pernah menumpuk output tanpa
+        // batas dan tidak pernah memblokir selamanya saat ditinggalkan —
+        // cucu yang lolos grup (setsid sendiri) sambil memegang pipe tidak
+        // bisa menyandera TOOL_LOCK lewat join() di bawah.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
+        let abandon = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
         let pipes: Vec<Box<dyn Read + Send>> = [
             stdout.map(|p| Box::new(p) as Box<dyn Read + Send>),
@@ -753,21 +908,51 @@ pub fn run_capture_in(
         .collect();
         for pipe in pipes {
             let tx = tx.clone();
+            let abandon = Arc::clone(&abandon);
             readers.push(std::thread::spawn(move || {
                 let mut reader = BufReader::new(pipe);
+                let mut decoder = Utf8Decoder::default();
                 let mut buf = [0u8; 4096];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if tx
-                                .send(String::from_utf8_lossy(&buf[..n]).to_string())
-                                .is_err()
-                            {
-                                break;
+                            // B-M12: potongan byte mengalir lewat decoder
+                            // yang menahan urutan UTF-8 yang terpotong.
+                            let text = decoder.push(&buf[..n]);
+                            if text.is_empty() {
+                                continue;
+                            }
+                            // Kirim terbatas tanpa memblokir selamanya:
+                            // try_send + jeda singkat, berhenti total bila
+                            // abandon. (SyncSender::send_timeout masih
+                            // unstable di std, jadi pola retry ini.)
+                            let mut pending = Some(text);
+                            while let Some(chunk) = pending.take() {
+                                if abandon.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                match tx.try_send(chunk) {
+                                    Ok(()) => {}
+                                    Err(std::sync::mpsc::TrySendError::Full(chunk)) => {
+                                        std::thread::sleep(Duration::from_millis(10));
+                                        pending = Some(chunk);
+                                    }
+                                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }
+                }
+                // EOF: sekali flush untuk sisa byte yang terpotong.
+                // Penerima masih menguras di jalur normal, jadi try_send
+                // praktis langsung berhasil; gagal di sini hanya berarti
+                // penerima sudah pergi (abandon/disconnect).
+                let tail = decoder.flush();
+                if !tail.is_empty() && !abandon.load(Ordering::Relaxed) {
+                    let _ = tx.try_send(tail);
                 }
             }));
         }
@@ -804,8 +989,12 @@ pub fn run_capture_in(
                     }
                     // proot sudah keluar tetapi ada anak yatim yang masih
                     // memegang pipe: tanpa ini loop menunggu selamanya dan
-                    // TOOL_LOCK tidak pernah dilepas.
-                    if matches!(child.try_wait(), Ok(Some(_))) {
+                    // TOOL_LOCK tidak pernah dilepas. Deteksi lewat WNOWAIT
+                    // (TANPA reap) lalu bunuh grup berdasarkan pgid yang
+                    // disimpan saat spawn — SEBELUM reap terakhir mana pun
+                    // (B-M2: urutan lama me-reap leader dulu, baru
+                    // kill(-pid) atas nomor pid yang sudah bebas).
+                    if child_exited_unreaped(pgid) {
                         kill_group(&mut child);
                         break;
                     }
@@ -813,13 +1002,23 @@ pub fn run_capture_in(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        // Reader di-join SEBELUM child di-reap. Kalau `wait()` gagal/diagantung,
-        // pipe masih terbuka dan reader bisa mengunci `TOOL_LOCK` selamanya.
-        // Loop di atas sudah mematikan group saat timeout/cancel, jadi join
-        // tidak boleh menggantung; wait dipagari pengaman juga.
-        for r in readers {
-            let _ = r.join();
-        }
+        // Reader di-join SEBELUM child di-reap, tapi join-nya TERBATAS
+        // (B-I5): abandon diset, lalu satu thread joiner meng-join semua
+        // reader dan melapor lewat channel; recv_timeout ~2s. Reader yang
+        // masih memblokir di read() atas pipe yang dipegang cucu lolos-grup
+        // ditinggalkan (handle thread dibuang; ia keluar sendiri begitu
+        // pipe tertutup / abandon terbaca di pengiriman berikutnya) —
+        // fungsi tetap kembali dan TOOL_LOCK dilepas. Jalur normal (EOF)
+        // join selesai seketika karena reader sudah keluar.
+        abandon.store(true, Ordering::Relaxed);
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            for r in readers {
+                let _ = r.join();
+            }
+            let _ = joined_tx.send(());
+        });
+        let _ = joined_rx.recv_timeout(Duration::from_secs(2));
         // Drain sisa output setelah pipe tertutup.
         while let Ok(chunk) = rx.try_recv() {
             collected.push_str(&chunk);
@@ -908,10 +1107,7 @@ pub fn desktop_status() -> Result<String, String> {
         .iter()
         .any(|p| rootfs.join(p).is_file());
     let xfce = rootfs.join("usr/bin/startxfce4").is_file();
-    let running = desktop_children()
-        .lock()
-        .map(|g| !g.is_empty())
-        .unwrap_or(false);
+    let running = !lock_recover(desktop_children()).is_empty();
     Ok(json!({
         "ubuntu": installed,
         "vnc_installed": vnc,
@@ -964,17 +1160,46 @@ pub(crate) fn spawn_daemon_in(
     command: &str,
     workspace: Option<&std::path::Path>,
 ) -> Result<(std::process::Child, PathBuf), String> {
+    spawn_daemon_env(command, workspace, &[])
+}
+
+/// Sama seperti [`spawn_daemon_in`], dengan pasangan env tamu tambahan.
+///
+/// Pasangan env diset lewat `Command.env` pada proses proot host dan
+/// diteruskan ke guest (argv dibangun tanpa `env -i` bila ada pasangan —
+/// lihat [`proot_argv_in`]). Nilai-nilai ini TIDAK pernah masuk ke string
+/// perintah bash maupun elemen argv mana pun, sehingga kanal
+/// `/proc/<proot-pid>/cmdline` yang dulu membocorkan password + kunci API
+/// lewat interpolasi `{exports}...PASSWORD={pw}` tertutup (B-I3). Sisa
+/// yang diterima: env tetap terlihat proses turunan server (kelas desktop
+/// M-7) — sama seperti desktop yang memang menyuntik lewat env proses.
+pub(crate) fn spawn_daemon_env(
+    command: &str,
+    workspace: Option<&std::path::Path>,
+    env_pairs: &[(String, String)],
+) -> Result<(std::process::Child, PathBuf), String> {
     let tmp = proot_run_tmp_dir()?;
-    let mut argv = proot_argv_in(command, &tmp, workspace, false)?;
+    let guest_env = if env_pairs.is_empty() {
+        None
+    } else {
+        Some(env_pairs)
+    };
+    let mut argv = proot_argv_in(command, &tmp, workspace, false, guest_env)?;
     argv.retain(|a| a != "--kill-on-exit");
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     for (k, v) in proot_env(&tmp)? {
         cmd.env(k, v);
     }
+    for (k, v) in env_pairs {
+        cmd.env(k, v);
+    }
     cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
+    // SAFETY: sama seperti spawn_proot_in — closure hanya memanggil
+    // setsid() dan membaca errno bila gagal. Child menjadi leader grup
+    // sendiri (pgid == pid) untuk kill(-pid) di stop.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -1069,10 +1294,7 @@ pub fn start_desktop() -> Result<String, String> {
         "export DISPLAY=:1; exec /usr/bin/startxfce4 > /tmp/arka-wm.log 2>&1"
     };
     let wm = spawn_daemon(prefix)?;
-    desktop_children()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .extend([vnc, wm]);
+    lock_recover(desktop_children()).extend([vnc, wm]);
     Ok(json!({
         "port": 5901,
         "width": 1024,
@@ -1084,17 +1306,21 @@ pub fn start_desktop() -> Result<String, String> {
 
 /// Matikan seluruh grup proses desktop dan bersihkan folder tmp proot-nya.
 pub fn stop_desktop() -> Result<(), String> {
-    let taken = desktop_children()
-        .lock()
-        .map_err(|e| e.to_string())?
+    let taken = lock_recover(desktop_children())
         .drain(..)
         .collect::<Vec<_>>();
     for (mut child, tmp) in taken {
         let pid = child.id() as i32;
+        // SAFETY: child adalah leader setsid dari spawn_daemon_env
+        // (pgid == pid) dan belum pernah di-reap pada jalur ini, jadi
+        // pid-nya tidak bisa terpakai ulang; kill(-pid) menarget tepat
+        // grup proses daemon desktop ini.
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
-        let _ = child.wait();
+        // B-M2: tunggu TERBATAS — anak yang tak mau mati tidak boleh
+        // menggantung thread stop selamanya.
+        let _ = wait_bounded(&mut child, Duration::from_secs(5));
         let _ = fs::remove_dir_all(&tmp);
     }
     Ok(())
@@ -1189,5 +1415,74 @@ impl Shell for ProotShell {
 
     fn diagnostic(&self) -> Result<String, String> {
         diagnostic()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{libs_ready_cached, Utf8Decoder};
+    use std::sync::Mutex;
+
+    #[test]
+    fn decoder_utuh_tanpa_potongan() {
+        let mut d = Utf8Decoder::default();
+        assert_eq!(d.push("halo dunia".as_bytes()), "halo dunia");
+        assert_eq!(d.flush(), "");
+    }
+
+    #[test]
+    fn decoder_karakter_multibyte_terpotong_di_setiap_offset() {
+        // é = 2 byte, €/— = 3 byte, 🚀 = 4 byte: potong input gabungannya
+        // di SETIAP offset byte dan pastikan hasil akhirnya persis sama
+        // (tidak ada karakter yang rusak jadi � di batas potongan).
+        let input = "aé€—🚀z";
+        let bytes = input.as_bytes();
+        for split in 0..=bytes.len() {
+            let mut d = Utf8Decoder::default();
+            let mut out = d.push(&bytes[..split]);
+            out.push_str(&d.push(&bytes[split..]));
+            out.push_str(&d.flush());
+            assert_eq!(out, input, "potongan di byte {split} merusak output");
+        }
+    }
+
+    #[test]
+    fn decoder_byte_tidak_valid_jadi_replacement() {
+        let mut d = Utf8Decoder::default();
+        let out = d.push(&[b'a', 0xFF, b'b']);
+        assert_eq!(out, "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn decoder_flush_urutan_terpotong_di_eof() {
+        let mut d = Utf8Decoder::default();
+        // Awalan 🚀 (F0 9F 9A 80) tanpa byte terakhir, lalu EOF.
+        assert_eq!(d.push(&[0xF0, 0x9F, 0x9A]), "");
+        assert_eq!(d.flush(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn libs_ready_hanya_cache_ok() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let slot: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+        let calls = AtomicUsize::new(0);
+        // Gagal pertama TIDAK di-cache: panggilan berikutnya menghitung ulang.
+        let first = libs_ready_cached(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("sementara".to_string())
+        });
+        assert!(first.is_err());
+        let second = libs_ready_cached(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(second.is_ok());
+        // Ok TER-cache: compute tidak dipanggil lagi.
+        let third = libs_ready_cached(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("tidak boleh dipanggil".to_string())
+        });
+        assert!(third.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

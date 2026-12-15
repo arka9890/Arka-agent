@@ -177,23 +177,58 @@ fn json_str<'a>(env: &mut JNIEnv<'a>, value: &str) -> JString<'a> {
     }
 }
 
+/// Jalankan [f] dengan penangkap panic (B-I4): panic yang lolos dari
+/// `extern "system"` adalah UB / abort proses; di sini panic diubah
+/// menjadi `Err(payload)` supaya pemanggil bisa melempar
+/// `RuntimeException` (atau bentuk error khasnya sendiri) alih-alih app
+/// mati tanpa exception. Payload panic di-downcast apa adanya:
+/// `&str`/`String` tampil apa adanya, tipe lain menjadi generik.
+fn catch_jni<F: FnOnce() -> T, T>(f: F) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = e.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            Err(msg)
+        }
+    }
+}
+
 /// Jalankan [f]; kalau gagal, lempar exception dan kembalikan string kosong.
+/// Panic di dalam [f] juga menjadi exception (lewat [`catch_jni`]) —
+/// inilah penampung utama batas JNI untuk semua entri yang memakai helper
+/// ini.
 fn json_result<'a>(
     env: &mut JNIEnv<'a>,
     f: impl FnOnce() -> Result<String, String>,
 ) -> JString<'a> {
-    match f() {
-        Ok(s) => json_str(env, &s),
-        Err(e) => {
+    match catch_jni(f) {
+        Ok(Ok(s)) => json_str(env, &s),
+        Ok(Err(e)) => {
             fail(env, e);
+            JString::default()
+        }
+        Err(p) => {
+            fail(env, format!("internal panic: {p}"));
             JString::default()
         }
     }
 }
 
 fn unit_result(env: &mut JNIEnv, f: impl FnOnce() -> Result<(), String>) {
-    if let Err(e) = f() {
-        fail(env, e);
+    match catch_jni(f) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            fail(env, e);
+        }
+        Err(p) => {
+            fail(env, format!("internal panic: {p}"));
+        }
     }
 }
 
@@ -208,7 +243,7 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_nativeInit<'local>(
 ) {
     let files = ju::arg_str(&mut env, &files_dir);
     let libs = ju::arg_str(&mut env, &native_lib_dir);
-    let result = (|| -> Result<(), String> {
+    let result = catch_jni(|| -> Result<(), String> {
         paths::init(paths::AppPaths::android(files.clone().into(), libs.into()))?;
         db::init(&format!("{files}/arka.db"))?;
         // Enkripsi API key ada di Kotlin (Keystore); Rust memanggilnya lewat
@@ -221,9 +256,15 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_nativeInit<'local>(
         // Satu-satunya implementasi Shell di platform ini.
         shell::init(Box::new(proot_manager::ProotShell));
         proot_manager::check_executable()
-    })();
-    if let Err(e) = result {
-        fail(&mut env, e);
+    });
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            fail(&mut env, e);
+        }
+        Err(p) => {
+            fail(&mut env, format!("internal panic: {p}"));
+        }
     }
 }
 
@@ -574,14 +615,29 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_chatStream<'local>(
     };
 
     let events = JniEvents::new(env, cb);
-    let result = agent::chat(req, &events);
-    // Kembalikan JNIEnv supaya id pesan bisa dibuat sebagai JString.
-    let mut env = events.into_env();
-    match result {
-        Ok(id) => json_str(&mut env, &id),
+    // B-I4: panic di core agent tidak boleh menyeberangi batas JNI.
+    // JniEvents masih bisa dipakai sesudah unwind (borrow RefCell lepas
+    // saat guard-nya jatuh selama unwind), jadi panic disampaikan lewat
+    // events.error seperti jalur Err biasa, dan fungsi kembali "".
+    let caught = catch_jni(|| run_chat(req, &events));
+    match caught {
+        Ok(Ok(id)) => {
+            // Kembalikan JNIEnv supaya id pesan bisa dibuat sebagai JString.
+            let mut env = events.into_env();
+            json_str(&mut env, &id)
+        }
         // Pesan error sudah dikirim lewat events.error().
-        Err(_) => JString::default(),
+        Ok(Err(_)) => JString::default(),
+        Err(p) => {
+            events.error(&format!("internal panic: {p}"));
+            JString::default()
+        }
     }
+}
+
+/// Badan chat yang dipanggil `chatStream` di bawah [`catch_jni`].
+fn run_chat(req: agent::ChatRequest, events: &JniEvents<'_>) -> Result<String, String> {
+    agent::chat(req, events)
 }
 
 #[no_mangle]
@@ -591,7 +647,9 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_cancelChat<'local>(
     session_id: JString<'local>,
 ) {
     let session_id = ju::arg_str(&mut env, &session_id);
-    agent::request_cancel(&session_id);
+    if let Err(p) = catch_jni(|| agent::request_cancel(&session_id)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
 }
 
 /// Jawaban kartu persetujuan dari UI (Izinkan / Tolak).
@@ -603,7 +661,9 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_resolveApproval<'local>(
     approved: jboolean,
 ) {
     let id = ju::arg_str(&mut env, &id);
-    ui::resolve_approval(&id, approved != 0);
+    if let Err(p) = catch_jni(|| ui::resolve_approval(&id, approved != 0)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
 }
 
 /// Jawaban kartu persetujuan dengan tingkat izin: 0 tolak, 1 sekali,
@@ -616,7 +676,9 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_resolveApprovalChoice<'loca
     choice: jint,
 ) {
     let id = ju::arg_str(&mut env, &id);
-    ui::resolve_approval_choice(&id, choice);
+    if let Err(p) = catch_jni(|| ui::resolve_approval_choice(&id, choice)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
 }
 
 /// Jawaban pertanyaan pilihan ganda dari UI (indeks pilihan, < 0 = batal).
@@ -628,7 +690,9 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_answerQuestion<'local>(
     choice: jint,
 ) {
     let id = ju::arg_str(&mut env, &id);
-    ui::answer_question(&id, choice);
+    if let Err(p) = catch_jni(|| ui::answer_question(&id, choice)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
 }
 
 // ----------------------------------------------------------------- files
@@ -756,14 +820,18 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_workspaceSize<'local>(
     workspace: JString<'local>,
 ) -> jlong {
     let workspace = ju::arg_str(&mut env, &workspace);
-    let result = (|| -> Result<i64, String> {
+    let result = catch_jni(|| -> Result<i64, String> {
         let root = ctx::workspace_root(&workspace)?;
         file::workspace_size_at(&root)
-    })();
+    });
     match result {
-        Ok(n) => n,
-        Err(e) => {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
             fail(&mut env, e);
+            0
+        }
+        Err(p) => {
+            fail(&mut env, format!("internal panic: {p}"));
             0
         }
     }
@@ -794,8 +862,12 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_installUbuntu<'local>(
     install_cancel().store(false, Ordering::SeqCst);
     let token = cancel_token(install_cancel());
     let events = JniEvents::new(env, cb);
-    let result = shell::active().and_then(|s| s.prepare(&events, token.as_ref()));
+    let caught = catch_jni(|| shell::active().and_then(|s| s.prepare(&events, token.as_ref())));
     token.store(true, Ordering::SeqCst);
+    let result = match caught {
+        Ok(r) => r,
+        Err(p) => Err(format!("internal panic: {p}")),
+    };
     if let Err(e) = result {
         events.error(&e);
     }
@@ -803,10 +875,12 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_installUbuntu<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_cancelInstall<'local>(
-    _env: JNIEnv,
-    _class: JClass,
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
 ) {
-    install_cancel().store(true, Ordering::SeqCst);
+    if let Err(p) = catch_jni(|| install_cancel().store(true, Ordering::SeqCst)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
 }
 
 /// Jalankan perintah Linux di dalam Ubuntu; output streaming ke `cb.onOutput`.
@@ -829,21 +903,29 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_execCommand<'local>(
     // sementara tab File menampilkan folder sesi, dan pengguna melihat file
     // yang "hilang".
     let root = ctx::workspace_root_created(&workspace);
-    let result = match root {
-        Err(e) => Err(e),
-        Ok(root) => shell::active().and_then(|s| {
-            // Terminal manual boleh jalan lama (`pip install`, build). Beda
-            // dengan tool chat yang dibatasi 120 detik.
-            s.exec_in_with_timeout(
-                &command,
-                Some(&root),
-                token.as_ref(),
-                &mut |chunk| events.output(chunk),
-                Some(std::time::Duration::from_secs(600)),
-            )
-        }),
-    };
+    // B-I4: panic masuk sebagai Err "internal panic: ..." dan jatuh ke
+    // jalur Err lama di bawah (output + exit -1).
+    let caught = catch_jni(|| -> Result<arka_core::shell::ExecOutcome, String> {
+        match root {
+            Err(e) => Err(e),
+            Ok(root) => shell::active().and_then(|s| {
+                // Terminal manual boleh jalan lama (`pip install`, build). Beda
+                // dengan tool chat yang dibatasi 120 detik.
+                s.exec_in_with_timeout(
+                    &command,
+                    Some(&root),
+                    token.as_ref(),
+                    &mut |chunk| events.output(chunk),
+                    Some(std::time::Duration::from_secs(600)),
+                )
+            }),
+        }
+    });
     token.store(true, Ordering::SeqCst);
+    let result = match caught {
+        Ok(r) => r,
+        Err(p) => Err(format!("internal panic: {p}")),
+    };
     match result {
         Ok(outcome) => {
             // Beri penutup yang jelas: terminal tidak boleh terlihat "menggantung"
@@ -873,10 +955,12 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_execCommand<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_cancelExec<'local>(
-    _env: JNIEnv,
-    _class: JClass,
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
 ) {
-    exec_cancel().store(true, Ordering::SeqCst);
+    if let Err(p) = catch_jni(|| exec_cancel().store(true, Ordering::SeqCst)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
 }
 
 #[no_mangle]
@@ -904,9 +988,15 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_installDesktop<'local>(
     _class: JClass<'local>,
     cb: JObject<'local>,
 ) {
-    let events = JniEvents::new(env, cb);
+    // B-M10: reset flag batal seperti empat titik masuk install lain —
+    // tanpa ini, desktop install yang menyusul pembatalan sebelumnya
+    // langsung abort di pemeriksaan cancel pertama run_capture.
+    install_cancel().store(false, Ordering::SeqCst);
     let cancel = cancel_token(install_cancel());
-    if let Err(e) = proot_manager::install_desktop(&events, &cancel) {
+    let events = JniEvents::new(env, cb);
+    let caught = catch_jni(|| proot_manager::install_desktop(&events, &cancel))
+        .unwrap_or_else(|p| Err(format!("internal panic: {p}")));
+    if let Err(e) = caught {
         events.error(&e);
     }
     cancel.store(true, Ordering::SeqCst);
@@ -959,7 +1049,11 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_desktopMouse<'local>(
     } else {
         format!("DISPLAY=:1 xdotool mousemove {x} {y}")
     };
-    xdotool(&cmd)
+    // B-I4: bentuk error lama fungsi ini adalah kode -1 (tanpa exception).
+    match catch_jni(|| xdotool(&cmd)) {
+        Ok(code) => code,
+        Err(_) => -1,
+    }
 }
 
 /// Tombol khusus. Hanya nama yang ada di whitelist yang diteruskan ke shell.
@@ -977,7 +1071,13 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_desktopKey<'local>(
     if !aman {
         return -1;
     }
-    xdotool(&format!("DISPLAY=:1 xdotool key --clearmodifiers {name}"))
+    match catch_jni(|| xdotool(&format!("DISPLAY=:1 xdotool key --clearmodifiers {name}"))) {
+        Ok(code) => code,
+        Err(p) => {
+            fail(&mut env, format!("internal panic: {p}"));
+            -1
+        }
+    }
 }
 
 /// Ketik teks ke desktop. Tanda kutip tunggal di-escape supaya aman di shell.
@@ -989,9 +1089,17 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_desktopType<'local>(
 ) -> jint {
     let isi = ju::arg_str(&mut env, &text);
     let escaped = isi.replace('\'', "'\\''");
-    xdotool(&format!(
-        "DISPLAY=:1 xdotool type --clearmodifiers --delay 12 -- '{escaped}'"
-    ))
+    match catch_jni(|| {
+        xdotool(&format!(
+            "DISPLAY=:1 xdotool type --clearmodifiers --delay 12 -- '{escaped}'"
+        ))
+    }) {
+        Ok(code) => code,
+        Err(p) => {
+            fail(&mut env, format!("internal panic: {p}"));
+            -1
+        }
+    }
 }
 
 // ------------------------------------------------------------- VirGL (GPU)
@@ -1091,6 +1199,9 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuEnableText<'local>(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .stdin(Stdio::null());
+        // SAFETY: closure pre_exec hanya memanggil setsid() dan membaca
+        // errno bila gagal; child menjadi leader grup sendiri
+        // (pgid == pid) untuk kill(-pid) di bawah / gpuDisable.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -1099,16 +1210,17 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuEnableText<'local>(
                 Ok(())
             });
         }
-        if let Some(mut old) = virgl_child().lock().map_err(|e| e.to_string())?.take() {
+        let old = proot_manager::lock_recover(virgl_child()).take();
+        if let Some(mut old) = old {
+            // SAFETY: old adalah leader setsid (pre_exec di atas) dan
+            // belum di-reap — pid tertahan Child, tidak terpakai ulang.
             unsafe { libc::kill(-(old.id() as i32), libc::SIGKILL) };
-            let _ = old.wait();
+            let _ = proot_manager::wait_bounded(&mut old, Duration::from_secs(5));
         }
         let child = cmd
             .spawn()
             .map_err(|e| format!("Gagal menjalankan server VirGL: {e}"))?;
-        *virgl_child()
-            .lock()
-            .map_err(|e| e.to_string())? = Some(child);
+        *proot_manager::lock_recover(virgl_child()) = Some(child);
         proot_manager::set_gpu_active(true);
         std::thread::sleep(Duration::from_secs(2));
         Ok(format!(
@@ -1126,13 +1238,15 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_gpuDisable<'local>(
 ) {
     unit_result(&mut env, || {
         proot_manager::set_gpu_active(false);
-        if let Some(mut child) = virgl_child()
-            .lock()
-            .map_err(|e| e.to_string())?
-            .take()
-        {
+        let taken = proot_manager::lock_recover(virgl_child()).take();
+        if let Some(mut child) = taken {
+            // SAFETY: child adalah leader setsid (pre_exec gpuEnableText)
+            // dan belum di-reap — pgid == pid dan tidak terpakai ulang.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.wait();
+            let _ = proot_manager::wait_bounded(
+                &mut child,
+                std::time::Duration::from_secs(5),
+            );
         }
         Ok(())
     })
@@ -1145,7 +1259,13 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeStatusJson<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    json_str(&mut env, &opencode_engine::status_json())
+    match catch_jni(|| opencode_engine::status_json()) {
+        Ok(s) => json_str(&mut env, &s),
+        Err(p) => {
+            fail(&mut env, format!("internal panic: {p}"));
+            JString::default()
+        }
+    }
 }
 
 /// Unduh + pasang engine OpenCode (pinned). Progres lewat InstallCallback;
@@ -1159,11 +1279,17 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeInstall<'local>(
     install_cancel().store(false, Ordering::SeqCst);
     let token = cancel_token(install_cancel());
     let events = JniEvents::new(env, cb);
-    let result = opencode_engine::install(
-        |percent, label| events.progress(percent, label),
-        token.as_ref(),
-    );
+    let caught = catch_jni(|| {
+        opencode_engine::install(
+            |percent, label| events.progress(percent, label),
+            token.as_ref(),
+        )
+    });
     token.store(true, Ordering::SeqCst);
+    let result = match caught {
+        Ok(r) => r,
+        Err(p) => Err(format!("internal panic: {p}")),
+    };
     if let Err(e) = result {
         events.error(&e);
     }
@@ -1185,6 +1311,38 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeStop<'local>(
     _class: JClass<'local>,
 ) -> JString<'local> {
     json_result(&mut env, || opencode_engine::stop())
+}
+
+/// Daftarkan turn sesi lokal sedang berjalan (B-I2). WIRING KOTLIN ADA DI
+/// AND-T6: Kotlin harus memanggil ini sebelum prompt lokal pertama dan
+/// `opencodeTurnEnd` sesudah turn selesai (semua jalur keluar). Sampai
+/// saat itu registry kosong di prod dan restart beda-workspace tidak
+/// pernah ditolak — benar secara perilaku, hanya belum protektif.
+/// Nama JNI persis: `opencodeTurnBegin(sessionId: String)` /
+/// `opencodeTurnEnd(sessionId: String)` (external fun di `Arka`).
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeTurnBegin<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: JString<'local>,
+) {
+    let session_id = ju::arg_str(&mut env, &session_id);
+    if let Err(p) = catch_jni(|| opencode_engine::turn_begin(&session_id)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
+}
+
+/// Cabut registrasi turn sesi lokal (B-I2; pasangan `opencodeTurnBegin`).
+#[no_mangle]
+pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeTurnEnd<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: JString<'local>,
+) {
+    let session_id = ju::arg_str(&mut env, &session_id);
+    if let Err(p) = catch_jni(|| opencode_engine::turn_end(&session_id)) {
+        fail(&mut env, format!("internal panic: {p}"));
+    }
 }
 
 /// Satu permintaan HTTP ke server OpenCode lokal (basic auth ditambahkan
@@ -1227,11 +1385,17 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeUpdate<'local>(
     install_cancel().store(false, Ordering::SeqCst);
     let token = cancel_token(install_cancel());
     let events = JniEvents::new(env, cb);
-    let result = opencode_engine::update(
-        |percent, label| events.progress(percent, label),
-        token.as_ref(),
-    );
+    let caught = catch_jni(|| {
+        opencode_engine::update(
+            |percent, label| events.progress(percent, label),
+            token.as_ref(),
+        )
+    });
     token.store(true, Ordering::SeqCst);
+    let result = match caught {
+        Ok(r) => r,
+        Err(p) => Err(format!("internal panic: {p}")),
+    };
     if let Err(e) = result {
         events.error(&e);
     }
@@ -1465,7 +1629,13 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_defaultSystemPrompt<'local>
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    json_str(&mut env, &agent::default_system_prompt())
+    match catch_jni(|| agent::default_system_prompt()) {
+        Ok(s) => json_str(&mut env, &s),
+        Err(p) => {
+            fail(&mut env, format!("internal panic: {p}"));
+            JString::default()
+        }
+    }
 }
 
 #[no_mangle]
@@ -1566,6 +1736,27 @@ mod tests {
             );
             assert!(teks.ends_with('\n'), "teks {v:?} tidak diakhiri newline");
         }
+    }
+
+    #[test]
+    fn catch_jni_panic_str_jadi_err_berisi_payload() {
+        let r: Result<i32, String> = super::catch_jni(|| -> i32 { panic!("boom-str") });
+        let e = r.expect_err("panic &str harus jadi Err");
+        assert!(e.contains("boom-str"), "payload panic hilang: {e}");
+    }
+
+    #[test]
+    fn catch_jni_panic_string_jadi_err_berisi_payload() {
+        let r: Result<i32, String> =
+            super::catch_jni(|| -> i32 { std::panic::panic_any("boom-string".to_string()) });
+        let e = r.expect_err("panic String harus jadi Err");
+        assert!(e.contains("boom-string"), "payload panic hilang: {e}");
+    }
+
+    #[test]
+    fn catch_jni_closure_normal_lolos_ok() {
+        assert_eq!(super::catch_jni(|| 42), Ok(42));
+        assert_eq!(super::catch_jni(|| "teks".to_string()), Ok("teks".to_string()));
     }
 }
 

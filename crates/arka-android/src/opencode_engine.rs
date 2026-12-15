@@ -12,8 +12,9 @@
 //! Ubuntu (glibc) kandidat gnu didahulukan; musl adalah fallback.
 
 use crate::proot_manager;
+use crate::proot_manager::lock_recover;
 use arka_core::{paths, settings};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::collections::HashSet;
 use std::fs;
@@ -21,7 +22,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = "2.0.31";
@@ -41,6 +42,92 @@ static OPENCODE_CHILD: OnceLock<Mutex<Option<(Child, PathBuf)>>> = OnceLock::new
 
 fn child_slot() -> &'static Mutex<Option<(Child, PathBuf)>> {
     OPENCODE_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+/// Serialisasi start/stop server (B-I1, padanan desktop T1 `START_LOCK`):
+/// tanpa kunci ini Stop yang ditekan selama startup bisa dibunuh oleh loop
+/// kandidat lalu loop itu menyalakan port berikutnya (Stop tak pernah
+/// berlaku), dan dua start bersamaan bisa menimpa slot child — child yang
+/// tertimpa hilang dari tracking tanpa dibunuh/di-wait (bocor).
+///
+/// Invarian pemakaian (audit deadlock): pemegang kunci TIDAK BOLEH
+/// memanggil `start*`/`stop` publik mana pun (Mutex std tidak reentrant);
+/// `start_inner`/`stop_inner` adalah badan tanpa kunci yang hanya boleh
+/// dipanggil dengan kunci sudah dipegang. `update()` sengaja TIDAK
+/// memegang kunci ini di badannya — ia memanggil `stop()` lalu
+/// `start_for_workspace()` berurutan, masing-masing mengambil kunci
+/// sendiri. Entri JNI install (`opencodeInstall`/`opencodeUpdate`) tidak
+/// pernah memegang kunci engine. Satu-satunya kunci lain yang diambil
+/// sambil memegang kunci ini adalah `TOOL_LOCK` (jalur pkill yatim di
+/// `stop_inner`) dan slot child/registry; tidak ada jalur proot yang
+/// mengambil kunci ini, jadi urutan tidak pernah terbalik.
+static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn start_lock() -> &'static Mutex<()> {
+    START_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Grace menunggu proses mati setelah SIGKILL grup (sesudah itu menyerah;
+/// wait tidak pernah tanpa batas, B-M2).
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_WAIT_POLL: Duration = Duration::from_millis(50);
+
+// ── Registry turn yang sedang berjalan (B-I2, padanan desktop T6a) ──────────
+//
+// Satu server dipakai bersama semua sesi lokal, tetapi hanya bisa berada
+// di satu workspace. Tanpa registry ini, restart beda-workspace di
+// `start_inner` mematikan server di bawah turn sesi lain yang sedang
+// berjalan (poll loop-nya di Kotlin, Lane A). Registry diisi JNI
+// `opencodeTurnBegin`/`opencodeTurnEnd` (di-wire Kotlin di AND-T6; sampai
+// saat itu registry kosong di prod dan perilaku tidak berubah).
+// Aturan hanya berlaku di cabang restart beda-workspace:
+//  - start di workspace sama dengan server sehat: tidak pernah ditolak.
+//  - tidak ada server sehat: tidak pernah ditolak oleh aturan ini.
+//  - restart beda workspace: ditolak selama ada turn terdaftar selain
+//    milik pemanggil (`restart_blocked_by`).
+// Urutan kunci: START_LOCK lebih dulu, registry sesudahnya; registrasi
+// JNI tidak pernah menyentuh START_LOCK, jadi tidak ada inversi urutan.
+static IN_FLIGHT: OnceLock<Arc<Mutex<HashSet<String>>>> = OnceLock::new();
+
+fn in_flight_registry() -> Arc<Mutex<HashSet<String>>> {
+    IN_FLIGHT
+        .get_or_init(|| Arc::new(Mutex::new(HashSet::new())))
+        .clone()
+}
+
+/// Daftarkan satu turn sesi [session_id] sedang berjalan (JNI
+/// `opencodeTurnBegin`; wiring Kotlin di AND-T6). Id kosong diabaikan.
+pub fn turn_begin(session_id: &str) {
+    let id = session_id.trim();
+    if !id.is_empty() {
+        lock_recover(&in_flight_registry()).insert(id.to_string());
+    }
+}
+
+/// Cabut registrasi turn [session_id] (JNI `opencodeTurnEnd`).
+pub fn turn_end(session_id: &str) {
+    lock_recover(&in_flight_registry()).remove(session_id.trim());
+}
+
+/// Snapshot registry turn yang sedang berjalan.
+fn in_flight_snapshot() -> HashSet<String> {
+    lock_recover(&in_flight_registry()).clone()
+}
+
+/// Predikat murni (tanpa lock/IO): apakah restart beda workspace harus
+/// ditolak karena ada turn terdaftar selain milik pemanggil? `caller`
+/// adalah identitas turn pemanggil; `None` (JNI opencodeStart dan pemanggil
+/// lain tanpa turn) berarti turn apa pun menghalangi restart.
+fn restart_blocked_by(in_flight: &HashSet<String>, caller: Option<&str>) -> bool {
+    in_flight.iter().any(|id| caller != Some(id.as_str()))
+}
+
+/// Pesan penolakan restart beda workspace (bahasa pengguna, sama seperti
+/// desktop).
+fn restart_refusal_error() -> String {
+    "Sesi lokal lain sedang berjalan di workspace berbeda. Server tidak \
+     di-restart agar turn itu tidak terputus; coba lagi setelah sesi itu selesai."
+        .to_string()
 }
 
 /// Folder engine di host (`<filesDir>/engine`). Tidak dibuat di sini —
@@ -75,20 +162,56 @@ fn log_tail(max_chars: usize) -> String {
     text.chars().skip(count - max_chars).collect()
 }
 
+/// Kunci generasi password (S4): dua thread yang sama-sama kehilangan
+/// nilai di settings tidak boleh menghasilkan password berbeda lalu
+/// sama-sama menyimpannya (yang terakhir menang di DB, server yang sudah
+/// menyala memakai yang kalah → 401 permanen).
+static PASSWORD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn password_lock() -> &'static Mutex<()> {
+    PASSWORD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Password basic-auth server. Disimpan di tabel settings; server hanya
 /// listen di 127.0.0.1, jadi ini pelindung dari proses lokal lain, bukan
-/// kredensial jaringan.
+/// kredensial jaringan. SISA YANG DITERIMA: penyimpanan plaintext di
+/// settings (tidak lewat SecretStore/Keystore seperti kunci provider) —
+/// tidak diubah di task ini; sandbox per-app Android membatasi pembaca DB
+/// ke uid yang sama (kelas B-M3 desktop).
 fn server_password() -> Result<String, String> {
     if let Some(p) = settings::get("opencode_server_password") {
         if !p.trim().is_empty() {
             return Ok(p);
         }
     }
-    let seed = SystemTime::now()
+    let _guard = lock_recover(password_lock());
+    // Double-check di bawah kunci: thread lain mungkin sudah mengisi.
+    if let Some(p) = settings::get("opencode_server_password") {
+        if !p.trim().is_empty() {
+            return Ok(p);
+        }
+    }
+    let pw = generate_server_password();
+    settings::set("opencode_server_password", &pw)?;
+    Ok(pw)
+}
+
+/// Hasilkan password baru: campuran entropi `/dev/urandom` (8 byte bila
+/// terbaca) dengan waktu^pid lama sebagai fallback/penguat, lalu
+/// xorshift64* seperti semula.
+fn generate_server_password() -> String {
+    let mut seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
         ^ ((std::process::id() as u128) << 64);
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 8];
+        if f.read_exact(&mut buf).is_ok() {
+            seed ^= u64::from_le_bytes(buf) as u128;
+            seed ^= seed << 1;
+        }
+    }
     let mut x = seed.max(1);
     let mut pw = String::with_capacity(32);
     while pw.len() < 32 {
@@ -100,8 +223,7 @@ fn server_password() -> Result<String, String> {
         pw.push_str(&format!("{v:016x}"));
     }
     pw.truncate(32);
-    settings::set("opencode_server_password", &pw)?;
-    Ok(pw)
+    pw
 }
 
 fn b64_encode(data: &[u8]) -> String {
@@ -439,6 +561,13 @@ pub fn install<F: FnMut(i32, &str)>(
 
 /// Perbarui engine ke rilis terbaru dari registry npm lalu restart server
 /// (di workspace yang terakhir dipakai) agar binary baru yang berjalan.
+///
+/// Catatan kunci (B-I1): fungsi ini SENGAJA tidak memegang `START_LOCK`
+/// di badannya — `stop()` dan `start_for_workspace()` di bawah masing-
+/// masing mengambil kunci itu sendiri. Memegangnya di sini lalu memanggil
+/// keduanya akan deadlock (Mutex std tidak reentrant). Konsekuensinya
+/// start/stop lain bisa menyela di jeda antar-langkah, tetapi tidak ada
+/// interleave di dalam satu start/stop.
 pub fn update<F: FnMut(i32, &str)>(
     progress: F,
     cancel: &AtomicBool,
@@ -448,6 +577,9 @@ pub fn update<F: FnMut(i32, &str)>(
     if !is_newer(&release.version, current.as_deref()) {
         return Ok(current.unwrap_or_else(|| release.version.clone()));
     }
+    // was_running memakai healthy_on (= probe == Ours, B-C1): server asing
+    // yang kebetulan menjawab 200 di port kita tidak lagi membuat update
+    // mengira server kita sedang berjalan.
     let was_running = running() || healthy_on(current_port());
     if was_running {
         stop()?;
@@ -471,9 +603,7 @@ fn stored_version() -> Option<String> {
 
 /// Apakah server masih hidup (proses belum keluar)?
 pub fn running() -> bool {
-    let Ok(mut guard) = child_slot().lock() else {
-        return false;
-    };
+    let mut guard = lock_recover(child_slot());
     let Some((child, _)) = guard.as_mut() else {
         return false;
     };
@@ -501,23 +631,154 @@ fn set_current_port(port: u16) {
     let _ = settings::set("opencode_port", &port.to_string());
 }
 
+/// Hasil probe identitas server di satu port (B-C1, padanan desktop T1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortProbe {
+    /// `/api/info` menjawab payload ServerInfo OpenCode yang valid.
+    Ours,
+    /// Ada layanan HTTP yang menjawab, tapi payload-nya bukan ServerInfo
+    /// OpenCode (atau tidak bisa dipastikan): jangan diadopsi, jangan dibunuh.
+    Foreign,
+    /// Tidak ada yang menjawab di port itu.
+    Absent,
+}
+
+/// Probe satu port: ambil `/api/info` (dengan auth kita seperti biasa, jalur
+/// status-aware [`http_outcome_on_port`]) dan cocokkan identitasnya. Hanya
+/// [`PortProbe::Ours`] yang boleh diadopsi atau dimatikan. Non-2xx berarti
+/// ada layanan HTTP yang menjawab ([`HttpOutcome::Status`]) → Foreign;
+/// gagal transport → Absent.
+fn probe_port(port: u16) -> PortProbe {
+    match http_outcome_on_port(port, "GET", "/api/info", "", 2) {
+        HttpOutcome::Ok(raw) if is_opencode_info_payload(&raw) => PortProbe::Ours,
+        HttpOutcome::Ok(_) => PortProbe::Foreign,
+        HttpOutcome::Status(_, _) => PortProbe::Foreign,
+        HttpOutcome::Transport(_) => PortProbe::Absent,
+    }
+}
+
+/// Sehat *dan* teridentifikasi sebagai server OpenCode kita. HTTP 200 saja
+/// tidak cukup: SPA/dev server yang menjawab 200 untuk path apa pun juga
+/// harus ditolak (B-C1 — dulu ini `http_on_port(...).is_ok()`).
 fn healthy_on(port: u16) -> bool {
-    http_on_port(port, "GET", "/api/info", "", 2).is_ok()
+    probe_port(port) == PortProbe::Ours
+}
+
+/// Parse JSON dan ambil bagian `data` kalau ada (server v2 membungkus hasil
+/// dalam `{data: ...}`; bentuk lama langsung objek). Padanan desktop
+/// `data_value` — crate ini sebelumnya belum punya helper ini.
+fn data_value(raw: &str) -> Result<Value, String> {
+    let v: Value =
+        serde_json::from_str(raw).map_err(|e| format!("Respons server tidak valid: {e}"))?;
+    if let Some(d) = v.get("data") {
+        return Ok(d.clone());
+    }
+    Ok(v)
+}
+
+/// Validasi payload `/api/info` sebagai ServerInfo OpenCode (fungsi murni,
+/// tanpa jaringan; port dari desktop). Schema ServerInfo mewajibkan
+/// `version` (string non-kosong berisi digit), `pid` (integer >= 0),
+/// `urls` (array string), dan `paths.tmp` (string non-kosong); gabungan
+/// keempatnya adalah identitas positifnya, jadi JSON asing yang hanya
+/// punya salah satunya ditolak. Pembungkus `{data: ...}` diterima lewat
+/// [`data_value`].
+fn is_opencode_info_payload(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(v) = data_value(raw) else {
+        return false;
+    };
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let version_ok = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(|s| {
+            let s = s.trim();
+            !s.is_empty() && s.chars().any(|c| c.is_ascii_digit())
+        })
+        .unwrap_or(false);
+    let pid_ok = obj.get("pid").and_then(Value::as_u64).is_some();
+    let urls_ok = obj
+        .get("urls")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().all(Value::is_string))
+        .unwrap_or(false);
+    let tmp_ok = obj
+        .get("paths")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("tmp"))
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    version_ok && pid_ok && urls_ok && tmp_ok
+}
+
+/// Tunggu `child` keluar sampai [timeout], tidak lebih (B-M2). `None` =
+/// masih hidup saat tenggat habis.
+fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) | Err(_) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(CHILD_WAIT_POLL);
+            }
+        }
+    }
+}
+
+/// Bunuh grup proses child lalu tunggu TERBATAS. Mengembalikan `true` bila
+/// child terbukti keluar sebelum tenggat.
+fn kill_and_wait_bounded(child: &mut Child) -> bool {
+    let pid = child.id() as i32;
+    // SAFETY: child adalah leader setsid dari spawn_daemon_env
+    // (pre_exec setsid) sehingga pgid == pid; child belum di-reap pada
+    // semua jalur pemanggilan ini, jadi pid tidak bisa terpakai ulang
+    // sebagai pgid lain antara pengambilan pid dan sinyal.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    wait_bounded(child, CHILD_WAIT_TIMEOUT).is_some()
+}
+
+/// Ambil child tersimpan (kalau ada) dari slot, dengan pemulihan poison.
+fn take_child() -> Option<(Child, PathBuf)> {
+    lock_recover(child_slot()).take()
 }
 
 /// Bunuh child yang tersimpan (kalau ada) dan bersihkan folder tmp-nya.
-fn stop_child_silent() {
-    let taken = child_slot()
-        .lock()
-        .map(|mut g| g.take())
-        .unwrap_or_default();
-    if let Some((mut child, tmp)) = taken {
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+/// Mengembalikan `true` bila tidak ada child atau child terbukti keluar
+/// dalam batas tunggu; `false` bila masih hidup sesudah SIGKILL + batas
+/// (pemanggil di jalur stop harus melaporkannya sebagai gagal, B-M1).
+fn stop_child_silent() -> bool {
+    match take_child() {
+        None => true,
+        Some((mut child, tmp)) => {
+            let gone = kill_and_wait_bounded(&mut child);
+            let _ = fs::remove_dir_all(&tmp);
+            gone
         }
-        let _ = child.wait();
-        let _ = fs::remove_dir_all(&tmp);
     }
+}
+
+/// Simpan child baru ke slot. Bila slot masih berisi child lama, child
+/// lama dibunuh + ditunggu berbatas dulu — tidak ada lagi penimpaan
+/// diam-diam yang membocorkan server tak terlacak (B-I1).
+fn store_child(child: Child, tmp: PathBuf) {
+    let old = take_child();
+    if let Some((mut old_child, old_tmp)) = old {
+        kill_and_wait_bounded(&mut old_child);
+        let _ = fs::remove_dir_all(&old_tmp);
+    }
+    *lock_recover(child_slot()) = Some((child, tmp));
 }
 
 /// Satu permintaan HTTP ke server lokal. Mengembalikan body teks.
@@ -525,24 +786,56 @@ pub fn http(method: &str, path: &str, body: &str, timeout_secs: u64) -> Result<S
     http_on_port(current_port(), method, path, body, timeout_secs)
 }
 
-fn http_on_port(
+/// Hasil mentah satu permintaan HTTP, sebelum dipetakan ke kontrak
+/// `Result<String, String>` lama. Pemisahan ini yang memungkinkan
+/// klasifikasi status-aware di `probe_port` (B-C1) tanpa mem-parse awalan
+/// `"HTTP "` dari string error dan tanpa mengubah kontrak pemanggil
+/// `http`/`http_on_port` yang sudah ada (padanan desktop).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HttpOutcome {
+    /// Respons 2xx dengan body teksnya.
+    Ok(String),
+    /// Server menjawab dengan status non-2xx: `(kode status, cuplikan body)`.
+    Status(u16, String),
+    /// Gagal sebelum/saat transport (password, pembuatan klien, kirim
+    /// permintaan) — string-nya persis pesan lama `http_on_port`.
+    Transport(String),
+}
+
+/// Format string error status persis seperti kontrak lama `http_on_port`:
+/// `"HTTP {status}: {snippet}"` dengan `{status}` tampilan
+/// `reqwest::StatusCode` (mis. `404 Not Found`).
+fn http_status_error(status: u16, snippet: &str) -> String {
+    let label = reqwest::StatusCode::from_u16(status)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| status.to_string());
+    format!("HTTP {label}: {snippet}")
+}
+
+fn http_outcome_on_port(
     port: u16,
     method: &str,
     path: &str,
     body: &str,
     timeout_secs: u64,
-) -> Result<String, String> {
-    let pw = server_password()?;
+) -> HttpOutcome {
+    let pw = match server_password() {
+        Ok(pw) => pw,
+        Err(e) => return HttpOutcome::Transport(e),
+    };
     let path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
     let url = format!("http://{HOST}:{port}{path}");
-    let client = reqwest::blocking::Client::builder()
+    let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .build()
-        .map_err(|e| format!("Gagal membuat klien HTTP: {e}"))?;
+    {
+        Ok(c) => c,
+        Err(e) => return HttpOutcome::Transport(format!("Gagal membuat klien HTTP: {e}")),
+    };
     let mut req = match method.to_ascii_uppercase().as_str() {
         "POST" => client.post(&url),
         "PUT" => client.put(&url),
@@ -556,16 +849,35 @@ fn http_on_port(
             .header("Content-Type", "application/json")
             .body(body.to_string());
     }
-    let resp = req
-        .send()
-        .map_err(|e| format!("Server OpenCode tidak terjangkau: {e}"))?;
+    let resp = match req.send() {
+        Ok(r) => r,
+        Err(e) => {
+            return HttpOutcome::Transport(format!(
+                "Server OpenCode tidak terjangkau: {e}"
+            ))
+        }
+    };
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if status.is_success() {
-        Ok(text)
+        HttpOutcome::Ok(text)
     } else {
         let snippet: String = text.chars().take(500).collect();
-        Err(format!("HTTP {status}: {snippet}"))
+        HttpOutcome::Status(status.as_u16(), snippet)
+    }
+}
+
+fn http_on_port(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    match http_outcome_on_port(port, method, path, body, timeout_secs) {
+        HttpOutcome::Ok(text) => Ok(text),
+        HttpOutcome::Status(status, snippet) => Err(http_status_error(status, &snippet)),
+        HttpOutcome::Transport(e) => Err(e),
     }
 }
 
@@ -590,8 +902,31 @@ fn slugify(name: &str, used: &mut HashSet<String>) -> String {
     slug
 }
 
-fn shell_quote(v: &str) -> String {
-    format!("'{}'", v.replace('\'', "'\\''"))
+/// String perintah serve untuk bash di proot. Hanya berisi port/host —
+/// TANPA rahasia apa pun (B-I3): password server dan kunci provider
+/// berjalan lewat pasangan env proses (`spawn_daemon_env`), tidak lagi
+/// diinterpolasi sebagai `KEY='...' OPENCODE_SERVER_PASSWORD={pw} exec ...`
+/// di dalam string yang menjadi elemen argv proot dan terbaca dari
+/// `/proc/<proot-pid>/cmdline` oleh tool mana pun di guest. Fungsi murni
+/// supaya uji "string perintah bebas rahasia" bisa membuktikannya.
+fn build_serve_command(port: u16) -> String {
+    format!(
+        "exec /opt/arka/opencode serve --port {port} --hostname {HOST} \
+         > /tmp/opencode-serve.log 2>&1"
+    )
+}
+
+/// Pasangan env untuk proses serve: kunci provider tersinkron +
+/// `OPENCODE_SERVER_PASSWORD` + `OPENCODE_DISABLE_AUTOUPDATE`, diteruskan
+/// lewat `Command.env` pada spawn proot (lihat `spawn_daemon_env`).
+/// SISA YANG DITERIMA: env diwarisi semua tool/MCP/LSP yang di-spawn
+/// server (kelas desktop M-7) — kanal argv/cmdline yang tertutup adalah
+/// yang dilaporkan B-I3.
+fn serve_env_pairs(synced: &[(String, String)], pw: &str) -> Vec<(String, String)> {
+    let mut envs: Vec<(String, String)> = synced.to_vec();
+    envs.push(("OPENCODE_SERVER_PASSWORD".to_string(), pw.to_string()));
+    envs.push(("OPENCODE_DISABLE_AUTOUPDATE".to_string(), "1".to_string()));
+    envs
 }
 
 /// Tulis provider dari tab Provider Arka ke config OpenCode di rootfs.
@@ -700,18 +1035,34 @@ fn set_launched_workspace(ws: &str) {
 
 /// Nyalakan `opencode serve` di workspace global.
 pub fn start() -> Result<String, String> {
-    start_inner(None)
+    let _guard = lock_recover(start_lock());
+    start_inner("", None)
 }
 
 /// Nyalakan di workspace sesi Arka tertentu ("" = global). Kalau server yang
 /// sehat sedang berjalan di workspace lain, ia di-restart dengan bind baru
-/// supaya folder yang dilihat OpenCode sama dengan sesi Arka aktif.
+/// supaya folder yang dilihat OpenCode sama dengan sesi Arka aktif —
+/// kecuali restart itu ditolak registry turn (B-I2). Pemanggil luar (JNI
+/// `opencodeStart`) tidak punya identitas turn, jadi berjalan dengan
+/// `caller = None`: turn apa pun yang terdaftar menghalangi restart-nya.
 pub fn start_for_workspace(workspace: &str) -> Result<String, String> {
-    start_inner(Some(workspace.trim()))
+    start_for_workspace_as(None, workspace)
 }
 
-fn start_inner(desired: Option<&str>) -> Result<String, String> {
-    let desired_ws = desired.unwrap_or("");
+/// Seperti [`start_for_workspace`], tetapi dengan identitas sesi pemanggil
+/// (`Some`). JNI `opencodeStart` memakai `None` (lihat di atas); jalur
+/// bertanda turn memakai `Some` supaya turn pemanggil sendiri tidak
+/// menghalangi start-nya sendiri.
+pub fn start_for_workspace_as(caller: Option<&str>, workspace: &str) -> Result<String, String> {
+    let _guard = lock_recover(start_lock());
+    start_inner(workspace.trim(), caller)
+}
+
+/// Badan start tanpa pengambilan kunci: pemanggil WAJIB sudah memegang
+/// `START_LOCK` (semua entri publik di atas). Dilarang memanggil
+/// `start`/`stop` publik dari sini (deadlock) — cabang adopsi memanggil
+/// [`stop_inner`] langsung.
+fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String> {
     // Server dari sesi app sebelumnya bisa masih hidup sebagai proses yatim
     // (spawn_daemon sengaja tanpa --kill-on-exit). Kalau sehat dengan
     // password kita DAN workspace-nya sama, adopsi saja — jangan spawn
@@ -723,7 +1074,17 @@ fn start_inner(desired: Option<&str>) -> Result<String, String> {
                 current_port()
             ));
         }
-        stop()?;
+        // Cabang satu-satunya yang me-restart server sehat (B-I2): tolak
+        // bila ada turn terdaftar selain milik pemanggil, supaya restart
+        // beda-workspace tidak mematikan server di bawah turn sesi lain.
+        // Cabang workspace-sama di atas dan start pertama/tanpa server
+        // sehat tidak pernah sampai sini dan tidak pernah ditolak.
+        if restart_blocked_by(&in_flight_snapshot(), caller) {
+            return Err(restart_refusal_error());
+        }
+        // Sudah memegang START_LOCK: panggil stop_inner langsung, JANGAN
+        // stop() publik (deadlock — Mutex std tidak reentrant).
+        stop_inner()?;
     }
     if !is_installed() {
         return Err("Engine belum terpasang. Pasang dulu lewat Setelan → OpenCode.".to_string());
@@ -736,10 +1097,9 @@ fn start_inner(desired: Option<&str>) -> Result<String, String> {
     // config yang rusak tidak boleh menggagalkan server yang sudah jalan.
     let env_pairs = sync_providers().unwrap_or_default();
     let synced = env_pairs.len();
-    let mut exports = String::new();
-    for (k, v) in &env_pairs {
-        exports.push_str(&format!("{}={} ", k, shell_quote(v)));
-    }
+    // B-I3: kunci + password TIDAK lagi dibangun menjadi string exports
+    // di dalam perintah bash; mereka berjalan sebagai pasangan env proses
+    // (serve_env_pairs → spawn_daemon_env → Command.env).
     let pw = server_password()?;
     let ws_path: Option<PathBuf> = if desired_ws.is_empty() {
         None
@@ -758,18 +1118,22 @@ fn start_inner(desired: Option<&str>) -> Result<String, String> {
     let mut last_log = String::new();
     for port in candidates {
         stop_child_silent();
-        let cmd = format!(
-            "{exports}OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_SERVER_PASSWORD={pw} \
-             exec /opt/arka/opencode serve --port {port} --hostname {HOST} \
-             > /tmp/opencode-serve.log 2>&1"
-        );
-        let (child, tmp) = proot_manager::spawn_daemon_in(&cmd, ws_path.as_deref())?;
-        if let Ok(mut guard) = child_slot().lock() {
-            *guard = Some((child, tmp));
-        }
+        let cmd = build_serve_command(port);
+        let envs = serve_env_pairs(&env_pairs, &pw);
+        let (child, tmp) =
+            proot_manager::spawn_daemon_env(&cmd, ws_path.as_deref(), &envs)?;
+        // store_child: child lama (bila ada) dibunuh+ditunggu dulu, tidak
+        // pernah ditimpa diam-diam; tidak ada lagi jalur lock-error yang
+        // membuang child yang baru saja di-spawn tanpa penyimpanan (B-I1).
+        store_child(child, tmp);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if healthy_on(port) {
+            // Sukses hanya bila sehat TERIDENTIFIKASI (healthy_on) DAN
+            // child yang baru di-spawn ini yang masih hidup (running()
+            // dicek SETELAH healthy_on, urutan B-C1): server asing di port
+            // itu tidak boleh diklaim sebagai server kita di workspace
+            // tujuan hanya karena menjawab 200.
+            if healthy_on(port) && running() {
                 set_current_port(port);
                 set_launched_workspace(desired_ws);
                 return Ok(format!(
@@ -793,32 +1157,71 @@ fn start_inner(desired: Option<&str>) -> Result<String, String> {
 }
 
 /// Matikan server (bunuh seluruh grup prosesnya).
+///
+/// Mengambil `START_LOCK` lebih dulu supaya atomik terhadap `start_inner`
+/// (B-I1): Stop yang ditekan selama startup hanya berlaku sesudah start
+/// selesai (atau sebelumnya), tidak lagi disela loop kandidat yang lalu
+/// menyalakan port berikutnya. Pemanggil internal yang sudah memegang
+/// kunci (`start_inner`) memanggil [`stop_inner`] langsung.
 pub fn stop() -> Result<String, String> {
+    let _guard = lock_recover(start_lock());
+    stop_inner()
+}
+
+/// Badan [`stop`] tanpa pengambilan kunci: pemanggil wajib sudah memegang
+/// `START_LOCK` (publik `stop()`, atau `start_inner`).
+fn stop_inner() -> Result<String, String> {
     if running() {
-        stop_child_silent();
+        // B-M1: jalur-owned diverifikasi — child harus terbukti
+        // keluar dalam batas tunggu berbatas, bukan Ok tanpa syarat.
+        let gone = stop_child_silent();
+        if !gone || running() {
+            return Err(
+                "Server masih berjalan setelah dicoba dimatikan".to_string()
+            );
+        }
         return Ok("Server dimatikan".to_string());
     }
-    // Tidak ada child milik proses ini (mis. app baru dibuka): kalau server
-    // yatim milik kita masih sehat di port sekarang, bunuh lewat guest
-    // dengan pola bertanda kurung agar shell pembungkusnya tidak ikut kena.
+    // Tidak ada child milik proses ini (mis. app baru dibuka): hanya server
+    // yatim yang TERIDENTIFIKASI sebagai milik kita (probe == Ours) yang
+    // boleh dibunuh lewat guest. Listener asing dibiarkan dan dilaporkan
+    // apa adanya (B-C1) — tidak ada lagi pkill membabi-buta atas dasar
+    // "ada yang menjawab 200 di port itu".
     let port = current_port();
-    if healthy_on(port) {
-        let cancel = AtomicBool::new(false);
-        let _ = proot_manager::run_capture(
-            &format!("pkill -f '[o]pencode serve --port {port}' 2>/dev/null; true"),
-            &cancel,
-            &mut |_| {},
-            Some(Duration::from_secs(15)),
-        );
-        return Ok("Server dimatikan".to_string());
+    match probe_port(port) {
+        PortProbe::Ours => {
+            let cancel = AtomicBool::new(false);
+            let _ = proot_manager::run_capture(
+                &format!("pkill -f '[o]pencode serve --port {port}' 2>/dev/null; true"),
+                &cancel,
+                &mut |_| {},
+                Some(Duration::from_secs(15)),
+            );
+            // B-M1: verifikasi sesudah pkill — beri waktu mati, lalu
+            // laporkan gagal bila masih teridentifikasi sebagai ours.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while probe_port(port) == PortProbe::Ours && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if probe_port(port) == PortProbe::Ours {
+                return Err(format!(
+                    "Server OpenCode di port {port} masih berjalan setelah dicoba dimatikan"
+                ));
+            }
+            Ok("Server dimatikan".to_string())
+        }
+        PortProbe::Foreign => Err(format!(
+            "Port {port} dipakai proses lain (bukan server OpenCode Arka yang teridentifikasi), jadi tidak dimatikan"
+        )),
+        PortProbe::Absent => Ok("Server memang tidak berjalan".to_string()),
     }
-    Ok("Server memang tidak berjalan".to_string())
 }
 
 /// Status engine sebagai JSON untuk UI.
 pub fn status_json() -> String {
     // Sehat dicek walau child tidak tercatat: server yatim dari sesi
-    // sebelumnya tetap status "berjalan" selama password kita cocok.
+    // sebelumnya tetap status "berjalan" selama teridentifikasi sebagai
+    // ServerInfo OpenCode kita (probe == Ours via healthy_on, B-C1).
     let healthy = healthy_on(current_port());
     let run = running() || healthy;
     json!({
@@ -831,4 +1234,97 @@ pub fn status_json() -> String {
         "logTail": log_tail(2000),
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_serve_command, is_opencode_info_payload, restart_blocked_by, serve_env_pairs,
+    };
+    use std::collections::HashSet;
+
+    #[test]
+    fn info_opencode_valid_diterima() {
+        // Bentuk ServerInfo /api/info: version + pid + urls + paths.tmp,
+        // telanjang maupun dibungkus {data: ...} ala server v2.
+        let raw = r#"{"version":"2.0.31","pid":1234,"hostname":"localhost","urls":["http://127.0.0.1:4096"],"paths":{"tmp":"/data/data/x/files/rootfs/tmp"}}"#;
+        assert!(is_opencode_info_payload(raw));
+        let wrapped = r#"{"data":{"version":"2.0.31","pid":1234,"urls":["http://127.0.0.1:4096"],"paths":{"tmp":"/tmp"}}}"#;
+        assert!(is_opencode_info_payload(wrapped));
+    }
+
+    #[test]
+    fn info_html_ditolak() {
+        // SPA/dev server fallback: 200 berbody HTML, walau teksnya menyebut
+        // opencode, bukan identitas ServerInfo.
+        let raw = "<!DOCTYPE html><html><head><title>opencode</title></head><body><div id=\"root\"></div></body></html>";
+        assert!(!is_opencode_info_payload(raw));
+    }
+
+    #[test]
+    fn info_json_asing_ditolak() {
+        // JSON yang tidak lengkap sebagai ServerInfo tidak boleh lolos
+        // hanya karena punya satu field yang mirip.
+        assert!(!is_opencode_info_payload(r#"{"status":"ok"}"#));
+        assert!(!is_opencode_info_payload(r#"{"version":"2.0.31"}"#));
+        assert!(!is_opencode_info_payload(
+            r#"{"version":"2.0.31","pid":"1234","urls":["http://127.0.0.1:4096"],"paths":{"tmp":"/tmp"}}"#
+        ));
+        assert!(!is_opencode_info_payload(
+            r#"{"version":"2.0.31","pid":1234,"urls":["http://127.0.0.1:4096"],"paths":{"home":"/tmp"}}"#
+        ));
+    }
+
+    #[test]
+    fn info_kosong_ditolak() {
+        assert!(!is_opencode_info_payload(""));
+        assert!(!is_opencode_info_payload("   "));
+        assert!(!is_opencode_info_payload("{}"));
+        assert!(!is_opencode_info_payload("[]"));
+        assert!(!is_opencode_info_payload("null"));
+    }
+
+    #[test]
+    fn tabel_predikat_restart() {
+        // Tabel keputusan B-I2: restart beda workspace hanya ditolak bila
+        // ada turn terdaftar selain milik pemanggil.
+        let set = |ids: &[&str]| -> HashSet<String> {
+            ids.iter().map(|i| i.to_string()).collect()
+        };
+        // Registry kosong: tidak pernah ditolak, pemanggil mana pun.
+        assert!(!restart_blocked_by(&set(&[]), None));
+        assert!(!restart_blocked_by(&set(&[]), Some("sesi-a")));
+        // Hanya diri sendiri terdaftar: tidak ditolak.
+        assert!(!restart_blocked_by(&set(&["sesi-a"]), Some("sesi-a")));
+        // Hanya sesi lain: ditolak.
+        assert!(restart_blocked_by(&set(&["sesi-a"]), Some("sesi-b")));
+        // Diri sendiri + sesi lain: ditolak (sesi lain yang menentukan).
+        assert!(restart_blocked_by(&set(&["sesi-a", "sesi-b"]), Some("sesi-a")));
+        assert!(restart_blocked_by(&set(&["sesi-a", "sesi-b"]), Some("sesi-b")));
+        // Caller None (JNI opencodeStart): turn apa pun menghalangi.
+        assert!(restart_blocked_by(&set(&["sesi-a"]), None));
+        assert!(restart_blocked_by(&set(&["sesi-a", "sesi-b"]), None));
+    }
+
+    #[test]
+    fn perintah_serve_tanpa_rahasia() {
+        // B-I3: string perintah bash tidak boleh memuat kunci/password
+        // dalam bentuk apa pun; keduanya hanya boleh hidup di pasangan env.
+        let pw = "rahasia-password-xyz";
+        let key = "rahasia-kunci-abc";
+        let cmd = build_serve_command(4096);
+        assert!(cmd.contains("exec /opt/arka/opencode serve --port 4096"));
+        assert!(!cmd.contains(pw));
+        assert!(!cmd.contains(key));
+        assert!(!cmd.contains("OPENCODE_SERVER_PASSWORD"));
+        assert!(!cmd.contains("API_KEY"));
+
+        let pairs = serve_env_pairs(
+            &[("ARKA_ANTHROPIC_API_KEY".to_string(), key.to_string())],
+            pw,
+        );
+        assert!(pairs.contains(&("ARKA_ANTHROPIC_API_KEY".to_string(), key.to_string())));
+        assert!(pairs.contains(&("OPENCODE_SERVER_PASSWORD".to_string(), pw.to_string())));
+        assert!(pairs.contains(&("OPENCODE_DISABLE_AUTOUPDATE".to_string(), "1".to_string())));
+    }
 }
