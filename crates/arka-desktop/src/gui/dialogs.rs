@@ -17,12 +17,12 @@ use super::theme::{self, fs, ClayColors};
 use super::widgets;
 use arka_core::ui;
 
-/// Daftarkan balasan OpenCode `(session, id)` sebagai sedang terbang.
-/// Dipakai jalur jawab DAN jalur lewati form — keduanya keputusan klik
-/// yang sama: satu POST per kartu, klik duplikat selama POST berjalan
-/// ditolak ([`AppState::oc_reply_begin`]).
-fn begin_oc_reply(state: &mut AppState, session: &str, id: &str) -> bool {
-    state.oc_reply_begin(session, id)
+/// Daftarkan balasan OpenCode `(session, kind, id)` sebagai sedang
+/// terbang. Dipakai jalur jawab DAN jalur lewati form — keduanya
+/// keputusan klik yang sama: satu POST per kartu, klik duplikat selama
+/// POST berjalan ditolak ([`AppState::oc_reply_begin`]).
+fn begin_oc_reply(state: &mut AppState, session: &str, kind: OcReplyKind, id: &str) -> bool {
+    state.oc_reply_begin(session, kind, id)
 }
 
 /// Kirim jawaban izin OpenCode di thread latar; hasilnya kembali lewat
@@ -32,6 +32,7 @@ fn begin_oc_reply(state: &mut AppState, session: &str, id: &str) -> bool {
 /// tanpa hasil.
 fn spawn_oc_permission_reply(
     state: &AppState,
+    ctx: egui::Context,
     session: String,
     oc_session: String,
     perm_id: String,
@@ -54,6 +55,9 @@ fn spawn_oc_permission_reply(
             choice,
             result,
         });
+        // Frame berikutnya langsung diterapkan di poll_oc_replies,
+        // bukan menunggu repaint periodik saat UI idle.
+        ctx.request_repaint();
     });
 }
 
@@ -62,6 +66,7 @@ fn spawn_oc_permission_reply(
 /// ketikannya) tetap tampil sampai POST berhasil.
 fn spawn_oc_form_reply(
     state: &AppState,
+    ctx: egui::Context,
     session: String,
     oc_session: String,
     form_id: String,
@@ -83,10 +88,11 @@ fn spawn_oc_form_reply(
             choice: 0,
             result,
         });
+        ctx.request_repaint();
     });
 }
 
-pub fn apply_approval_choice(state: &mut AppState, choice: i32) {
+pub fn apply_approval_choice(ctx: &egui::Context, state: &mut AppState, choice: i32) {
     if state.chat.approvals.is_empty() {
         return;
     }
@@ -99,7 +105,7 @@ pub fn apply_approval_choice(state: &mut AppState, choice: i32) {
         // yang menekan emisi ulang id yang sama jadi tidak berbahaya
         // karena kartu yang sama memang masih tampil.
         let card = state.chat.approvals[0].clone();
-        if !begin_oc_reply(state, &card.session, &card.id) {
+        if !begin_oc_reply(state, &card.session, OcReplyKind::Permission, &card.id) {
             return;
         }
         let reply = match choice {
@@ -109,6 +115,7 @@ pub fn apply_approval_choice(state: &mut AppState, choice: i32) {
         };
         spawn_oc_permission_reply(
             state,
+            ctx.clone(),
             card.session.clone(),
             card.oc_session.clone(),
             card.id.clone(),
@@ -192,7 +199,8 @@ fn approval_window(
     // POST jawaban kartu ini sedang berjalan: tombol dimatikan supaya
     // tidak ada jawaban ganda; kartu sendiri tetap tampil sampai hasil
     // POST diterapkan (berhasil → hilang, gagal → bisa dicoba lagi).
-    let inflight = card.local && state.oc_reply_in_flight(&card.session, &card.id);
+    let inflight =
+        card.local && state.oc_reply_in_flight(&card.session, OcReplyKind::Permission, &card.id);
 
     let mut answer: Option<i32> = None;
     egui::Window::new(state.tr("Izin diperlukan", "Permission needed", "許可が必要です"))
@@ -268,7 +276,7 @@ fn approval_window(
         });
 
     if let Some(a) = answer {
-        apply_approval_choice(state, a);
+        apply_approval_choice(ctx, state, a);
     }
 }
 
@@ -442,7 +450,8 @@ fn oc_form_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
     let mut skip = false;
     // POST balasan kartu ini sedang berjalan: kedua tombol dimatikan,
     // kartu tetap tampil sampai hasilnya diterapkan.
-    let inflight = state.oc_reply_in_flight(&card.session, &card.form.id);
+    let inflight =
+        state.oc_reply_in_flight(&card.session, OcReplyKind::Form, &card.form.id);
 
     egui::Window::new(state.tr("Pertanyaan OpenCode", "OpenCode question", "OpenCode の質問"))
         .collapsible(false)
@@ -640,9 +649,10 @@ fn oc_form_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
         // memang masih tampil; balasan berhasil membersihkan pending di
         // server sehingga poll `None` berikutnya me-reset dedup itu.
         // Lewati masuk lewat begin yang sama persis dengan Jawab.
-        if begin_oc_reply(state, &card.session, &card.form.id) {
+        if begin_oc_reply(state, &card.session, OcReplyKind::Form, &card.form.id) {
             spawn_oc_form_reply(
                 state,
+                ctx.clone(),
                 card.session.clone(),
                 card.form.oc_session.clone(),
                 card.form.id.clone(),
@@ -722,7 +732,10 @@ mod tests {
 
     /// Setujui kartu persetujuan paling depan (test-only).
     fn apply_approval(state: &mut AppState, approved: bool) {
-        apply_approval_choice(state, if approved { 1 } else { 0 });
+        // Kartu uji di sini kartu core (ctx tidak dipakai jalur core);
+        // Context kosong cukup untuk tanda tangan apply_approval_choice.
+        let ctx = egui::Context::default();
+        apply_approval_choice(&ctx, state, if approved { 1 } else { 0 });
     }
     use crate::gui::i18n::Lang;
     use crate::gui::state::{ChatState, Persisted, SessionRow};
@@ -957,11 +970,19 @@ mod tests {
                 .is_some_and(|o| o.is_empty())
         );
 
-        assert!(begin_oc_reply(&mut s, "sesi-a", "form-1"));
-        assert!(s.oc_reply_in_flight("sesi-a", "form-1"));
+        assert!(begin_oc_reply(&mut s, "sesi-a", OcReplyKind::Form, "form-1"));
+        assert!(s.oc_reply_in_flight("sesi-a", OcReplyKind::Form, "form-1"));
         assert!(
-            !begin_oc_reply(&mut s, "sesi-a", "form-1"),
+            !begin_oc_reply(&mut s, "sesi-a", OcReplyKind::Form, "form-1"),
             "klik kedua (Jawab/Lewati) selama POST terbang harus ditolak"
         );
+        // Jenis ikut dalam kunci: izin se-id di sesi yang sama tidak
+        // terblokir oleh form yang sedang terbang.
+        assert!(begin_oc_reply(
+            &mut s,
+            "sesi-a",
+            OcReplyKind::Permission,
+            "form-1"
+        ));
     }
 }

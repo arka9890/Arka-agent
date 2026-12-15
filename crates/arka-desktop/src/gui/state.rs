@@ -259,7 +259,7 @@ pub enum OcReplyKind {
 /// Hasil satu pengiriman jawaban OpenCode dari thread latar ke UI.
 ///
 /// `session` adalah sesi Arka pemilik kartu (bukan sesi server OpenCode),
-/// `id` adalah id izin/form — pasangan keduanya kunci di
+/// `id` adalah id izin/form — bersama `kind`, ketiganya kunci di
 /// [`ChatState::oc_reply_inflight`] dan kunci pencocokan kartu saat hasil
 /// diterapkan. `choice` hanya bermakna untuk izin (0 = tolak, 1 = sekali,
 /// 2 = sesi), untuk memilih teks sukses yang dulu dikirim optimistis saat
@@ -418,13 +418,15 @@ pub struct ChatState {
     /// Kartu form OpenCode yang menunggu jawaban, urut kedatangan.
     pub oc_forms: Vec<OcFormCard>,
     /// Balasan OpenCode (izin/form) yang POST-nya sedang berjalan, sebagai
-    /// pasangan `(sesi Arka, id izin/form)`. Selama kartu ada di sini
-    /// tombolnya nonaktif dan klik duplikat ditolak
+    /// tripel `(sesi Arka, jenis, id izin/form)`. Jenis ikut dalam kunci
+    /// supaya izin dan form yang kebetulan ber-id sama dalam satu sesi
+    /// tidak saling memblokir. Selama kartu ada di sini tombolnya
+    /// nonaktif dan klik duplikat ditolak
     /// ([`AppState::oc_reply_begin`]); kartu hanya dihapus saat hasilnya
     /// diterapkan ([`AppState::apply_oc_reply_result`]) — tidak pernah
     /// saat klik, supaya kegagalan POST tidak membuang kartu yang masih
     /// menunggu jawaban di server.
-    pub oc_reply_inflight: HashSet<(String, String)>,
+    pub oc_reply_inflight: HashSet<(String, OcReplyKind, String)>,
     /// Saluran hasil POST balasan OpenCode dari thread latar ke frame UI.
     /// Pemiliknya di sini (dibuat di `Default`); pengirim di-clone per
     /// spawn. Dikeringkan tiap frame di semua tab oleh
@@ -2168,7 +2170,7 @@ impl AppState {
         // pun. Kunci adalah sesi akar, jadi sub-agent ikut ter-cover.
         self.chat
             .oc_reply_inflight
-            .retain(|(s, _)| root_session_id(s) != id);
+            .retain(|(s, _, _)| root_session_id(s) != id);
         // 5. Badge belum-dibaca sesi ini.
         self.chat.unread.remove(id);
         // 6. Pandangan OpenCode lokal hanya dibuang bila menunjuk sesi ini.
@@ -2192,26 +2194,28 @@ impl AppState {
     }
 
     /// Daftarkan satu balasan OpenCode sebagai sedang terbang. Mengembalikan
-    /// `false` bila `(session, id)` sudah terdaftar — klik duplikat selama
-    /// POST pertama masih berjalan ditolak senyap (tombol kartu juga
-    /// dimatikan selama itu), supaya server tidak menerima jawaban ganda
-    /// dan hasil pertama tidak tertimpa hasil kedua.
-    pub fn oc_reply_begin(&mut self, session: &str, id: &str) -> bool {
+    /// `false` bila `(session, kind, id)` sudah terdaftar — klik duplikat
+    /// selama POST pertama masih berjalan ditolak senyap (tombol kartu
+    /// juga dimatikan selama itu), supaya server tidak menerima jawaban
+    /// ganda dan hasil pertama tidak tertimpa hasil kedua. `kind` ikut
+    /// dalam kunci: izin dan form se-id dalam satu sesi tidak
+    /// saling memblokir.
+    pub fn oc_reply_begin(&mut self, session: &str, kind: OcReplyKind, id: &str) -> bool {
         self.chat
             .oc_reply_inflight
-            .insert((session.to_string(), id.to_string()))
+            .insert((session.to_string(), kind, id.to_string()))
     }
 
-    pub fn oc_reply_in_flight(&self, session: &str, id: &str) -> bool {
+    pub fn oc_reply_in_flight(&self, session: &str, kind: OcReplyKind, id: &str) -> bool {
         self.chat
             .oc_reply_inflight
-            .contains(&(session.to_string(), id.to_string()))
+            .contains(&(session.to_string(), kind, id.to_string()))
     }
 
     /// Terapkan hasil POST balasan OpenCode dari thread latar.
     ///
     /// Kartu SENGAJA tidak dihapus saat klik — hanya di sini:
-    /// - `Ok` → kartu dicocokkan dengan `(session, id)` dihapus; notice
+    /// - `Ok` → kartu dicocokkan dengan `(session, kind, id)` dihapus; notice
     ///   sukses izin baru muncul sekarang (dulu optimistis saat klik,
     ///   jadi kegagalan tidak terlihat). Form tetap tanpa notice sukses,
     ///   sama seperti sebelumnya.
@@ -2236,7 +2240,7 @@ impl AppState {
     pub fn apply_oc_reply_result(&mut self, outcome: OcReplyOutcome) {
         self.chat
             .oc_reply_inflight
-            .remove(&(outcome.session.clone(), outcome.id.clone()));
+            .remove(&(outcome.session.clone(), outcome.kind, outcome.id.clone()));
         if self.chat.is_dead_session(&outcome.session) {
             return;
         }
@@ -4213,7 +4217,7 @@ mod tests {
     fn reply_izin_ok_menghapus_kartu_dan_memberi_notice_saat_berhasil() {
         let mut s = state_untuk_provider();
         s.chat.approvals = vec![kartu_approval_lokal("sesi-a", "perm-1")];
-        assert!(s.oc_reply_begin("sesi-a", "perm-1"));
+        assert!(s.oc_reply_begin("sesi-a", OcReplyKind::Permission, "perm-1"));
         // Begin saja tidak memberi notice apa pun.
         assert_eq!(s.notice, None);
         assert_eq!(s.chat.approvals.len(), 1);
@@ -4227,7 +4231,7 @@ mod tests {
         ));
 
         assert!(s.chat.approvals.is_empty(), "kartu lokal harus hilang saat Ok");
-        assert!(!s.oc_reply_in_flight("sesi-a", "perm-1"));
+        assert!(!s.oc_reply_in_flight("sesi-a", OcReplyKind::Permission, "perm-1"));
         let notice = s.notice.clone().expect("sukses izin harus memberitahu");
         assert!(notice.contains("selalu"), "{notice}");
     }
@@ -4238,12 +4242,12 @@ mod tests {
     fn reply_form_ok_menghapus_kartu_tanpa_notice() {
         let mut s = state_untuk_provider();
         s.chat.oc_forms = vec![kartu_form("sesi-a", "form-1", "ketikan")];
-        assert!(s.oc_reply_begin("sesi-a", "form-1"));
+        assert!(s.oc_reply_begin("sesi-a", OcReplyKind::Form, "form-1"));
 
         s.apply_oc_reply_result(hasil_reply("sesi-a", "form-1", OcReplyKind::Form, 0, Ok(())));
 
         assert!(s.chat.oc_forms.is_empty());
-        assert!(!s.oc_reply_in_flight("sesi-a", "form-1"));
+        assert!(!s.oc_reply_in_flight("sesi-a", OcReplyKind::Form, "form-1"));
         assert_eq!(s.notice, None);
     }
 
@@ -4253,7 +4257,7 @@ mod tests {
     fn poll_oc_replies_menerapkan_hasil_dari_saluran() {
         let mut s = state_untuk_provider();
         s.chat.oc_forms = vec![kartu_form("sesi-a", "form-1", "")];
-        assert!(s.oc_reply_begin("sesi-a", "form-1"));
+        assert!(s.oc_reply_begin("sesi-a", OcReplyKind::Form, "form-1"));
         let tx = s.chat.oc_reply_tx.clone();
         tx.send(hasil_reply("sesi-a", "form-1", OcReplyKind::Form, 0, Ok(())))
             .unwrap();
@@ -4261,7 +4265,7 @@ mod tests {
         s.poll_oc_replies();
 
         assert!(s.chat.oc_forms.is_empty());
-        assert!(!s.oc_reply_in_flight("sesi-a", "form-1"));
+        assert!(!s.oc_reply_in_flight("sesi-a", OcReplyKind::Form, "form-1"));
     }
 
     /// Err izin: kartu TETAP (bisa dicoba lagi), begin kedua selama
@@ -4271,8 +4275,8 @@ mod tests {
     fn reply_izin_gagal_kartu_tetap_dan_bisa_retry() {
         let mut s = state_untuk_provider();
         s.chat.approvals = vec![kartu_approval_lokal("sesi-a", "perm-1")];
-        assert!(s.oc_reply_begin("sesi-a", "perm-1"));
-        assert!(!s.oc_reply_begin("sesi-a", "perm-1"), "duplikat selama in-flight ditolak");
+        assert!(s.oc_reply_begin("sesi-a", OcReplyKind::Permission, "perm-1"));
+        assert!(!s.oc_reply_begin("sesi-a", OcReplyKind::Permission, "perm-1"), "duplikat selama in-flight ditolak");
 
         s.apply_oc_reply_result(hasil_reply(
             "sesi-a",
@@ -4284,11 +4288,11 @@ mod tests {
 
         assert_eq!(s.chat.approvals.len(), 1, "kartu izin harus tetap saat POST gagal");
         assert_eq!(s.chat.approvals[0].id, "perm-1");
-        assert!(!s.oc_reply_in_flight("sesi-a", "perm-1"), "in-flight harus dibersihkan");
+        assert!(!s.oc_reply_in_flight("sesi-a", OcReplyKind::Permission, "perm-1"), "in-flight harus dibersihkan");
         let notice = s.notice.clone().expect("gagal harus memberitahu");
         assert!(notice.contains("server sibuk 503"), "{notice}");
 
-        assert!(s.oc_reply_begin("sesi-a", "perm-1"), "retry setelah gagal harus boleh");
+        assert!(s.oc_reply_begin("sesi-a", OcReplyKind::Permission, "perm-1"), "retry setelah gagal harus boleh");
         s.apply_oc_reply_result(hasil_reply(
             "sesi-a",
             "perm-1",
@@ -4305,7 +4309,7 @@ mod tests {
     fn reply_form_gagal_kartu_dan_ketikan_intact() {
         let mut s = state_untuk_provider();
         s.chat.oc_forms = vec![kartu_form("sesi-a", "form-1", "jawaban diketik")];
-        assert!(s.oc_reply_begin("sesi-a", "form-1"));
+        assert!(s.oc_reply_begin("sesi-a", OcReplyKind::Form, "form-1"));
 
         s.apply_oc_reply_result(hasil_reply(
             "sesi-a",
@@ -4321,13 +4325,13 @@ mod tests {
             Some("jawaban diketik"),
             "ketikan tidak boleh hilang saat gagal"
         );
-        assert!(!s.oc_reply_in_flight("sesi-a", "form-1"));
+        assert!(!s.oc_reply_in_flight("sesi-a", OcReplyKind::Form, "form-1"));
         assert!(
             s.notice.as_deref().is_some_and(|n| n.contains("koneksi putus")),
             "gagal harus terlihat: {:?}",
             s.notice
         );
-        assert!(s.oc_reply_begin("sesi-a", "form-1"), "retry form harus boleh");
+        assert!(s.oc_reply_begin("sesi-a", OcReplyKind::Form, "form-1"), "retry form harus boleh");
     }
 
     /// Hasil untuk sesi tombstone: hanya in-flight dibersihkan — tanpa
@@ -4338,7 +4342,7 @@ mod tests {
     fn hasil_reply_sesi_mati_tanpa_notice_atau_efek_kartu() {
         let mut s = state_untuk_provider();
         s.chat.oc_forms = vec![kartu_form("hapus", "form-1", "x")];
-        assert!(s.oc_reply_begin("hapus", "form-1"));
+        assert!(s.oc_reply_begin("hapus", OcReplyKind::Form, "form-1"));
         s.chat.dead_sessions.insert("hapus".to_string());
 
         s.apply_oc_reply_result(hasil_reply(
@@ -4349,7 +4353,7 @@ mod tests {
             Err("terlambat".to_string()),
         ));
 
-        assert!(!s.oc_reply_in_flight("hapus", "form-1"));
+        assert!(!s.oc_reply_in_flight("hapus", OcReplyKind::Form, "form-1"));
         assert_eq!(s.notice, None, "sesi mati tidak boleh memberi notice");
         assert_eq!(s.chat.oc_forms.len(), 1, "apply tidak menyentuh kartu sesi mati");
     }
@@ -4361,7 +4365,7 @@ mod tests {
     fn hasil_reply_setelah_purge_tidak_menghidupkan_kartu() {
         let mut s = state_untuk_provider();
         s.chat.oc_forms = vec![kartu_form("hapus", "form-1", "x")];
-        assert!(s.oc_reply_begin("hapus", "form-1"));
+        assert!(s.oc_reply_begin("hapus", OcReplyKind::Form, "form-1"));
 
         s.purge_session_runtime("hapus");
         s.apply_oc_reply_result(hasil_reply(
@@ -4373,7 +4377,7 @@ mod tests {
         ));
 
         assert!(s.chat.oc_forms.is_empty());
-        assert!(!s.oc_reply_in_flight("hapus", "form-1"));
+        assert!(!s.oc_reply_in_flight("hapus", OcReplyKind::Form, "form-1"));
         assert_eq!(s.notice, None);
     }
 
@@ -4382,14 +4386,155 @@ mod tests {
     #[test]
     fn purge_membersihkan_inflight_reply_sesinya_saja() {
         let mut s = state_untuk_provider();
-        assert!(s.oc_reply_begin("hapus", "form-1"));
-        assert!(s.oc_reply_begin("tetap", "form-2"));
-        assert!(s.oc_reply_begin("tetap", "perm-9"));
+        assert!(s.oc_reply_begin("hapus", OcReplyKind::Form, "form-1"));
+        assert!(s.oc_reply_begin("tetap", OcReplyKind::Form, "form-2"));
+        assert!(s.oc_reply_begin("tetap", OcReplyKind::Permission, "perm-9"));
 
         s.purge_session_runtime("hapus");
 
-        assert!(!s.oc_reply_in_flight("hapus", "form-1"));
-        assert!(s.oc_reply_in_flight("tetap", "form-2"));
-        assert!(s.oc_reply_in_flight("tetap", "perm-9"));
+        assert!(!s.oc_reply_in_flight("hapus", OcReplyKind::Form, "form-1"));
+        assert!(s.oc_reply_in_flight("tetap", OcReplyKind::Form, "form-2"));
+        assert!(s.oc_reply_in_flight("tetap", OcReplyKind::Permission, "perm-9"));
+    }
+
+    // ── Fix round 1 (M-3): cabang still-shown & pencocokan kartu ─────
+
+    /// (a) Izin Ok pada sesi HIDUP yang kartunya sudah dibuang retain
+    /// `Finished` selagi POST terbang: in-flight tetap dibersihkan,
+    /// tetapi tidak ada notice sukses — kartu sudah tiada.
+    #[test]
+    fn reply_izin_ok_setelah_finished_purge_tanpa_notice() {
+        let mut s = state_untuk_provider();
+        s.chat.approvals = vec![kartu_approval_lokal("sesi-a", "perm-1")];
+        assert!(s.oc_reply_begin(
+            "sesi-a",
+            OcReplyKind::Permission,
+            "perm-1"
+        ));
+        // Simulasi retain Finished di mod.rs untuk sesi ini.
+        s.chat
+            .approvals
+            .retain(|c| !(c.local && c.session == "sesi-a"));
+
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "perm-1",
+            OcReplyKind::Permission,
+            1,
+            Ok(()),
+        ));
+
+        assert!(!s.oc_reply_in_flight(
+            "sesi-a",
+            OcReplyKind::Permission,
+            "perm-1"
+        ));
+        assert_eq!(s.notice, None);
+        assert!(s.chat.approvals.is_empty());
+    }
+
+    /// (b) Izin Err setelah Finished-purge (sesi hidup): senyap —
+    /// in-flight dibersihkan, tanpa notice kesalahan untuk kartu yang
+    /// sudah tiada.
+    #[test]
+    fn reply_izin_gagal_setelah_finished_purge_tanpa_notice() {
+        let mut s = state_untuk_provider();
+        s.chat.approvals = vec![kartu_approval_lokal("sesi-a", "perm-1")];
+        assert!(s.oc_reply_begin(
+            "sesi-a",
+            OcReplyKind::Permission,
+            "perm-1"
+        ));
+        s.chat
+            .approvals
+            .retain(|c| !(c.local && c.session == "sesi-a"));
+
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "perm-1",
+            OcReplyKind::Permission,
+            1,
+            Err("terlambat".to_string()),
+        ));
+
+        assert!(!s.oc_reply_in_flight(
+            "sesi-a",
+            OcReplyKind::Permission,
+            "perm-1"
+        ));
+        assert_eq!(s.notice, None);
+        assert!(s.chat.approvals.is_empty());
+    }
+
+    /// (c) Izin Ok hanya menghapus kartu LOKAL: kartu core
+    /// (`local=false`) dengan (session,id) yang sama tetap ada, dan
+    /// notice sukses tetap muncul karena memang ada penghapusan.
+    #[test]
+    fn reply_izin_ok_tidak_menghapus_kartu_core_seid() {
+        let mut s = state_untuk_provider();
+        s.chat.approvals = vec![
+            kartu_approval("sesi-a", "sama"),
+            kartu_approval_lokal("sesi-a", "sama"),
+        ];
+        assert!(s.oc_reply_begin(
+            "sesi-a",
+            OcReplyKind::Permission,
+            "sama"
+        ));
+
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "sama",
+            OcReplyKind::Permission,
+            1,
+            Ok(()),
+        ));
+
+        assert_eq!(s.chat.approvals.len(), 1);
+        assert!(!s.chat.approvals[0].local, "kartu core se-id harus tetap");
+        assert_eq!(s.chat.approvals[0].id, "sama");
+        assert!(!s.oc_reply_in_flight(
+            "sesi-a",
+            OcReplyKind::Permission,
+            "sama"
+        ));
+        let notice = s.notice.clone().expect("penghapusan terjadi, notice sukses harus muncul");
+        assert!(notice.contains("sekali"), "{notice}");
+    }
+
+    /// (d) Form Ok dari sesi A tidak menghapus form sesi B yang
+    /// ber-id sama — beserta ketikannya.
+    #[test]
+    fn reply_form_ok_sesi_a_tidak_menghapus_form_sesi_b_seid() {
+        let mut s = state_untuk_provider();
+        s.chat.oc_forms = vec![
+            kartu_form("sesi-a", "form-sama", "ketikan a"),
+            kartu_form("sesi-b", "form-sama", "ketikan b tetap"),
+        ];
+        assert!(s.oc_reply_begin(
+            "sesi-a",
+            OcReplyKind::Form,
+            "form-sama"
+        ));
+
+        s.apply_oc_reply_result(hasil_reply(
+            "sesi-a",
+            "form-sama",
+            OcReplyKind::Form,
+            0,
+            Ok(()),
+        ));
+
+        assert_eq!(s.chat.oc_forms.len(), 1);
+        assert_eq!(s.chat.oc_forms[0].session, "sesi-b");
+        assert_eq!(
+            s.chat.oc_forms[0].texts.get("field-1").map(String::as_str),
+            Some("ketikan b tetap")
+        );
+        assert!(!s.oc_reply_in_flight(
+            "sesi-a",
+            OcReplyKind::Form,
+            "form-sama"
+        ));
     }
 }
