@@ -772,6 +772,9 @@ fn stop_child_silent() -> bool {
 /// Simpan child baru ke slot. Bila slot masih berisi child lama, child
 /// lama dibunuh + ditunggu berbatas dulu — tidak ada lagi penimpaan
 /// diam-diam yang membocorkan server tak terlacak (B-I1).
+/// Kasus patologis yang DITERIMA: child lama yang tak bisa mati sesudah
+/// SIGKILL (mis. D-state) tetap ditimpa slot setelah kill dicoba +
+/// ditunggu berbatas — dicoba dan dibatasi, bukan digantung selamanya.
 fn store_child(child: Child, tmp: PathBuf) {
     let old = take_child();
     if let Some((mut old_child, old_tmp)) = old {

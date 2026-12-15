@@ -565,10 +565,12 @@ fn proot_argv_in(
     // Tanpa guest_env: env guest dibersihkan (`-i`) seperti semula. Dengan
     // guest_env (spawn daemon bawa rahasia, B-I3): `-i` DITINGGALKAN supaya
     // pasangan env yang diset lewat `Command.env` pada proses proot host
-    // diteruskan ke guest; pasangan tetap itu sendiri (HOME/PATH/…) tetap
-    // ditulis eksplisit di bawah sehingga perilakunya tidak berubah selain
-    // pewarisan env host yang memang disengaja. Nilai rahasia tidak pernah
-    // menjadi elemen argv / isi perintah bash.
+    // diteruskan ke guest — tetapi spawn itu kini juga memakai
+    // `env_clear()` + whitelist eksplisit (lihat spawn_daemon_env), jadi
+    // guest mewarisi HANYA pasangan tetap proot + pasangan tamu yang
+    // disengaja, bukan env bebas proses induk. Pasangan tetap guest
+    // (HOME/PATH/…) tetap ditulis eksplisit di bawah. Nilai rahasia tidak
+    // pernah menjadi elemen argv / isi perintah bash.
     if guest_env.is_none() {
         argv.push("-i".into());
     }
@@ -578,6 +580,16 @@ fn proot_argv_in(
     argv.push("LANG=C.UTF-8".into());
     argv.push(format!("PROOT_LOADER={}", loader.to_string_lossy()));
     argv.push(format!("PROOT_TMP_DIR={}", tmp.to_string_lossy()));
+    // Belt-and-suspenders khusus jalur env-carrying (di luar jalur `-i`
+    // assignment ini tak perlu): host proot mewarisi LD_LIBRARY_PATH
+    // host-nya sendiri (folder libs Android untuk libtalloc); timpa untuk
+    // guest dengan path pustaka guest agar binary guest tidak menyeret
+    // folder pustaka host. Assignment guest ini hanya berlaku untuk
+    // proses guest (env dijalankan di dalam proot), tidak mengubah
+    // pemuatan proot host itu sendiri.
+    if guest_env.is_some() {
+        argv.push("LD_LIBRARY_PATH=/usr/lib:/lib".into());
+    }
     // Jangan paksa virpipe ke SEMUA proses: Xvnc/window manager harus tetap
     // render dengan software supaya desktop tidak hitam kalau server VirGL
     // belum siap. Virpipe hanya dipasang ke sesi yang sudah diverifikasi.
@@ -713,6 +725,34 @@ impl Utf8Decoder {
     }
 }
 
+/// Kirim satu potongan lewat channel terbatas dengan hormat-abandon:
+/// `try_send` + jeda singkat saat penuh (SyncSender::send_timeout masih
+/// unstable di std), berhenti total bila [abandon] ter-set atau penerima
+/// sudah pergi. Mengembalikan `false` pada kedua kasus berhenti itu.
+/// Dipakai untuk potongan output MAUPUN tail EOF, supaya tail ≤3 byte
+/// tidak hilang hanya karena channel sesaat penuh (fix round 1).
+fn send_abandon_aware(
+    tx: &std::sync::mpsc::SyncSender<String>,
+    chunk: String,
+    abandon: &AtomicBool,
+) -> bool {
+    let mut pending = Some(chunk);
+    while let Some(c) = pending.take() {
+        if abandon.load(Ordering::Relaxed) {
+            return false;
+        }
+        match tx.try_send(c) {
+            Ok(()) => return true,
+            Err(std::sync::mpsc::TrySendError::Full(c)) => {
+                std::thread::sleep(Duration::from_millis(10));
+                pending = Some(c);
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    true
+}
+
 /// Buang bagian depan [buf] kalau melewati batas, dengan tetap menjaga
 /// karakter UTF-8 utuh. Dipanggil hanya saat ukuran melewati 2× batas,
 /// sehingga biaya salinnya teramortisasi (bukan O(n²) per potongan).
@@ -772,7 +812,36 @@ fn child_exited_unreaped(pid: i32) -> bool {
     // anak yang diminta; null_mut aman karena opsi-opsi itu tidak menulis
     // status. Mengembalikan pid sendiri hanya bila anak itu keluar.
     let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG | libc::WNOWAIT) };
-    r == pid
+    if r == pid {
+        return true;
+    }
+    if r >= 0 {
+        // 0 = masih hidup (WNOHANG tanpa perubahan status).
+        return false;
+    }
+    // r < 0: WNOWAIT tidak didukung kernel/bionic versi ini (EINVAL) atau
+    // proteksi lain — fallback baca /proc: zombie ('Z') = sudah keluar tapi
+    // belum di-reap, semantik yang sama persis.
+    proc_stat_is_zombie(pid)
+}
+
+/// Apakah `/proc/<pid>/stat` menunjukkan proses zombie? File tak terbaca
+/// (sudah hilang / izin) berarti bukan zombie yang bisa kita buktikan →
+/// `false`, sama seperti semantik lama.
+fn proc_stat_is_zombie(pid: i32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    proc_stat_state(&stat) == Some(b'Z')
+}
+
+/// Field state dari isi `/proc/<pid>/stat`. Kolom comm dalam tanda kurung
+/// bisa berisi spasi dan kurung, jadi state diambil sebagai field pertama
+/// SETELAH kurung tutup TERAKHIR. `None` bila format tidak dikenali.
+fn proc_stat_state(stat: &str) -> Option<u8> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?.trim_start();
+    rest.as_bytes().first().copied()
 }
 
 /// Tunggu child keluar sampai [timeout], tidak lebih (B-M2). `None` = masih
@@ -923,36 +992,19 @@ pub fn run_capture_in(
                             if text.is_empty() {
                                 continue;
                             }
-                            // Kirim terbatas tanpa memblokir selamanya:
-                            // try_send + jeda singkat, berhenti total bila
-                            // abandon. (SyncSender::send_timeout masih
-                            // unstable di std, jadi pola retry ini.)
-                            let mut pending = Some(text);
-                            while let Some(chunk) = pending.take() {
-                                if abandon.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                match tx.try_send(chunk) {
-                                    Ok(()) => {}
-                                    Err(std::sync::mpsc::TrySendError::Full(chunk)) => {
-                                        std::thread::sleep(Duration::from_millis(10));
-                                        pending = Some(chunk);
-                                    }
-                                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                        return;
-                                    }
-                                }
+                            if !send_abandon_aware(&tx, text, &abandon) {
+                                return;
                             }
                         }
                     }
                 }
-                // EOF: sekali flush untuk sisa byte yang terpotong.
-                // Penerima masih menguras di jalur normal, jadi try_send
-                // praktis langsung berhasil; gagal di sini hanya berarti
-                // penerima sudah pergi (abandon/disconnect).
+                // EOF: flush sisa byte terpotong lewat jalur kirim yang
+                // sama dengan potongan biasa (fix round 1) — tail TIDAK
+                // lagi dibuang hanya karena channel sesaat penuh; ia
+                // terkirim kecuali abandon/disconnect.
                 let tail = decoder.flush();
-                if !tail.is_empty() && !abandon.load(Ordering::Relaxed) {
-                    let _ = tx.try_send(tail);
+                if !tail.is_empty() {
+                    let _ = send_abandon_aware(&tx, tail, &abandon);
                 }
             }));
         }
@@ -1163,12 +1215,30 @@ pub(crate) fn spawn_daemon_in(
     spawn_daemon_env(command, workspace, &[])
 }
 
+/// Rencana env host spawn daemon (whitelist, fix round 1): basis kosong
+/// lalu HANYA pasangan tetap [`proot_env`] + pasangan tamu eksplisit.
+/// Fungsi murni supaya inventaris env guest bisa diuji tanpa proses.
+fn daemon_env_plan(
+    fixed: Vec<(String, String)>,
+    env_pairs: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut plan = fixed;
+    plan.extend(env_pairs.iter().cloned());
+    plan
+}
+
 /// Sama seperti [`spawn_daemon_in`], dengan pasangan env tamu tambahan.
 ///
-/// Pasangan env diset lewat `Command.env` pada proses proot host dan
-/// diteruskan ke guest (argv dibangun tanpa `env -i` bila ada pasangan —
-/// lihat [`proot_argv_in`]). Nilai-nilai ini TIDAK pernah masuk ke string
-/// perintah bash maupun elemen argv mana pun, sehingga kanal
+/// Env proses proot host DIMULAI KOSONG (`env_clear()`), lalu hanya
+/// whitelist [`daemon_env_plan`] yang diset: pasangan tetap proot
+/// (`LD_LIBRARY_PATH`, `PROOT_TMP_DIR`, `PROOT_LOADER` bila ada — proot
+/// host tetap bisa launch karena argv[0] absolut dan crate ini tidak
+/// membaca `std::env` di jalur ini) + pasangan tamu eksplisit. Guest
+/// mewarisi tepat pasangan itu (argv tanpa `env -i` hanya pada jalur
+/// berpasangan — lihat [`proot_argv_in`]), ditambah assignment tetap
+/// guest (HOME/PATH/TERM/LANG/PROOT_* dan, khusus jalur ini,
+/// `LD_LIBRARY_PATH=/usr/lib:/lib`). Nilai-nilai ini TIDAK pernah masuk
+/// ke string perintah bash maupun elemen argv mana pun, sehingga kanal
 /// `/proc/<proot-pid>/cmdline` yang dulu membocorkan password + kunci API
 /// lewat interpolasi `{exports}...PASSWORD={pw}` tertutup (B-I3). Sisa
 /// yang diterima: env tetap terlihat proses turunan server (kelas desktop
@@ -1188,10 +1258,8 @@ pub(crate) fn spawn_daemon_env(
     argv.retain(|a| a != "--kill-on-exit");
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
-    for (k, v) in proot_env(&tmp)? {
-        cmd.env(k, v);
-    }
-    for (k, v) in env_pairs {
+    cmd.env_clear();
+    for (k, v) in daemon_env_plan(proot_env(&tmp)?, env_pairs) {
         cmd.env(k, v);
     }
     cmd.stdout(Stdio::null())
@@ -1420,7 +1488,9 @@ impl Shell for ProotShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{libs_ready_cached, Utf8Decoder};
+    use super::{
+        daemon_env_plan, libs_ready_cached, proc_stat_state, send_abandon_aware, Utf8Decoder,
+    };
     use std::sync::Mutex;
 
     #[test]
@@ -1484,5 +1554,88 @@ mod tests {
         });
         assert!(third.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn daemon_env_plan_hanya_whitelist() {
+        // Basis kosong (env_clear di pemanggil) + tepat pasangan tetap dan
+        // pasangan tamu, tanpa tambahan apa pun di antaranya.
+        let fixed = vec![
+            ("LD_LIBRARY_PATH".to_string(), "/libs".to_string()),
+            ("PROOT_TMP_DIR".to_string(), "/tmp/x".to_string()),
+        ];
+        let secrets = vec![
+            ("OPENCODE_SERVER_PASSWORD".to_string(), "pw".to_string()),
+            ("ARKA_X_API_KEY".to_string(), "key".to_string()),
+        ];
+        let plan = daemon_env_plan(fixed.clone(), &secrets);
+        let mut expected = fixed;
+        expected.extend(secrets);
+        assert_eq!(plan, expected);
+        assert_eq!(daemon_env_plan(vec![], &[]), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn proc_stat_state_dari_stat_baku() {
+        assert_eq!(
+            proc_stat_state("1234 (proot) S 1 1234 1234 0 -1 4194304"),
+            Some(b'S')
+        );
+        assert_eq!(
+            proc_stat_state("1234 (proot) Z 1 1234 1234 0 -1 4194304"),
+            Some(b'Z')
+        );
+    }
+
+    #[test]
+    fn proc_stat_state_comm_berkurung_dan_spasi() {
+        // comm berisi spasi dan kurung: state adalah field pertama sesudah
+        // kurung TUTUP terakhir.
+        assert_eq!(
+            proc_stat_state("99 (my proc (x)) R 1 99 99 0 -1 100"),
+            Some(b'R')
+        );
+        assert_eq!(
+            proc_stat_state("99 (a)b(c) Z 1 99 99 0 -1 100"),
+            Some(b'Z')
+        );
+    }
+
+    #[test]
+    fn proc_stat_state_format_rusak_none() {
+        assert_eq!(proc_stat_state(""), None);
+        assert_eq!(proc_stat_state("tanpa kurung sama sekali"), None);
+        assert_eq!(proc_stat_state("123 (proot)"), None);
+    }
+
+    #[test]
+    fn kirim_abandon_aware_menunggu_ruang() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        tx.try_send("pertama".to_string()).expect("channel kosong");
+        let abandon = std::sync::Arc::new(AtomicBool::new(false));
+        let abandon2 = std::sync::Arc::clone(&abandon);
+        let handle = std::thread::spawn(move || {
+            send_abandon_aware(&tx, "kedua".to_string(), &abandon2)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(rx.recv().expect("pertama"), "pertama");
+        assert_eq!(rx.recv().expect("kedua terkirim sesudah ruang bebas"), "kedua");
+        assert!(handle.join().expect("thread pengirim"), "kirim harus melaporkan sukses");
+    }
+
+    #[test]
+    fn kirim_abandon_aware_berhenti_saat_abandon() {
+        use std::sync::atomic::AtomicBool;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        tx.try_send("penuh".to_string()).expect("channel kosong");
+        let abandon = AtomicBool::new(true);
+        assert!(
+            !send_abandon_aware(&tx, "tail".to_string(), &abandon),
+            "abandon ter-set harus menghentikan pengiriman"
+        );
+        assert_eq!(rx.try_recv().expect("isi awal"), "penuh");
+        assert!(rx.try_recv().is_err(), "tail tidak boleh terkirim saat abandon");
     }
 }
