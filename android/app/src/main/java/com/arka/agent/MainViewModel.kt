@@ -412,9 +412,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _ocPendingPermission.value = null
                 _ocPendingQuestion.value = null
                 sidToLoad = derived
+            } else if (derived != null && _ocMessages.value.isEmpty()) {
+                // Fix round 2 / Minor-A: slot sama tapi pesan kosong —
+                // sesi ini pernah dibuka saat DEFERRED/restart (muat
+                // 404-nya ditekan, daftar sudah dikosongkan derivasi
+                // saat itu). Jalankan siklus ensure+load yang sama
+                // supaya sekarang termuat dari server yang benar.
+                // Sekali per tunjukkan sesi: launch di bawah berjalan
+                // satu kali, tidak ada loop di dalam satu show; sesi
+                // yang memang kosong hanya termuat ulang sekali per
+                // show (kelas biaya yang sama dengan muat slot-null).
+                sidToLoad = derived
             }
-            // derived == current: pesan dipertahankan apa adanya,
-            // tanpa muat ulang (semantik lama dipertahankan).
+            // derived == current && pesan tidak kosong: dipertahankan
+            // apa adanya, tanpa muat ulang (semantik lama).
         }
         val loadSid = sidToLoad
         viewModelScope.launch {
@@ -2132,21 +2143,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // auto-resend. Slot/pesan/pending hanya dibersihkan
                     // bila slot tampil masih sid ini (Minor-2), supaya
                     // pilihan sesi lain di tengah jalan tidak terhapus.
+                    // Fix round 2 / Minor-C: notify "sesi baru" hanya
+                    // di dalam guard yang benar-benar membersihkan
+                    // (termasuk slot masih sid ini); race reselect
+                    // jatuh ke notify generik di bawah. Tepat satu
+                    // notify di semua cabang catch.
                     if (mappedSid != null && sid == mappedSid &&
                         ensureResult == OcEnsureResult.READY &&
-                        OcHttpError.isNotFound(e.message)
+                        OcHttpError.isNotFound(e.message) &&
+                        _ocSessionId.value == sid
                     ) {
                         capturedArkaId?.let { arkaId ->
                             if (_settings.value["oc_session_for_$arkaId"] == sid) {
                                 persistOcSessionMapping(arkaId, "")
                             }
                         }
-                        if (_ocSessionId.value == sid) {
-                            _ocSessionId.value = null
-                            _ocMessages.value = emptyList()
-                            _ocPendingPermission.value = null
-                            _ocPendingQuestion.value = null
-                        }
+                        _ocSessionId.value = null
+                        _ocMessages.value = emptyList()
+                        _ocPendingPermission.value = null
+                        _ocPendingQuestion.value = null
                         notify("Sesi server tidak ditemukan; sesi baru dibuat saat kirim berikutnya.")
                     } else {
                         notify(e.message ?: "Gagal mengirim ke OpenCode")
@@ -2392,14 +2407,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun fetchOpenCodeForm(sessionId: String): OpenCodeFormUi? {
         val raw = repo.opencodeHttp("GET", "/api/session/$sessionId/form", "", 10)
+        // Null sah HANYA data:null / array kosong (tidak ada form).
+        // Bentuk elemen rusak (fix round 2 / Minor-B) = throw supaya
+        // poll mempertahankan kartu + ketikan form sebelumnya.
         val arr = pendingDataArrayOf(raw) ?: return null
         if (arr.length() == 0) return null
-        val o = arr.optJSONObject(0) ?: return null
-        val id = o.optString("id")
-        if (id.isBlank()) return null
-        val fieldsArr = o.optJSONArray("fields") ?: return null
+        val o = arr.optJSONObject(0)
+        val fieldsArr = o?.optJSONArray("fields")
+        OcPendingShape.malformedMessage(
+            firstIsObject = o != null,
+            idBlank = o?.optString("id").isNullOrBlank(),
+            requiresFields = true,
+            fieldsPresent = fieldsArr != null,
+        )?.let { throw IllegalStateException(it) }
+        val formObj = o!!
+        val id = formObj.optString("id")
+        val fieldsArray = fieldsArr!!
         val fields = mutableListOf<OpenCodeFormFieldUi>()
-        for (j in 0 until fieldsArr.length()) {
+        for (j in 0 until fieldsArray.length()) {
             val f = fieldsArr.optJSONObject(j) ?: continue
             if (f.optBoolean("hidden")) continue
             val key = f.optString("key")
@@ -2752,23 +2777,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun fetchOpenCodePermission(sessionId: String): OpenCodePermissionUi? {
         val raw = repo.opencodeHttp("GET", "/api/session/$sessionId/permission", "", 10)
+        // Null sah HANYA data:null / array kosong (tidak ada izin).
+        // Bentuk elemen rusak (fix round 2 / Minor-B) = throw.
         val arr = pendingDataArrayOf(raw) ?: return null
         if (arr.length() == 0) return null
-        val o = arr.optJSONObject(0) ?: return null
-        val id = o.optString("id")
-        if (id.isBlank()) return null
+        val o = arr.optJSONObject(0)
+        OcPendingShape.malformedMessage(
+            firstIsObject = o != null,
+            idBlank = o?.optString("id").isNullOrBlank(),
+            requiresFields = false,
+            fieldsPresent = true,
+        )?.let { throw IllegalStateException(it) }
+        val permObj = o!!
+        val id = permObj.optString("id")
         val summary = buildString {
-            o.optString("action").takeIf { it.isNotBlank() }?.let { append(it) }
-            o.optString("tool").takeIf { it.isNotBlank() }?.let {
+            permObj.optString("action").takeIf { it.isNotBlank() }?.let { append(it) }
+            permObj.optString("tool").takeIf { it.isNotBlank() }?.let {
                 if (isNotEmpty()) append(" ")
                 append(it)
             }
             val rest = mutableListOf<String>()
-            val keys = o.keys()
+            val keys = permObj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 if (k == "id") continue
-                val v = o.opt(k).toString()
+                val v = permObj.opt(k).toString()
                 if (v.length < 200) rest.add("$k=$v")
             }
             if (rest.isNotEmpty()) {
@@ -3207,6 +3240,33 @@ object OcHttpError {
     // `contains` akan cocok dengan isi snippet error non-404.
     fun isNotFound(message: String?): Boolean =
         message != null && message.startsWith("HTTP 404")
+}
+
+/**
+ * Klasifikasi bentuk elemen pending OC (fix round 2 / Minor-B), murni
+ * supaya teruji di JVM tanpa org.json Android: fetcher memanggil ini
+ * sesudah memastikan amplop ada dan tidak kosong. Null = bentuk sah,
+ * lanjutkan parse; string = pesan untuk IllegalStateException yang
+ * dilempar fetcher (poll menghitungnya sebagai kegagalan fetch dan
+ * mempertahankan kartu sebelumnya). Kasus null sah (tidak ada
+ * pending) TIDAK lewat sini: `data: null` / array kosong ditangani
+ * pemanggil sebelum klasifikasi ini.
+ */
+object OcPendingShape {
+
+    const val INVALID_MESSAGE = "Respons OpenCode tidak valid"
+
+    fun malformedMessage(
+        firstIsObject: Boolean,
+        idBlank: Boolean,
+        requiresFields: Boolean,
+        fieldsPresent: Boolean,
+    ): String? = when {
+        !firstIsObject -> INVALID_MESSAGE
+        idBlank -> INVALID_MESSAGE
+        requiresFields && !fieldsPresent -> INVALID_MESSAGE
+        else -> null
+    }
 }
 
 /**

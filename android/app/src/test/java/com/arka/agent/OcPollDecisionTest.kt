@@ -268,6 +268,64 @@ class OcPollDecisionTest {
         assertFalse(OcHttpError.isNotFound(""))
     }
 
+    // ---------------------------------------------------- pending shape (fix round 2 / Minor-B)
+
+    @Test
+    fun pendingShapeValidPasses() {
+        // Form sah: objek + id terisi + fields hadir.
+        assertEquals(
+            null,
+            OcPendingShape.malformedMessage(
+                firstIsObject = true, idBlank = false,
+                requiresFields = true, fieldsPresent = true,
+            ),
+        )
+        // Izin sah: tanpa syarat fields.
+        assertEquals(
+            null,
+            OcPendingShape.malformedMessage(
+                firstIsObject = true, idBlank = false,
+                requiresFields = false, fieldsPresent = false,
+            ),
+        )
+    }
+
+    @Test
+    fun pendingShapeMalformedThrowsMessage() {
+        // Elemen pertama bukan objek.
+        assertEquals(
+            OcPendingShape.INVALID_MESSAGE,
+            OcPendingShape.malformedMessage(
+                firstIsObject = false, idBlank = true,
+                requiresFields = true, fieldsPresent = false,
+            ),
+        )
+        // Id kosong pada objek yang sah bentuknya.
+        assertEquals(
+            OcPendingShape.INVALID_MESSAGE,
+            OcPendingShape.malformedMessage(
+                firstIsObject = true, idBlank = true,
+                requiresFields = false, fieldsPresent = true,
+            ),
+        )
+        // Form tanpa array fields.
+        assertEquals(
+            OcPendingShape.INVALID_MESSAGE,
+            OcPendingShape.malformedMessage(
+                firstIsObject = true, idBlank = false,
+                requiresFields = true, fieldsPresent = false,
+            ),
+        )
+        // fieldsPresent=false TIDAK masalah untuk izin (tidak disyaratkan).
+        assertEquals(
+            null,
+            OcPendingShape.malformedMessage(
+                firstIsObject = true, idBlank = false,
+                requiresFields = false, fieldsPresent = false,
+            ),
+        )
+    }
+
     // ---------------------------------------------------- workspace defer
 
     @Test
