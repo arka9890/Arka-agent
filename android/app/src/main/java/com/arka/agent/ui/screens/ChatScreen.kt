@@ -124,6 +124,11 @@ fun ChatScreen(vm: MainViewModel) {
     // Backend ditentukan provider sesi ini: provider lokal OpenCode berarti
     // chat lewat engine, provider lain lewat loop Arka. Satu tab Chat.
     val viaOpenCode = current?.providerId == OPENCODE_LOCAL_PROVIDER_ID
+    // Sesi lama bisa punya provider_id kosong. Pakai provider default sebagai
+    // fallback supaya daftar model tetap bisa dimuat dan dipilih.
+    val activeProvider = current?.providerId?.let { pid -> providers.firstOrNull { it.id == pid } }
+        ?: providers.firstOrNull { it.isDefault }
+        ?: providers.firstOrNull()
 
     var drawer by remember { mutableStateOf(false) }
     // Composer di-key per sesi + per engine: draft/lampiran/reply dari sesi
@@ -131,7 +136,9 @@ fun ChatScreen(vm: MainViewModel) {
     // apalagi ikut terkirim ke sana. Pindah sesi = composer mulai kosong.
     var input by remember(currentId, viaOpenCode) { mutableStateOf("") }
     var attachments by remember(currentId, viaOpenCode) { mutableStateOf<List<AttachmentRef>>(emptyList()) }
-    var showModelMenu by remember { mutableStateOf(false) }
+    // Menu model di-key per sesi+provider: popup sesi/provider lama tidak
+    // boleh tertinggal terbuka saat pengguna berpindah.
+    var showModelMenu by remember(currentId, activeProvider?.id) { mutableStateOf(false) }
     var modelQuery by remember { mutableStateOf("") }
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
     var refreshingModels by remember { mutableStateOf(false) }
@@ -176,11 +183,6 @@ fun ChatScreen(vm: MainViewModel) {
             }
         }
     }
-    // Sesi lama bisa punya provider_id kosong. Pakai provider default sebagai
-    // fallback supaya daftar model tetap bisa dimuat dan dipilih.
-    val activeProvider = current?.providerId?.let { pid -> providers.firstOrNull { it.id == pid } }
-        ?: providers.firstOrNull { it.isDefault }
-        ?: providers.firstOrNull()
     val menuModels = (listOfNotNull(current?.model?.takeIf { it.isNotBlank() }) + models).distinct()
     val filteredModels = menuModels.filter { it.contains(modelQuery, ignoreCase = true) }
     val topBarModels = if (viaOpenCode) {
@@ -196,7 +198,7 @@ fun ChatScreen(vm: MainViewModel) {
         refreshingModels = false
         val pid = activeProvider?.id
         if (pid != null) {
-            vm.loadModels(pid) { models = it }
+            vm.loadModels(pid, requireActiveChatProvider = true) { models = it }
         } else {
             models = emptyList()
         }
@@ -258,7 +260,11 @@ fun ChatScreen(vm: MainViewModel) {
                             vm.notify(trFor(lang, "Pilih provider dulu.", "Choose a provider first.", "先にプロバイダーを選択してください。"))
                         } else {
                             refreshingModels = true
-                            vm.refreshModels(pid) {
+                            vm.refreshModels(
+                                pid,
+                                requireActiveChatProvider = true,
+                                onFailure = { refreshingModels = false },
+                            ) {
                                 models = it
                                 refreshingModels = false
                             }
@@ -557,11 +563,16 @@ fun ChatScreen(vm: MainViewModel) {
         }
 
         approvals.firstOrNull()?.let { request ->
+            // Label pemilik seperti kartu pertanyaan: judul sesi asal dari
+            // snapshot sesi (fallback ekor id di dalam dialog).
+            val approvalSession = sessions.firstOrNull { it.id == request.sessionId }
             ApprovalCardDialog(
                 request = request,
                 onApprove = { vm.resolveApprovalChoice(request.id, 1) },
                 onApproveSession = { vm.resolveApprovalChoice(request.id, 2) },
                 onReject = { vm.resolveApprovalChoice(request.id, 0) },
+                sessionTitle = approvalSession?.title,
+                fromOtherSession = request.sessionId.isNotBlank() && request.sessionId != currentId,
             )
         }
 
@@ -723,7 +734,12 @@ private fun ChatTopBar(
                     Text(
                         listOfNotNull(
                             providerName?.takeIf { it.isNotBlank() },
-                            model?.substringAfterLast('/')?.takeIf { it.isNotBlank() },
+                            // Mode OpenCode: nama model pendek bisa sama
+                            // dengan nama provider ("OpenCode") — tampilkan
+                            // sekali saja.
+                            model?.substringAfterLast('/')?.takeIf {
+                                it.isNotBlank() && it != providerName
+                            },
                         ).joinToString(" · ").ifBlank { tr("Model", "Model", "モデル") },
                         style = MaterialTheme.typography.labelSmall,
                         color = clay.accent,

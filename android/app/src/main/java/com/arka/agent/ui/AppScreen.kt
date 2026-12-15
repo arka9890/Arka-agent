@@ -55,6 +55,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.arka.agent.ArkaApp
 import com.arka.agent.ChatEngine
 import com.arka.agent.MainViewModel
 import com.arka.agent.ui.screens.ChatScreen
@@ -135,7 +136,7 @@ fun AppScreen(vm: MainViewModel) {
             onDispose {}
         }
 
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
@@ -144,17 +145,36 @@ fun AppScreen(vm: MainViewModel) {
                     else Modifier.windowInsetsPadding(WindowInsets.statusBars)
                 ),
         ) {
-            when (tab) {
-                Tab.Chat -> ChatScreen(vm)
-                Tab.Desktop -> DesktopScreen(
-                    vm,
-                    fullscreen = desktopFullscreen,
-                    onToggleFullscreen = { desktopFullscreen = !desktopFullscreen },
+            // Banner persisten kegagalan init/muat awal: snackbar sekali
+            // tampil mudah terlewat, banner ini tetap terlihat sampai data
+            // termuat. Catatan keterbatasan: field polos dibaca saat
+            // komposisi — diisi selama init ViewModel sebelum frame pertama
+            // dalam praktiknya; perubahan sesudah itu tidak memicu
+            // recomposition dengan sendirinya.
+            ArkaApp.initError?.takeIf { it.isNotBlank() }?.let { initError ->
+                Text(
+                    text = initError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = clay.danger,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(clay.surface)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
-                Tab.Provider -> ProvidersScreen(vm)
-                Tab.File -> FilesScreen(vm)
-                Tab.Terminal -> TerminalScreen(vm)
-                Tab.Settings -> SettingsScreen(vm)
+            }
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                when (tab) {
+                    Tab.Chat -> ChatScreen(vm)
+                    Tab.Desktop -> DesktopScreen(
+                        vm,
+                        fullscreen = desktopFullscreen,
+                        onToggleFullscreen = { desktopFullscreen = !desktopFullscreen },
+                    )
+                    Tab.Provider -> ProvidersScreen(vm)
+                    Tab.File -> FilesScreen(vm)
+                    Tab.Terminal -> TerminalScreen(vm)
+                    Tab.Settings -> SettingsScreen(vm)
+                }
             }
         }
     }

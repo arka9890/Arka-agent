@@ -33,10 +33,12 @@ import com.arka.agent.core.Provider
 import com.arka.agent.core.ProviderStats
 import com.arka.agent.core.QuestionRequest
 import com.arka.agent.core.Session
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -295,6 +297,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     @Volatile
     private var ocSendInFlight = false
+
+    /**
+     * Sesi Arka pemilik turn OpenCode yang sedang in-flight (di-set bersama
+     * [ocSendInFlight] di pintu masuk kirim, dikosongkan di finally turn).
+     * Dipakai [deleteSession] untuk menginterupsi turn milik sesi yang
+     * dihapus lewat [interruptOpenCode] sebelum baris sesi dihapus.
+     */
+    @Volatile
+    private var ocTurnOwnerArkaId: String? = null
 
     /**
      * Cermin optimistis mapping OC yang tulis DB-nya belum terkonfirmasi
@@ -580,7 +591,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // dipanggil gagal, pengguna masih bisa mencoba lagi alih-alih
         // menunggu native timeout 5 menit tanpa kartu.
         runCatching { repo.resolveApproval(id, approved) }
-            .onSuccess { _approvals.value = _approvals.value.filterNot { it.id == id } }
+            .onSuccess { _approvals.update { list -> list.filterNot { it.id == id } } }
             .onFailure { notify(it.message ?: "Gagal menjawab persetujuan") }
     }
 
@@ -590,14 +601,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun resolveApprovalChoice(id: String, choice: Int) = viewModelScope.launch {
         runCatching { repo.resolveApprovalChoice(id, choice) }
-            .onSuccess { _approvals.value = _approvals.value.filterNot { it.id == id } }
+            .onSuccess { _approvals.update { list -> list.filterNot { it.id == id } } }
             .onFailure { notify(it.message ?: "Gagal menjawab persetujuan") }
     }
 
     /** Jawab kartu pertanyaan pilihan ganda. Kartu lain tetap menunggu. */
     fun answerQuestion(id: String, choice: Int) = viewModelScope.launch {
         runCatching { repo.answerQuestion(id, choice) }
-            .onSuccess { _questions.value = _questions.value.filterNot { it.id == id } }
+            .onSuccess { _questions.update { list -> list.filterNot { it.id == id } } }
             .onFailure { notify(it.message ?: "Gagal menjawab pertanyaan") }
     }
 
@@ -662,6 +673,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         _files.value = files
                     }
                 }
+                .onFailure { e ->
+                    if (OcSessionRouting.shouldApplyOcWrite(id, _currentSessionId.value)) {
+                        notify(e.message ?: "Gagal membaca folder")
+                    }
+                }
         }
     }
 
@@ -713,14 +729,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { repo.cancelChat(id) }
                 ChatEngine.cancelJob(id)
             }
+            // Turn OpenCode milik sesi ini juga dihentikan (jalur Stop yang
+            // sama): loop poll global memeriksa flag ini antar-fetch.
+            if (ocTurnOwnerArkaId == id) {
+                interruptOpenCode()
+            }
             // Buang state per sesi (buffer/langkah/activity) dan kartu
             // persetujuan/pertanyaan milik sesi ini sebelum barisnya dihapus.
             ChatEngine.clearSession(id)
-            _approvals.value = _approvals.value.filterNot {
-                OcSessionRouting.rootSessionId(it.sessionId) == id
+            _approvals.update { list ->
+                list.filterNot { OcSessionRouting.rootSessionId(it.sessionId) == id }
             }
-            _questions.value = _questions.value.filterNot {
-                OcSessionRouting.rootSessionId(it.sessionId) == id
+            _questions.update { list ->
+                list.filterNot { OcSessionRouting.rootSessionId(it.sessionId) == id }
             }
             repo.deleteSession(id)
             // Buffer terminal sesi ini tidak ada gunanya lagi; menahannya
@@ -829,7 +850,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         var job: Job? = null
-        job = ChatEngine.scope.launch {
+        // LAZY: badan tidak berjalan sebelum begin() mendaftarkan job ini
+        // dan start() dipanggil di bawah — tidak ada jendela job selesai
+        // sebelum terdaftar. Scope tetap ChatEngine.scope (bukan
+        // viewModelScope) supaya chat tidak ikut mati saat Activity dibuat
+        // ulang; identitas finally tetap lewat currentCoroutineContext.
+        job = ChatEngine.scope.launch(start = CoroutineStart.LAZY) {
             // Job sendiri, ditangkap di dalam launch supaya finally bisa
             // membedakan turn ini dari turn pengganti sesi yang sama.
             val myJob = currentCoroutineContext()[Job]
@@ -936,7 +962,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         // tambahkan — bukan menimpa — supaya persetujuan sesi
                         // lain tidak hilang (cermin kartu pertanyaan).
                         val tagged = request.copy(sessionId = sessionId)
-                        _approvals.value = _approvals.value.filterNot { it.id == tagged.id } + tagged
+                        _approvals.update { list -> list.filterNot { it.id == tagged.id } + tagged }
                     },
                     onQuestion = { request ->
                         // Tandai sesi asalnya: pengguna bisa menjalankan dua
@@ -944,7 +970,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         // milik sesi mana. Tambahkan (bukan timpa) supaya
                         // pertanyaan sesi lain tidak hilang.
                         val tagged = request.copy(sessionId = sessionId)
-                        _questions.value = _questions.value.filterNot { it.id == tagged.id } + tagged
+                        _questions.update { list -> list.filterNot { it.id == tagged.id } + tagged }
                     },
                     onProgress = { _, label -> _agentStatus.value = label },
                 )
@@ -978,11 +1004,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // relevan lagi — kartu sesi lain masih ditunggu
                     // thread-nya. Kecocokan memakai akar sesi supaya tag
                     // sub-agent (`induk:subN`) ikut terbuang bersama induknya.
-                    _approvals.value = _approvals.value.filterNot {
-                        OcSessionRouting.rootSessionId(it.sessionId) == sessionId
+                    _approvals.update { list ->
+                        list.filterNot { OcSessionRouting.rootSessionId(it.sessionId) == sessionId }
                     }
-                    _questions.value = _questions.value.filterNot {
-                        OcSessionRouting.rootSessionId(it.sessionId) == sessionId
+                    _questions.update { list ->
+                        list.filterNot { OcSessionRouting.rootSessionId(it.sessionId) == sessionId }
                     }
                     _agentStatus.value = ""
                     if (_currentSessionId.value == sessionId) {
@@ -997,6 +1023,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         ChatEngine.begin(sessionId, job!!, background)
+        job!!.start()
         return true
     }
 
@@ -1109,19 +1136,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onResult(message)
     }
 
-    fun loadModels(providerId: String, onResult: (List<String>) -> Unit) = viewModelScope.launch {
-        // Provider ditangkap saat dipanggil; hasil hanya diterapkan kalau
-        // provider itu masih provider efektif sesi tampil saat tiba —
-        // callback basi tidak boleh menimpa daftar provider lain.
-        // Gagal: notifikasi + daftar lama di UI dipertahankan.
+    /**
+     * Muat daftar model lokal provider. [requireActiveChatProvider] hanya
+     * untuk picker chat: hasil (dan notifikasi kegagalan) diterapkan hanya
+     * kalau providernya masih provider efektif sesi tampil saat tiba.
+     * Pemanggil lain (dialog provider) memakai default `false` = selalu
+     * terapkan seperti sebelumnya. Gagal muat tidak memanggil [onResult]
+     * untuk pemanggil chat, jadi daftar lama di UI dipertahankan.
+     */
+    fun loadModels(
+        providerId: String,
+        requireActiveChatProvider: Boolean = false,
+        onResult: (List<String>) -> Unit,
+    ) = viewModelScope.launch {
         runCatching { repo.models(providerId) }
             .onSuccess { models ->
-                if (OcSessionRouting.shouldApplyModelList(providerId, activeProviderId())) {
+                if (OcSessionRouting.shouldApplyModelList(providerId, activeProviderId(), requireActiveChatProvider)) {
                     onResult(models)
                 }
             }
-            .onFailure {
-                notify("Gagal memuat model ${providerDisplayName(providerId)}: ${it.message ?: "gagal dimuat"}")
+            .onFailure { e ->
+                if (OcSessionRouting.shouldApplyModelList(providerId, activeProviderId(), requireActiveChatProvider)) {
+                    notify("Gagal memuat model ${providerDisplayName(providerId)}: ${e.message ?: "gagal dimuat"}")
+                }
             }
     }
 
@@ -1135,19 +1172,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Cek model dari server hanya saat tombol refresh ditekan. */
-    fun refreshModels(providerId: String, onResult: (List<String>) -> Unit) = viewModelScope.launch {
-        // Refresh native sudah persisten per provider di core; gerbang ini
-        // hanya untuk daftar UI: hasil provider yang tidak lagi efektif
-        // tidak diterapkan (dan tidak ada auto-select mengikuti). Notifikasi
-        // kegagalan tetap menyebut provider targetnya.
-        val models = runCatching { repo.refreshModels(providerId) }.getOrElse {
-            notify("Gagal mengecek model ${providerDisplayName(providerId)}: ${it.message ?: "gagal dicek"}")
-            runCatching { repo.models(providerId) }.getOrDefault(emptyList())
-        }
-        if (OcSessionRouting.shouldApplyModelList(providerId, activeProviderId())) {
-            onResult(models)
-        }
+    /**
+     * Cek model dari server hanya saat tombol refresh ditekan.
+     *
+     * [requireActiveChatProvider] hanya untuk picker chat (lihat
+     * [loadModels]). Kegagalan native: notifikasi menyebut provider
+     * target (digate sama), lalu daftar lokal persisten provider dipakai
+     * sebagai daftar sebelumnya — bukan list kosong. Kalau daftar lokal
+     * juga gagal: pemanggil chat mendapat [onFailure] (daftar UI lama
+     * dipertahankan, indikator refresh dimatikan pemanggil); pemanggil
+     * non-chat mempertahankan perilaku lama (`onResult(emptyList())`).
+     */
+    fun refreshModels(
+        providerId: String,
+        requireActiveChatProvider: Boolean = false,
+        onFailure: (() -> Unit)? = null,
+        onResult: (List<String>) -> Unit,
+    ) = viewModelScope.launch {
+        fun applies(): Boolean = OcSessionRouting.shouldApplyModelList(
+            providerId, activeProviderId(), requireActiveChatProvider,
+        )
+        runCatching { repo.refreshModels(providerId) }
+            .onSuccess { models ->
+                if (applies()) onResult(models)
+            }
+            .onFailure { e ->
+                if (applies()) {
+                    notify("Gagal mengecek model ${providerDisplayName(providerId)}: ${e.message ?: "gagal dicek"}")
+                }
+                runCatching { repo.models(providerId) }
+                    .onSuccess { local ->
+                        if (applies()) onResult(local)
+                    }
+                    .onFailure {
+                        if (requireActiveChatProvider) {
+                            onFailure?.invoke()
+                        } else {
+                            onResult(emptyList())
+                        }
+                    }
+            }
     }
 
     /** Ganti model/provider untuk sesi aktif (dipilih di header chat). */
@@ -1558,8 +1622,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * @return `true` kalau kirim diterima (turn dimulai); `false` kalau
      * ditolak (kosong tanpa lampiran atau turn OpenCode lain masih jalan).
-     * Kirim hanya lampiran diterima: prompt POST membawa `text` kosong +
-     * array `files`, sama seperti jalur teks+lampiran.
+     * Kirim hanya lampiran diterima: badan prompt memakai fallback desktop
+     * [OcSessionRouting.ocPromptBody] ("Lihat lampiran berikut.") + array
+     * `files`, sama seperti jalur teks+lampiran.
      */
     fun sendOpenCodeChat(
         text: String,
@@ -1591,6 +1656,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Sesi Arka asal kirim, ditangkap sekarang: semua tulis poll di
         // bawah hanya berlaku selagi sesi ini masih tampil (I-3).
         val capturedArkaId = _currentSessionId.value
+        ocTurnOwnerArkaId = capturedArkaId
         viewModelScope.launch {
             var sid: String? = null
             try {
@@ -1631,10 +1697,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         .joinToString(" ")
                         .take(200)
                 }?.takeIf { it.isNotBlank() }
+                // Paritas desktop (chat.rs: prompt_body fallback dulu, baru
+                // komposisi kutipan): teks kosong karena hanya lampiran
+                // menjadi "Lihat lampiran berikut." supaya prompt tidak
+                // kosong. Kosong+tanpa lampiran sudah ditolak di pintu masuk.
+                val promptBody = OcSessionRouting.ocPromptBody(q)
                 val finalText = if (quoted != null) {
-                    "> Kutipan pesan sebelumnya:\n> $quoted\n\n$q"
+                    "> Kutipan pesan sebelumnya:\n> $quoted\n\n$promptBody"
                 } else {
-                    q
+                    promptBody
                 }
                 val filesJson = org.json.JSONArray()
                 for (ref in attachments) {
@@ -1719,6 +1790,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 } finally {
                     ocSendInFlight = false
+                    ocTurnOwnerArkaId = null
                 }
                 refreshOpenCodeSessions(selectFirst = false)
             }
@@ -2511,12 +2583,26 @@ object OcSessionRouting {
         capturedArkaId == currentArkaId
 
     /**
-     * Hasil picker model hanya diterapkan kalau provider asal muat
-     * ([capturedPid]) masih provider efektif saat hasil tiba
-     * ([activePid]). Keduanya `null`/berbeda berarti tidak diterapkan.
+     * Gerbang hasil picker model. Tanpa [requireActiveChatProvider]
+     * (pemanggil non-chat seperti dialog provider untuk provider mana pun)
+     * hasil selalu diterapkan — perilaku lama. Dengan gerbang aktif (picker
+     * chat), hasil hanya diterapkan kalau provider asal muat ([capturedPid])
+     * masih provider efektif saat hasil tiba ([activePid]).
      */
-    fun shouldApplyModelList(capturedPid: String?, activePid: String?): Boolean =
-        capturedPid != null && capturedPid == activePid
+    fun shouldApplyModelList(
+        capturedPid: String?,
+        activePid: String?,
+        requireActiveChatProvider: Boolean = false,
+    ): Boolean =
+        !requireActiveChatProvider || (capturedPid != null && capturedPid == activePid)
+
+    /**
+     * Badan prompt OpenCode untuk [body]: kirim hanya lampiran memakai
+     * fallback yang sama dengan desktop ("Lihat lampiran berikut.") —
+     * diterapkan SEBELUM komposisi kutipan reply di pemanggil.
+     */
+    fun ocPromptBody(body: String): String =
+        if (body.isEmpty()) "Lihat lampiran berikut." else body
 
     /**
      * Sesi induk untuk tag bertipe sub agent: potong di `":sub"` pertama

@@ -58,13 +58,22 @@ import com.arka.agent.ui.theme.Space
 import com.arka.agent.ui.theme.clay
 import com.arka.agent.ui.tr
 
-/** Kartu persetujuan: model menunggu sampai pengguna menekan Izinkan/Tolak. */
+/**
+ * Kartu persetujuan: model menunggu sampai pengguna menekan Izinkan/Tolak.
+ *
+ * [sessionTitle] adalah judul sesi asal persetujuan (cermin
+ * [QuestionCardDialog]): beberapa sesi bisa menunggu persetujuan bersamaan
+ * dan kartu harus menyebut milik sesi mana. [fromOtherSession] menandai
+ * kartu yang bukan milik sesi aktif.
+ */
 @Composable
 fun ApprovalCardDialog(
     request: ApprovalRequest,
     onApprove: () -> Unit,
     onReject: () -> Unit,
     onApproveSession: () -> Unit = {},
+    sessionTitle: String? = null,
+    fromOtherSession: Boolean = false,
 ) {
     Dialog(
         onDismissRequest = onReject,
@@ -85,6 +94,30 @@ fun ApprovalCardDialog(
                     tr("Persetujuan aksi", "Action approval", "操作の承認"),
                     style = MaterialTheme.typography.titleMedium,
                 )
+                // Label sesi: pembeda utama saat dua sesi berjalan bersamaan
+                // (pola yang sama dengan QuestionCardDialog).
+                val sessionLabel = sessionTitle?.takeIf { it.isNotBlank() }
+                    ?: request.sessionId.takeIf { it.isNotBlank() }?.takeLast(6)
+                if (sessionLabel != null) {
+                    Spacer(Modifier.height(Space.xs))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ClayPill(
+                            text = tr(
+                                "Sesi: $sessionLabel",
+                                "Session: $sessionLabel",
+                                "セッション: $sessionLabel",
+                            ),
+                            color = clay.accent,
+                        )
+                        if (fromOtherSession) {
+                            Spacer(Modifier.width(Space.xs))
+                            ClayPill(
+                                text = tr("Bukan sesi aktif", "Not the open session", "表示中のセッションではありません"),
+                                color = clay.muted,
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(Space.sm))
                 Text(
                     request.action,

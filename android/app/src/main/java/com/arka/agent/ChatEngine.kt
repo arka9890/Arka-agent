@@ -76,6 +76,13 @@ object ChatEngine {
     private const val OUTPUT_THROTTLE_MS = 120L
 
     private val stateLock = Any()
+    /**
+     * Sesi yang sudah dibersihkan lewat [clearSession] (dihapus): callback
+     * native yang terlambat (delta/tool sesi lama yang masih unwinding)
+     * tidak boleh menghidupkan kembali entri buffer/langkah sesi itu.
+     * Dicabut oleh [begin] saat sesi yang sama mengirim turn baru.
+     */
+    private val tombstoned = mutableSetOf<String>()
     private val steps = mutableMapOf<String, MutableList<ToolStep>>()
     private val liveOutput = mutableMapOf<String, StringBuilder>()
     private val lastPublishAt = mutableMapOf<String, Long>()
@@ -115,9 +122,12 @@ object ChatEngine {
      * dinyalakan (pengguna bisa mematikannya di Setelan → Agent).
      */
     fun begin(sessionId: String, job: Job, background: Boolean) {
-        // Job bisa selesai lebih dulu kalau gagal sebelum suspension pertama.
+        // Job LAZY yang belum di-start() pun aktif di sini (belum
+        // complete/cancel) dan didaftarkan; job yang sudah selesai/cancel
+        // sebelum begin tidak didaftarkan.
         if (!job.isActive) return
         synchronized(stateLock) {
+            tombstoned.remove(sessionId)
             jobs[sessionId] = job
             buffers[sessionId] = StringBuilder()
         }
@@ -129,9 +139,12 @@ object ChatEngine {
     /** Tambahkan potongan jawaban dari native. */
     fun onDelta(sessionId: String, delta: String) {
         // Callback native datang dari thread IO, bisa bersamaan dengan sesi
-        // lain: map harus selalu diakses di bawah lock yang sama.
+        // lain: map harus selalu diakses di bawah lock yang sama. Sesi yang
+        // sudah dibersihkan (tombstone) dilewati supaya tidak bangkit lagi.
         synchronized(stateLock) {
-            buffers.getOrPut(sessionId) { StringBuilder() }.append(delta)
+            if (sessionId !in tombstoned) {
+                buffers.getOrPut(sessionId) { StringBuilder() }.append(delta)
+            }
         }
         publish()
     }
@@ -152,6 +165,7 @@ object ChatEngine {
     /** Model mulai menjalankan satu tool. */
     fun onToolStart(sessionId: String, label: String) {
         synchronized(stateLock) {
+            if (sessionId in tombstoned) return@synchronized
             val list = steps.getOrPut(sessionId) { mutableListOf() }
             list += ToolStep(label = label, startedAt = System.currentTimeMillis())
             // Output live selalu milik langkah yang paling baru berjalan.
@@ -170,6 +184,7 @@ object ChatEngine {
      */
     fun onOutput(sessionId: String, chunk: String) {
         synchronized(stateLock) {
+            if (sessionId in tombstoned) return@synchronized
             val buf = liveOutput.getOrPut(sessionId) { StringBuilder() }
             buf.append(chunk)
             // Simpan hanya ekor output: cukup untuk konteks visual, dan tidak
@@ -195,6 +210,7 @@ object ChatEngine {
      */
     fun onToolDone(sessionId: String, label: String, output: String) {
         synchronized(stateLock) {
+            if (sessionId in tombstoned) return@synchronized
             val list = steps.getOrPut(sessionId) { mutableListOf() }
             val now = System.currentTimeMillis()
             val idx = list.indexOfLast { it.isRunning && it.label == label }
@@ -278,6 +294,7 @@ object ChatEngine {
      */
     fun clearSession(sessionId: String) {
         synchronized(stateLock) {
+            tombstoned.add(sessionId)
             jobs.remove(sessionId)
             buffers.remove(sessionId)
             steps.remove(sessionId)
@@ -287,6 +304,9 @@ object ChatEngine {
             _activity.value = _activity.value - sessionId
         }
         publish()
+        // Kondisi berhenti yang sama dengan finish(): tidak ada sesi yang
+        // masih berjalan -> foreground service tidak perlu menyala.
+        if (_running.value.isEmpty()) ArkaChatService.stop(app)
     }
 
     /**
