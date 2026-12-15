@@ -1148,9 +1148,19 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         ) {
             Ok(m) => m.id,
             Err(e) => {
-                let msg = format!("Jawaban diterima tetapi gagal disimpan: {e}");
-                ev.error(&msg);
-                return Err(msg);
+                // TOCTOU: hapus sesi bisa mendarat di antara guard `get`
+                // di atas dan insert ini, sehingga insert gagal FK. Bedakan:
+                // baris sesi kini hilang = sesi dihapus di tengah turn,
+                // perlakukan persis jalur-skip guard (jatuh ke Done yang sama
+                // di bawah, tanpa ev.error). Baris masih ada = kegagalan
+                // simpan sungguhan, terminal error lama dipertahankan.
+                if session::get(&session_id).is_err() {
+                    String::new()
+                } else {
+                    let msg = format!("Jawaban diterima tetapi gagal disimpan: {e}");
+                    ev.error(&msg);
+                    return Err(msg);
+                }
             }
         }
     } else {

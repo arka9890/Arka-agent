@@ -211,10 +211,13 @@ impl Events for NoopEvents {
     fn error(&self, _: &str) {}
     fn tool(&self, _: &str, _: &str) {}
     fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
-        true
+        // Tidak ada tempat meng-emit kartu: `false` jujur — waiter langsung
+        // Deny/None kalau stub ini pernah di-wire ke chat, alih-alih
+        // menggantung 300 dtk menunggu jawaban yang tak mungkin datang.
+        false
     }
     fn question(&self, _: &str, _: &str, _: &[String], _: &[Value]) -> bool {
-        true
+        false
     }
     fn progress(&self, _: i32, _: &str) {}
     fn output(&self, _: &str) {}

@@ -213,19 +213,12 @@ pub fn rename(id: &str, title: &str) -> Result<(), String> {
 
 pub fn delete(id: &str) -> Result<(), String> {
     // Urutan lifecycle (C-I3): batalkan turn yang sedang jalan DULU, lalu
-    // bangunkan waiter persetujuan/pertanyaan sesi ini, baru lupakan entri
-    // cancel-nya. `forget_chat_cancel` menghapus entri map (flag hidup atau
-    // tombstone), jadi run yang sedang berjalan tidak lagi bisa dijangkau
-    // `request_cancel` — tapi ia memegang `Arc` flag-nya sendiri secara
-    // lokal dan sudah melihat `true`, dan guard drop-nya hanya menghapus
-    // entri bila map masih memegang Arc yang sama (`ptr_eq`), jadi drop
-    // itu no-op aman di sini. Sub agent berbagi flag induk, jadi
-    // `request_cancel` induk juga menghentikan mereka; waiter sub agent
-    // tertag sesi izin induk (atau, untuk tag id sub sintetis, dicocokkan
-    // lewat akar `":sub"`) sehingga ikut terbangun di sini.
+    // bangunkan waiter persetujuan/pertanyaan sesi ini. Sub agent berbagi
+    // flag induk, jadi `request_cancel` induk juga menghentikan mereka;
+    // waiter sub agent tertag sesi izin induk (atau, untuk tag id sub
+    // sintetis, dicocokkan lewat akar `":sub"`) sehingga ikut terbangun.
     crate::agent::request_cancel(id);
     crate::ui::cancel_session_waiters(id);
-    crate::agent::forget_chat_cancel(id);
     // Izin shell/berkas milik sesi ini tidak boleh hidup lebih lama dari
     // sesinya. Id sesi berupa UUID sehingga tidak akan dipakai ulang, tapi
     // membiarkan entri izin menumpuk hanya membuang memori dan membuat
@@ -235,14 +228,26 @@ pub fn delete(id: &str) -> Result<(), String> {
     crate::sandbox::revoke_session(id);
     // Kedua DELETE dalam satu transaksi: kegagalan di tengah tidak boleh
     // meninggalkan sesi hidup berkosong pesan sementara pemanggil melihat Err.
-    db::with(|c| {
+    let result = db::with(|c| {
         let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM messages WHERE session_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
-    })
+    });
+    // `forget_chat_cancel` SENGAJA setelah tx, tanpa syarat (sukses/gagal):
+    // selama entri cancel masih ada (flag hidup atau tombstone `true`),
+    // run mana pun yang mendaftar di celah ini mengadopsi flag batal itu
+    // dan keluar batal — tidak ada jendela lolos dengan flag segar `false`.
+    // Setelah tx GAGAL, sesi masih ada dan forget hanya membersihkan entri
+    // batal itu; run berikutnya mendaftar flag segar (benar, karena hapus
+    // gagal). Setelah tx SUKSES, baris sudah hilang dan persist-guard/FK
+    // adalah pengaman tambahan. Run lama yang memegang `Arc` lokalnya
+    // melihat `true` dan guard drop-nya hanya menghapus entri bila map
+    // masih memegang Arc yang sama (`ptr_eq`), jadi drop itu no-op aman.
+    crate::agent::forget_chat_cancel(id);
+    result
 }
 
 /// Pesan satu sesi, terlama dulu.

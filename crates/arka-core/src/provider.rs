@@ -399,16 +399,11 @@ pub fn save(mut p: Provider) -> Result<Provider, String> {
             .as_ref()
             .map(|o| o.created_at)
             .unwrap_or_else(|| db::now_ms());
-        // Edit tidak boleh meng-unset satu-satunya default: kalau baris yang
-        // disimpan ini saat ini default dan form mengirim `is_default=false`,
-        // default dipertahankan. Mengganti default adalah pekerjaan
-        // `set_default` (tombol "jadikan default" / memilih provider lain
-        // sebagai default), bukan efek samping simpan-edit. Pemanggil
-        // desktop/Android yang menyertakan flag dari form mendapat perilaku
-        // ini apa adanya; tidak ada jalur yang bergantung pada unset-via-save.
-        if old.map_or(false, |o| o.is_default) {
-            p.is_default = true;
-        }
+        // Keputusan preserve-default TIDAK diambil dari snapshot luar ini:
+        // ia dihitung ulang di dalam closure upsert (lihat di bawah) supaya
+        // `set_default` bersamaan di antara baca-snapshot dan upsert tidak
+        // bisa menghasilkan nol default. `old` di sini hanya untuk
+        // `created_at`.
     }
     // Model utama selalu ikut masuk daftar supaya dropdown chat tidak pernah
     // kosong walaupun endpoint /models provider gagal/ tidak tersedia.
@@ -440,7 +435,23 @@ pub fn save(mut p: Provider) -> Result<Provider, String> {
     } else {
         crate::secret::protect(p.api_key.trim())?
     };
-    db::with(|c| {
+    // Keputusan is_default efektif di dalam closure upsert yang sama:
+    // baca ulang `is_default` baris tersimpan saat ini di bawah kunci DB
+    // yang sama dengan upsert, dan pertahankan `true` kalau baris ini
+    // sedang menjadi default (edit tidak boleh meng-unset satu-satunya
+    // default; mengganti default adalah pekerjaan `set_default`). Snapshot
+    // luar bisa basi oleh `set_default` bersamaan — bacaan dalam-closure
+    // tidak bisa, karena kunci DB menahan interleave sampai upsert selesai.
+    let effective_is_default = db::with(|c| {
+        let currently_default: bool = c
+            .query_row(
+                "SELECT is_default FROM providers WHERE id = ?1",
+                params![p.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        let effective = p.is_default || currently_default;
         c.execute(
             "INSERT INTO providers (id, name, kind, base_url, api_key, model, models, is_default, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -454,13 +465,15 @@ pub fn save(mut p: Provider) -> Result<Provider, String> {
                 stored_key,
                 p.model.trim(),
                 models_json,
-                if p.is_default { 1 } else { 0 },
+                if effective { 1 } else { 0 },
                 p.created_at
             ],
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        Ok(effective)
     })?;
-    if p.is_default {
+    p.is_default = effective_is_default;
+    if effective_is_default {
         set_default(&p.id)?;
     }
     Ok(p)

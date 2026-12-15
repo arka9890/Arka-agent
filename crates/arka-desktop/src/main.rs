@@ -64,10 +64,14 @@ impl Events for CliEvents {
         println!("\n[{label}]\n{display}");
     }
     fn approval(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
-        true
+        // CLI tidak punya permukaan kartu persetujuan: `false` jujur —
+        // waiter langsung Deny/None kalau ini pernah di-wire ke chat,
+        // alih-alih orphan 300 dtk. Jalur sekarang hanya `sh.prepare`
+        // (progress saja), yang tidak memanggil method ini.
+        false
     }
     fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) -> bool {
-        true
+        false
     }
     fn progress(&self, percent: i32, label: &str) {
         println!("[{percent:>3}%] {label}");
