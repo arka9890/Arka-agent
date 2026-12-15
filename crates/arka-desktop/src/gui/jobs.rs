@@ -146,6 +146,26 @@ impl NetJob {
     pub fn running(&self) -> bool {
         !self.done
     }
+
+    /// Pekerjaan palsu yang hasilnya sudah ada di saluran — hanya untuk
+    /// test yang mengemudikan `poll_provider_job` sungguhan tanpa
+    /// jaringan. Hasilnya dikirim sinkron (`mpsc::channel` tak terbatas),
+    /// jadi `poll` pertama langsung mengembalikan `result`.
+    #[cfg(test)]
+    pub(crate) fn finished_for_test(
+        kind: JobKind,
+        origin: JobOrigin,
+        result: Result<JobDone, String>,
+    ) -> NetJob {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(result);
+        NetJob {
+            kind,
+            origin,
+            rx,
+            done: false,
+        }
+    }
 }
 
 /// Jalankan [kind] terhadap [provider] di thread baru.

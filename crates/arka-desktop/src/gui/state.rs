@@ -2241,15 +2241,20 @@ impl AppState {
         result: Result<super::jobs::JobDone, String>,
     ) {
         let form_pid = self.provider.form.as_ref().map(|f| f.id.clone());
-        match super::jobs::route(&origin, kind, form_pid.as_deref()) {
-            super::jobs::JobRoute::Chat => {
-                // Rute Chat hanya mungkin dari origin Chat; pid targetnya
-                // dibawa origin itu sejak pekerjaan dimulai.
-                if let super::jobs::JobOrigin::Chat { pid } = origin {
-                    self.finish_chat_model_job(pid, result);
-                }
+        let route = super::jobs::route(&origin, kind, form_pid.as_deref());
+        // Dispatch dieksposkan atas (rute, origin) sekaligus: pasangan
+        // yang dicapai hanya (Chat, Chat) dan (ProviderForm, ProviderForm).
+        // Pasangan mustahil ditangani eksplisit di lengan terbawah, dan
+        // varian origin/rute baru akan gagal kompilasi di sini — bukan
+        // jatuh diam-diam ke jalur yang salah.
+        match (route, origin) {
+            (super::jobs::JobRoute::Chat, super::jobs::JobOrigin::Chat { pid }) => {
+                self.finish_chat_model_job(pid, result);
             }
-            super::jobs::JobRoute::ProviderForm => {
+            (
+                super::jobs::JobRoute::ProviderForm,
+                super::jobs::JobOrigin::ProviderForm { .. },
+            ) => {
                 let lang = self.lang;
                 let Some(form) = self.provider.form.as_mut() else {
                     return;
@@ -2282,7 +2287,14 @@ impl AppState {
             // form itu; yang penting hasil ini tidak pernah jatuh ke
             // jalur chat (menyimpan model provider lain / memakan state
             // chat), termasuk untuk pekerjaan Test.
-            super::jobs::JobRoute::Drop => {}
+            (super::jobs::JobRoute::Drop, _) => {}
+            // Tidak dicapai oleh `jobs::route` saat ini (rute Chat hanya
+            // untuk origin Chat, rute ProviderForm hanya untuk origin
+            // form); ditangani eksplisit sebagai buang supaya perubahan
+            // `route` di masa depan tidak mengantar hasil ke jalur yang
+            // salah secara diam-diam.
+            (super::jobs::JobRoute::Chat, super::jobs::JobOrigin::ProviderForm { .. }) => {}
+            (super::jobs::JobRoute::ProviderForm, super::jobs::JobOrigin::Chat { .. }) => {}
         }
     }
 
@@ -3159,11 +3171,14 @@ mod tests {
 
     /// Jalur chat dengan hasil Models: tanpa DB (`db::init` tidak pernah
     /// dipanggil di binary test) `save_models` ke pid tertangkap gagal
-    /// dan kegagalan itu diberitahukan — form tak disentuh, model tidak
-    /// dipilihkan otomatis. Termasuk pid provider yang sudah dihapus:
-    /// tetap gagal-memberitahu ke pid itu, tidak menyimpan/memilih ke
-    /// provider aktif lain, tidak panic. (Jalur sukses save_models +
-    /// auto-select tidak bisa diasertakan tanpa DB; batas ini disengaja.)
+    /// di lapisan DB yang belum diinisialisasi dan kegagalan itu
+    /// diberitahukan — form tak disentuh, model tidak dipilihkan
+    /// otomatis. Termasuk pid provider yang sudah dihapus: tetap
+    /// gagal-memberitahu ke pid itu, tidak menyimpan/memilih ke
+    /// provider aktif lain, tidak panic. (Di produksi DB terinisialisasi,
+    /// dan `save_models` untuk id yang hilang kini Err 0-baris — itu
+    /// diuji di arka-core. Jalur sukses save_models + auto-select tetap
+    /// tidak bisa diasertakan tanpa DB desktop; batas ini disengaja.)
     #[test]
     fn job_chat_models_gagal_simpan_ke_pid_tertangkap() {
         use super::super::jobs::{JobDone, JobKind};
@@ -3198,6 +3213,50 @@ mod tests {
         assert!(s2.notice.is_some());
         assert_eq!(s2.chat.model, "");
         assert_eq!(s2.chat.provider_id, "provider-lain");
+    }
+
+    /// Minor-3a: mengemudikan `poll_provider_job` sungguhan — origin
+    /// diklon dari NetJob di slot, hasil diambil sekali, slot pekerjaan
+    /// dikosongkan, lalu dispatch menurut origin itu. Pekerjaan asal-chat
+    /// dengan form provider lain terbuka berakhir di jalur chat
+    /// (pemberitahuan khas jalur chat untuk hasil gagal), form utuh.
+    /// NetJob palsu datang dari konstruktor cfg(test) di jobs.rs;
+    /// tidak ada jaringan yang disentuh.
+    #[test]
+    fn poll_provider_job_asal_chat_saat_form_terbuka() {
+        use super::super::jobs::{JobKind, NetJob};
+        let mut s = state_untuk_provider();
+        s.provider.form = Some(form_provider_terbuka("r"));
+        s.chat.provider_id = "p".to_string();
+        s.chat.model = String::new();
+        s.provider.job = Some(NetJob::finished_for_test(
+            JobKind::Models,
+            origin_chat("p"),
+            Err("server menolak".to_string()),
+        ));
+        assert!(
+            s.provider.job.as_ref().map(|j| j.running()).unwrap_or(false),
+            "pekerjaan palsu mulai sebagai berjalan sampai di-poll"
+        );
+
+        s.poll_provider_job();
+
+        assert!(s.provider.job.is_none(), "slot pekerjaan harus dikosongkan");
+        let notice = s.notice.clone().expect("jalur chat harus memberitahu");
+        assert!(notice.contains("server menolak"), "{notice}");
+        assert!(
+            notice.contains("ketik nama model secara manual"),
+            "{notice}"
+        );
+        let form = s.provider.form.as_ref().expect("form tetap terbuka");
+        assert_eq!(form.available, vec!["model-lama".to_string()]);
+        assert_eq!(form.test_result, None);
+        assert_eq!(s.chat.model, "");
+
+        // Poll kedua tanpa pekerjaan: no-op, tidak memberitahu ulang.
+        s.notice = None;
+        s.poll_provider_job();
+        assert_eq!(s.notice, None);
     }
 
     fn kartu_form(session: &str, form_id: &str, typed: &str) -> OcFormCard {

@@ -351,15 +351,26 @@ pub fn save(mut p: Provider) -> Result<Provider, String> {
 }
 
 /// Simpan daftar model hasil refresh manual ke DB.
+///
+/// Provider yang id-nya tidak ada (mis. sudah dihapus selagi refresh
+/// berjalan) adalah kegagalan, bukan sukses diam-diam: UPDATE yang
+/// mengenai 0 baris mengembalikan Err supaya pemanggil tidak melaporkan
+/// daftar model "tersimpan" padahal tidak ada yang berubah.
 pub fn save_models(id: &str, models: &[String]) -> Result<(), String> {
     let json = serde_json::to_string(models).map_err(|e| e.to_string())?;
     db::with(|c| {
-        c.execute(
-            "UPDATE providers SET models = ?2 WHERE id = ?1",
-            params![id, json],
-        )
-        .map_err(|e| e.to_string())
-        .map(|_| ())
+        let n = c
+            .execute(
+                "UPDATE providers SET models = ?2 WHERE id = ?1",
+                params![id, json],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(format!(
+                "Provider {id} tidak ditemukan; daftar model tidak disimpan"
+            ));
+        }
+        Ok(())
     })
 }
 
@@ -655,5 +666,27 @@ mod tests {
         assert_eq!(s.total_tokens, 350);
         assert_eq!(s.total_requests, 3);
         assert!(s.last_used_at.is_some());
+    }
+
+    /// `save_models` ke provider yang ada memperbarui daftar modelnya;
+    /// ke id yang tidak ada (mis. sudah dihapus) harus Err — bukan Ok
+    /// diam-diam — supaya UI tidak melaporkan sukses palsu.
+    #[test]
+    fn save_models_provider_hilang_adalah_error() {
+        let _guard = init_db();
+        seed_row("ada", "");
+
+        save_models("ada", &["m1".to_string(), "m2".to_string()]).unwrap();
+        assert_eq!(
+            get("ada").unwrap().models,
+            vec!["m1".to_string(), "m2".to_string()]
+        );
+
+        let err = save_models("provider-yang-hilang", &["m1".to_string()])
+            .expect_err("0 baris ter-update harus Err");
+        assert!(
+            err.contains("provider-yang-hilang"),
+            "pesan error harus menyebut id-nya: {err}"
+        );
     }
 }
