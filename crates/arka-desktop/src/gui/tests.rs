@@ -831,6 +831,71 @@ fn sesi_lokal_dibuka_di_bawah_dan_konten_pendek_aman() {
     );
 }
 
+/// T5b/F1: sesi lokal yang riwayatnya masih tiba async tidak boleh
+/// kehilangan pending di frame placeholder kosong — hanya
+/// kedatangan `Loaded` (di sini disimulasikan persis seperti
+/// keadaan yang ditinggalkan handler suksesnya) yang boleh
+/// membersihkannya, dan saat itulah pandangan mendarat di bawah.
+#[test]
+fn sesi_lokal_pending_tahan_sampai_riwayat_tiba() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().chat.auto_scroll = false;
+    h.state_mut().open_session("sesi-lokal-async".to_string());
+    h.state_mut().chat.session_is_local = true;
+    // Keadaan realistis sesudah `open_session`: riwayat lokal
+    // dikosongkan dan penanda termuat dicabut, TIDAK di-seed.
+    assert!(h.state().chat.oc_messages.is_empty());
+    assert_eq!(h.state().chat.oc_loaded_for, None);
+    assert!(h.state().chat.scroll_to_bottom_pending);
+    // Simulasikan job muat async yang sedang berjalan: dengan
+    // `Load` di `oc.running`, `oc_ensure_local_loaded` kembali
+    // lebih awal tiap frame (state.rs penjaga is_running) tanpa
+    // men-spawn thread server sungguhan — deterministik, dan
+    // persis jendela antara buka sesi dan kejadian `Loaded`.
+    h.state_mut()
+        .oc
+        .running
+        .insert(crate::ocengine::JobKind::Load);
+
+    h.frame();
+    h.frame();
+    assert!(
+        h.state().chat.scroll_to_bottom_pending,
+        "pending luruh di frame placeholder kosong sebelum riwayat lokal tiba"
+    );
+    assert_eq!(h.state().chat.oc_loaded_for, None);
+
+    // Kedatangan `Loaded` sukses: keadaan persis yang ditinggalkan
+    // handler-nya (oc.running dibersihkan, oc_messages terisi,
+    // oc_loaded_for = Some(sid)).
+    h.state_mut().oc.running.remove(&crate::ocengine::JobKind::Load);
+    h.state_mut().chat.oc_messages = seed_pesan("pesanAS", 60);
+    h.state_mut().chat.oc_loaded_for = Some("sesi-lokal-async".to_string());
+
+    let bawah = assert_mendarat_di_bawah(&mut h, "pesanAS59");
+    assert!(
+        !h.state().chat.scroll_to_bottom_pending,
+        "pending tidak bersih sesudah riwayat lokal tiba dan mendarat"
+    );
+
+    // Sekali lagi buktikan pendaratan itu tepat di max_offset:
+    // roda mouse ke bawah tidak boleh menggeser konten sama sekali.
+    h.frame_with(vec![Event::PointerMoved(Pos2::new(800.0, 300.0))]);
+    for _ in 0..10 {
+        h.frame_with(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -7.0),
+            modifiers: Modifiers::default(),
+        }]);
+    }
+    let shapes = h.frame_clipped();
+    let (rect_terakhir, _) = teks_dan_clip(&shapes, "pesanAS59");
+    assert!(
+        (rect_terakhir.max.y - bawah.max.y).abs() < 2.0,
+        "sudah di bawah tapi roda-bawah masih menggeser: rect={rect_terakhir:?} baseline={bawah:?}"
+    );
+}
+
 /// T5b: purge sesi aktif membersihkan pending gulir; pembukaan
 /// berikutnya (nonce berikutnya) yang memasangnya lagi.
 #[test]

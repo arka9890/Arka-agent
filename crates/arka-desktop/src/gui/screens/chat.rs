@@ -724,7 +724,21 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // pemeriksaan ini memastikan tidak ada frame terbuang yang
     // menganggap sudah selesai. Sesudah bersih, gulir-usai-pengguna
     // tidak pernah ditarik paksa kembali ke bawah oleh pending.
-    if state.chat.scroll_to_bottom_pending {
+    //
+    // Pengecualian sesi lokal yang masih memuat: `open_session`
+    // mengosongkan `oc_messages`/`oc_loaded_for`, jadi frame awal
+    // hanya placeholder kosong dengan max_offset 0 — tanpa
+    // penjaga ini pending luruh di frame pertama dan riwayat asli
+    // yang tiba async lewat `Loaded` mendarat di atas (saat
+    // `auto_scroll` mati). Penjaga hanya menahan pembersihan;
+    // pemicu muat tetap jalan tiap frame di atas
+    // (`oc_ensure_local_loaded`), dan handler `Loaded` — sukses
+    // maupun gagal — sama-sama memasang
+    // `oc_loaded_for = Some(sid)`, jadi sesi lokal yang memang
+    // kosong/rusak tetap bersih pending-nya begitu selesai memuat.
+    let lokal_masih_muat =
+        state.chat.session_is_local && state.chat.oc_loaded_for != state.active_session;
+    if state.chat.scroll_to_bottom_pending && !lokal_masih_muat {
         let max_offset = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
         if scroll_out.state.offset.y >= max_offset - 0.5 {
             state.chat.scroll_to_bottom_pending = false;
