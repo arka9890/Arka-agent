@@ -280,33 +280,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Sesi OpenCode yang disembunyikan dari daftar di perangkat ini. */
     private val _ocHiddenIds = MutableStateFlow<Set<String>>(emptySet())
 
-    /** Permintaan stop dari UI untuk loop kirim yang sedang berjalan. */
-    @Volatile
-    private var ocInterrupt = false
+    /** Token interrupt satu turn OpenCode, diinterupsi per sesi pemilik. */
+    private class OcTurnToken {
+        @Volatile var interrupted = false
+    }
 
     /**
-     * Apakah loop kirim OpenCode benar-benar masih berjalan (kebenaran
-     * internal, terpisah dari [_ocBusy] yang digerbang sesi). Finally loop
-     * lama tidak boleh membersihkan [_ocBusy] setelah pengguna pindah sesi,
-     * jadi [_ocBusy] bisa tertinggal `true` setelah turn selesai di latar;
-     * tanda ini yang dipakai untuk mengenali kondisi basi itu (di
+     * Sesi-sesi Arka yang turn OpenCode-nya sedang in-flight (kebenaran
+     * internal per sesi, terpisah dari [_ocBusy] yang digerbang sesi).
+     * Turn sesi lain tidak saling memblokir: yang diserialkan hanya
+     * kirim ke sesi yang sama dan restart server beda-workspace
+     * (registry Rust per id + predikat defer di ensure). Entri sesi
+     * sendiri dihapus TERAKHIR di finally turn — sesudah
+     * `opencodeTurnEnd` — supaya Begin kirim berikutnya di sesi yang
+     * sama tidak pernah menyusul End turn sebelumnya yang masih antre.
+     * [_ocBusy] bisa tertinggal `true` setelah turn selesai di latar;
+     * himpunan kosong dipakai mengenali kondisi basi itu (di
      * [onLocalProviderSessionShown] dan pintu masuk [sendOpenCodeChat])
-     * supaya tidak terkunci selamanya. Dikosongkan TERAKHIR di finally
-     * turn — sesudah `opencodeTurnEnd` — supaya kirim berikutnya
-     * (Begin berikutnya) tidak pernah menyusul End turn sebelumnya yang
-     * masih antre (serialisasi Begin/End registry Rust).
+     * supaya tidak terkunci selamanya.
      */
-    @Volatile
-    private var ocSendInFlight = false
+    private val ocTurnsInFlight = mutableSetOf<String>()
 
-    /**
-     * Sesi Arka pemilik turn OpenCode yang sedang in-flight (di-set bersama
-     * [ocSendInFlight] di pintu masuk kirim, dikosongkan di finally turn).
-     * Dipakai [deleteSession] untuk menginterupsi turn milik sesi yang
-     * dihapus lewat [interruptOpenCode] sebelum baris sesi dihapus.
-     */
-    @Volatile
-    private var ocTurnOwnerArkaId: String? = null
+    /** Token interrupt per sesi pemilik turn yang sedang in-flight. */
+    private val ocTurnTokens = mutableMapOf<String, OcTurnToken>()
+
+    /** Kunci turn untuk sesi asal null (jalur tanpa sesi tampil). */
+    private fun ocTurnKey(arkaId: String?): String = arkaId ?: "__no_session__"
 
     /**
      * Cermin optimistis mapping OC yang tulis DB-nya belum terkonfirmasi
@@ -342,8 +341,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Turn OC in-flight ini milik sesi Arka yang sedang tampil. */
     fun isOcTurnForCurrent(): Boolean =
-        ocSendInFlight && ocTurnOwnerArkaId != null &&
-            ocTurnOwnerArkaId == _currentSessionId.value
+        _currentSessionId.value?.let { it in ocTurnsInFlight } ?: false
 
     /**
      * Workspace terakhir yang diluncurkan ke `opencodeStart` oleh VM ini;
@@ -392,11 +390,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun onLocalProviderSessionShown(startServer: Boolean = false) {
         // Turn lama yang selesai saat sesi lain tampil meninggalkan
         // _ocBusy=true (finally-nya digerbang sesi); pulihkan di sini.
-        if (!ocSendInFlight) _ocBusy.value = false
+        if (ocTurnsInFlight.isEmpty()) _ocBusy.value = false
         val arkaId = _currentSessionId.value
         // Workspace sesi yang sedang ditampilkan, ditangkap sinkron:
-        // ensure di bawah adalah satu-satunya jalur restart server
-        // untuk pembukaan sesi ini, dan muat pesan menunggu hasilnya
+        // muat pesan menunggu pemeriksaan server di workspace sesi ini
         // (fix round 1 / Important-1) supaya 404 dari server yang
         // masih di workspace sesi lain tidak menghapus mapping sah.
         val desiredWs = currentWorkspace()
@@ -864,9 +861,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 ChatEngine.cancelJob(id)
             }
             // Turn OpenCode milik sesi ini juga dihentikan (jalur Stop yang
-            // sama): loop poll global memeriksa flag ini antar-fetch.
-            if (ocTurnOwnerArkaId == id) {
-                interruptOpenCode()
+            // sama): token sesi ini diperiksa loop poll-nya antar-fetch.
+            if (id in ocTurnsInFlight) {
+                interruptOcTurn(id)
             }
             // Buang state per sesi (buffer/langkah/activity) dan kartu
             // persetujuan/pertanyaan milik sesi ini sebelum barisnya dihapus.
@@ -1595,8 +1592,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // menyalakan server hanya karena layar dibuka. Start hanya
             // dari jalur kirim dan tombol mulai eksplisit.
             if (!startIfNeeded) return OcEnsureResult.SKIPPED
-            val turnInFlight = (ocSendInFlight || ocTurnOwnerArkaId != null) &&
-                ocTurnOwnerArkaId != excludeOwnerArkaId
+            val turnInFlight = ocTurnsInFlight.any { it != ocTurnKey(excludeOwnerArkaId) }
             val serverWs = OcWorkspaceDefer.effectiveServerWorkspace(
                 st.workspace, lastLaunchedOcWorkspace,
             )
@@ -1837,7 +1833,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * @return `true` kalau kirim diterima (turn dimulai); `false` kalau
-     * ditolak (kosong tanpa lampiran atau turn OpenCode lain masih jalan).
+     * ditolak (kosong tanpa lampiran atau turn sesi ini masih jalan).
      * Kirim hanya lampiran diterima: badan prompt memakai fallback desktop
      * [OcSessionRouting.ocPromptBody] ("Lihat lampiran berikut.") + array
      * `files`, sama seperti jalur teks+lampiran.
@@ -1868,27 +1864,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             null -> Unit
         }
-        // Satu turn OpenCode dalam satu waktu (global), terserialisasi
-        // penuh terhadap lifecycle turn sebelumnya: selama turn lain
-        // masih in-flight (termasuk sampai `opencodeTurnEnd`-nya selesai
-        // di finally), kirim ditolak di sini — tidak ada yang dimulai
-        // atau ditangkap. Ini yang menjamin Begin turn berikutnya tidak
-        // pernah mendahului End turn sebelumnya untuk id yang sama.
-        if (ocSendInFlight) {
-            notify("Chat OpenCode lain masih berjalan. Tunggu selesai atau hentikan dulu.")
-            return false
-        }
-        // Baru bila tidak ada turn berjalan: _ocBusy yang tertinggal
-        // `true` adalah basi (finally turn latar digerbang sesi) dan
-        // dipulihkan di sini.
-        if (_ocBusy.value) _ocBusy.value = false
-        _ocBusy.value = true
-        ocSendInFlight = true
-        ocInterrupt = false
+        // Satu turn per sesi: kirim ke sesi yang turn-nya masih
+        // in-flight ditolak di sini (termasuk sampai `opencodeTurnEnd`-
+        // nya selesai di finally turn itu, supaya Begin berikutnya
+        // tidak pernah mendahului End sebelumnya untuk id yang sama).
+        // Turn sesi LAIN tidak memblokir: poll loop terisolasi per sesi
+        // asal (tulis UI digerbang capturedArkaId) dan registry Rust
+        // memang per id sesi; restart beda-workspace tetap ditahan
+        // predikat defer di ensure.
         // Sesi Arka asal kirim, ditangkap sekarang: semua tulis poll di
         // bawah hanya berlaku selagi sesi ini masih tampil (I-3).
         val capturedArkaId = _currentSessionId.value
-        ocTurnOwnerArkaId = capturedArkaId
+        val turnKey = ocTurnKey(capturedArkaId)
+        if (turnKey in ocTurnsInFlight) {
+            notify("Chat di sesi ini masih berjalan. Tunggu selesai atau tekan Stop dulu.")
+            return false
+        }
+        // _ocBusy yang tertinggal `true` tanpa turn in-flight mana pun
+        // adalah basi (finally turn latar digerbang sesi) dan
+        // dipulihkan di sini.
+        if (ocTurnsInFlight.isEmpty() && _ocBusy.value) _ocBusy.value = false
+        _ocBusy.value = true
+        ocTurnsInFlight.add(turnKey)
+        val turnToken = OcTurnToken()
+        ocTurnTokens[turnKey] = turnToken
         viewModelScope.launch {
             var sid: String? = null
             var mappedSid: String? = null
@@ -2056,7 +2055,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 var terminal: OcPollDecision.Decision = OcPollDecision.Decision.Cancelled
                 loop@ while (true) {
-                    if (ocInterrupt) {
+                    if (turnToken.interrupted) {
                         terminal = OcPollDecision.Decision.Cancelled
                         break@loop
                     }
@@ -2075,7 +2074,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                         .onFailure { messagesFails++ }
-                    if (ocInterrupt) {
+                    if (turnToken.interrupted) {
                         terminal = OcPollDecision.Decision.Cancelled
                         break@loop
                     }
@@ -2092,7 +2091,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 if (appliesNow()) _ocPendingPermission.value = perm
                             }
                         }
-                    if (ocInterrupt) {
+                    if (turnToken.interrupted) {
                         terminal = OcPollDecision.Decision.Cancelled
                         break@loop
                     }
@@ -2106,7 +2105,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 if (appliesNow()) _ocPendingQuestion.value = form
                             }
                         }
-                    if (ocInterrupt) {
+                    if (turnToken.interrupted) {
                         terminal = OcPollDecision.Decision.Cancelled
                         break@loop
                     }
@@ -2132,7 +2131,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     val decision = OcPollDecision.decide(
                         OcPollDecision.Inputs(
-                            cancelled = ocInterrupt,
+                            cancelled = turnToken.interrupted,
                             deadlineExceeded = System.currentTimeMillis() >= deadline,
                             activeFails = activeFails,
                             messagesFails = messagesFails,
@@ -2233,14 +2232,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } finally {
-                // Urutan serialisasi Begin/End: tulis UI digerbang sesi,
-                // lalu TurnEnd, dan `ocSendInFlight=false` TERAKHIR dalam
-                // finally-nya sendiri. Pintu masuk kirim menolak selama
-                // in-flight, jadi Begin(n+1) ter-dispatch ketat sesudah
-                // End(n) selesai — End(n) yang antre tidak bisa lagi
-                // menghapus registrasi turn yang lebih baru (id sama).
+                // Urutan serialisasi Begin/End per sesi: tulis UI
+                // digerbang sesi, lalu TurnEnd, dan entri in-flight sesi
+                // ini dihapus TERAKHIR dalam finally-nya sendiri. Pintu
+                // masuk kirim menolak selama sesi yang sama in-flight,
+                // jadi Begin(n+1) ter-dispatch ketat sesudah End(n)
+                // selesai — End(n) yang antre tidak bisa lagi menghapus
+                // registrasi turn yang lebih baru (id sama).
                 // Bila sudah pindah sesi, _ocBusy tertinggal true secara
-                // sadar; dipulihkan !ocSendInFlight di
+                // sadar; dipulihkan saat himpunan in-flight kosong di
                 // onLocalProviderSessionShown/pintu masuk kirim berikutnya.
                 try {
                     if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
@@ -2253,8 +2253,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             .onFailure { Log.e("MainViewModel", "opencodeTurnEnd gagal", it) }
                     }
                 } finally {
-                    ocSendInFlight = false
-                    ocTurnOwnerArkaId = null
+                    ocTurnsInFlight.remove(turnKey)
+                    ocTurnTokens.remove(turnKey)
                 }
                 refreshOpenCodeSessions(selectFirst = false)
             }
@@ -2263,10 +2263,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun interruptOpenCode() {
-        ocInterrupt = true
+        // Stop hanya untuk turn sesi yang sedang tampil: turn sesi
+        // lain yang berjalan di latar tidak ikut mati.
+        ocTurnTokens[ocTurnKey(_currentSessionId.value)]?.interrupted = true
         // Tombol Stop saat _ocBusy basi (turn selesai di latar): pulihkan
         // supaya composer tidak terkunci di tombol Stop selamanya.
-        if (!ocSendInFlight) _ocBusy.value = false
+        if (ocTurnsInFlight.isEmpty()) _ocBusy.value = false
+    }
+
+    /** Interupsi turn OpenCode milik [arkaId] bila sedang in-flight. */
+    private fun interruptOcTurn(arkaId: String) {
+        ocTurnTokens[ocTurnKey(arkaId)]?.interrupted = true
     }
 
     /** Jawab kartu izin: "reject" | "once" | "always" (bawaan v2). */

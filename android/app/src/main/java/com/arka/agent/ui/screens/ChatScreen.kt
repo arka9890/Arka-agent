@@ -485,7 +485,14 @@ fun ChatScreen(vm: MainViewModel) {
                     // jadi ketik "/" tidak pernah menampilkan skill terpasang.
                     skills = skills,
                     attachments = attachments,
-                    busy = if (viaOpenCode) ocBusy else busy,
+                    // Kirim/Stop milik sesi yang TAMPIL saja: turn di sesi
+                    // lain tetap jalan di latar tanpa menyamar jadi Stop
+                    // di sini (paritas running() desktop per sesi aktif).
+                    busy = if (viaOpenCode) {
+                        ocBusy && vm.isOcTurnForCurrent()
+                    } else {
+                        busy && turnActive == currentId
+                    },
                     replyPreview = if (viaOpenCode) ocReplyPreview else replyPreview,
                     onInputChange = { input = it },
                     onAttach = { attachLauncher.launch(arrayOf("*/*")) },
