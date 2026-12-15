@@ -688,6 +688,7 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // terlepas dari preferensi `auto_scroll`; preferensi itu tetap
     // yang mengatur stickiness selama sesi berjalan sesudahnya.
     let stick = state.chat.auto_scroll || state.chat.scroll_to_bottom_pending;
+    let was_pending = state.chat.scroll_to_bottom_pending;
     // Salt per-pembukaan: sesi A yang ter-gulir ke atas tidak boleh
     // mewariskan offset/stuck-nya ke sesi B (atau ke pembukaan ulang
     // sesi yang sama). State egui untuk id yang baru ini segar —
@@ -778,6 +779,15 @@ fn messages(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
         if scroll_out.state.offset.y >= max_offset - 0.5 {
             state.chat.scroll_to_bottom_pending = false;
         }
+    }
+
+    // Frame pembuka dengan salt segar melukis dari offset 0; koreksi
+    // stick_to_bottom di `end()` baru terlihat di frame berikutnya.
+    // Minta frame itu sekarang — bukan menunggu gerak mouse atau timer
+    // 2 detik di `draw` — supaya pembukaan langsung mendarat di bawah.
+    // Sesi lokal yang masih memuat tidak perlu: isinya placeholder.
+    if was_pending && !lokal_masih_muat {
+        ui.ctx().request_repaint();
     }
 
     if let Some(e) = &state.db_error {
