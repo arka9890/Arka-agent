@@ -1897,41 +1897,52 @@ fn komposer_panjang_tombol_kirim_tetap_di_layar() {
         h.screen
     );
 
-    // Round 1 I-1: SELURUH kartu aksi harus muat, bukan hanya Kirim —
-    // label baris centang (paling bawah kartu) juga di dalam clip panel
-    // dan di dalam layar. Dengan cadangan aksi lama (104·s, aktual
-    // 116·s+8) kartu bawah meluap jauh melewati clip panel di
-    // skenario cap 0,7×400px ini walau Kirim masih terlihat.
+    // SELURUH strip aksi terpaku harus muat, bukan hanya Kirim —
+    // label centang juga di dalam clip panel dan di dalam layar.
+    // Strip ini SATU baris ramping tanpa kartu pembungkus (centang +
+    // nama provider di kiri, Kirim rata kanan), dan cadangannya
+    // dihitung persis dari tingginya (spacing + SP_XS + baris 36·s);
+    // cadangan yang terlalu kecil membuat dasar strip meluap
+    // melewati clip panel di skenario cap 0,7×400px ini walau Kirim
+    // masih terlihat.
     let (centang, clip_centang) = teks_dan_clip(&shapes, "Ikuti bawah");
     assert!(
         centang.min.x >= clip_centang.min.x - 1.0
             && centang.max.x <= clip_centang.max.x + 1.0
             && centang.min.y >= clip_centang.min.y - 1.0
             && centang.max.y <= clip_centang.max.y + 1.0,
-        "baris centang kartu aksi terpotong clip panel: rect={centang:?} clip={clip_centang:?}"
+        "baris centang strip aksi terpotong clip panel: rect={centang:?} clip={clip_centang:?}"
     );
     assert!(
         centang.max.y <= h.screen.max.y
             && centang.max.x <= h.screen.max.x
             && clip_centang.max.y <= h.screen.max.y + 1.0,
-        "baris centang kartu aksi keluar layar: rect={centang:?} clip={clip_centang:?} layar={:?}",
+        "baris centang strip aksi keluar layar: rect={centang:?} clip={clip_centang:?} layar={:?}",
         h.screen
     );
+    // Prasyarat tata letak baru: centang dan Kirim SEBARIS dalam strip
+    // yang sama — pita vertikalnya tumpang tindih dan centang di kiri
+    // Kirim. (Di tata letak lama label centang berada di baris bawah
+    // kartu, di bawah Kirim; prasyarat itu diganti, bukan dilemahkan:
+    // tumpang tindih + urutan kiri−kanan membuktikan satu baris.)
     assert!(
-        centang.max.y > kirim.max.y,
-        "prasyarat uji: label centang harus di bawah Kirim (centang={centang:?} kirim={kirim:?})"
+        centang.min.y < kirim.max.y && kirim.min.y < centang.max.y,
+        "prasyarat uji: centang dan Kirim harus sebaris (pita vertikal tumpang tindih): centang={centang:?} kirim={kirim:?}"
     );
-    // Round 1 I-1 lanjutan: bentuk PALING BAWAH di clip panel yang sama
-    // dengan Kirim (rect kartu aksi terpaku) juga harus di dalam layar —
-    // label centang saja tidak cukup karena ia duduk di dalam margin
-    // bawah kartu dan tetap di dalam clip walau dasar kartu meluap
-    // (kasus cadangan 104·s lama: dasar kartu ~20px di bawah clip panel,
-    // labelnya masih terlihat). Filter clip yang sama dengan Kirim
-    // membuang bentuk isi ScrollArea tengah yang memang sengaja
-    // tergambar melewati viewport gulirnya.
-    // Hanya fill opak yang dihitung: rect bayangan kartu (alpha < 255,
-    // ter-offset +5 dari kartu) sengaja melewati dasar kartu beberapa px
-    // dan bukan bagian tata letak yang harus dimuat panel.
+    assert!(
+        centang.max.x < kirim.min.x,
+        "prasyarat uji: centang harus di kiri Kirim dalam strip: centang={centang:?} kirim={kirim:?}"
+    );
+    // Bentuk PALING BAWAH di clip panel yang sama dengan Kirim (rect
+    // strip terpaku) juga harus di dalam layar — label centang saja
+    // tidak cukup karena dasar strip bisa meluap melewati clip panel
+    // walau labelnya masih terlihat bila cadangannya terlalu kecil.
+    // Filter clip yang sama dengan Kirim membuang bentuk isi
+    // ScrollArea tengah yang memang sengaja tergambar melewati
+    // viewport gulirnya.
+    // Hanya fill opak yang dihitung: rect bayangan (alpha < 255,
+    // ter-offset dari bentuknya) sengaja melewati dasar bentuknya
+    // beberapa px dan bukan bagian tata letak yang harus dimuat panel.
     fn bawah_terdalam(s: &Shape, m: &mut f32) {
         match s {
             Shape::Vec(v) => {
@@ -1952,7 +1963,7 @@ fn komposer_panjang_tombol_kirim_tetap_di_layar() {
     }
     assert!(
         bawah <= h.screen.max.y + 1.0,
-        "bentuk terbawah (dasar kartu aksi) meluap keluar layar: bawah={bawah} layar={:?}",
+        "bentuk terbawah (dasar strip aksi) meluap keluar layar: bawah={bawah} layar={:?}",
         h.screen
     );
 
@@ -1970,6 +1981,59 @@ fn komposer_panjang_tombol_kirim_tetap_di_layar() {
     assert!(
         teks_tergambar(&shapes, "/a"),
         "isi kotak teks harus tampak sesudah tengah komposer digulir"
+    );
+    // Tombol lampir "+" sebaris dengan kotak teks di wilayah gulir
+    // yang sama, jadi ia ikut terlihat begitu baris itu tergulir masuk.
+    assert!(
+        teks_tergambar(&shapes, "+"),
+        "tombol lampir harus tampak sesudah tengah komposer digulir (sebaris kotak teks)"
+    );
+}
+
+/// COMPOSER-VISUAL: tata letak minimal terbaca sebagai satu unit —
+/// tombol lampir "+" sebaris di kiri kotak teks (pita vertikalnya
+/// tumpang tindih dengan hint kotak teks), dan strip terpaku di
+/// bawahnya SATU baris ramping (centang sebaris dengan Kirim, di
+/// kirinya), bukan kartu terpisah dengan Kirim dan centang di dua
+/// baris berlawanan.
+#[test]
+fn komposer_minimal_lampir_sebaris_kotak_teks() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().tab = Tab::Chat;
+    h.state_mut().active_session = Some("uji".into());
+
+    let mut shapes = h.frame();
+    for _ in 0..3 {
+        shapes = h.frame();
+    }
+
+    let lampir = find_text(&shapes, "+");
+    let hint = find_text(
+        &shapes,
+        "Tulis pesan… (Enter kirim, Shift+Enter baris baru)",
+    );
+    assert!(
+        lampir.min.y < hint.max.y && hint.min.y < lampir.max.y,
+        "tombol lampir harus sebaris dengan kotak teks (pita vertikal tumpang tindih): lampir={lampir:?} hint={hint:?}"
+    );
+    assert!(
+        lampir.max.x <= hint.min.x + 1.0,
+        "tombol lampir harus di kiri kotak teks: lampir={lampir:?} hint={hint:?}"
+    );
+
+    let kirim = find_text(&shapes, "Kirim");
+    let centang = find_text(&shapes, "Ikuti bawah");
+    assert!(
+        centang.min.y < kirim.max.y && kirim.min.y < centang.max.y,
+        "centang dan Kirim harus sebaris dalam strip yang sama: centang={centang:?} kirim={kirim:?}"
+    );
+    assert!(
+        centang.max.x < kirim.min.x,
+        "centang harus di kiri Kirim dalam strip: centang={centang:?} kirim={kirim:?}"
+    );
+    assert!(
+        kirim.center().y > hint.center().y,
+        "strip terpaku harus di bawah baris kotak teks: kirim={kirim:?} hint={hint:?}"
     );
 }
 

@@ -52,13 +52,21 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // `min_height` menutup kelemahan panel dua-pass HANYA untuk frame
     // pertama (egui belum tahu tinggi isi) — perkiraan ini bukan jaminan
     // anti-klip. Jaminan Kirim/Stop tetap tergambar adalah ScrollArea
-    // tengah di `input_bar`: isi yang bertumbuh bergulir di sana, baris
-    // aksi selalu terpaku di dalam panel. Basis 176 (dulu 120) menutup
-    // isi minimum tata letak baru (kotak teks 40·s di wilayah gulir +
-    // kartu aksi 116·s+8 + SP_SM 8 ≈ 156·s+16 < cadangan 184·s di semua
-    // FontScale 0,85–1,15) supaya panel langsung stabil di tinggi ini
-    // sejak frame pertama dan daftar pesan tidak bergeser sesudahnya.
-    let reserve = (176.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
+    // tengah di `input_bar`: isi yang bertumbuh bergulir di sana, strip
+    // aksi selalu terpaku di dalam panel. Basis 100 menutup isi minimum
+    // tata letak sekarang, ditelusur per konstanta (s = skala teks;
+    // SP_SM = 8 tak berskala dipakai apa adanya oleh `add_space`,
+    // theme.rs:21; item_spacing vertikal = SP_SM·s = 8·s, theme.rs:381):
+    // SP_SM atas 8 + baris kotak teks 40·s di wilayah gulir (tombol
+    // lampir 36·s di baris yang sama, jadi baris = max(40·s, 36·s))
+    // + strip terpaku (spacing sesudah ScrollArea 8·s + SP_XS 4 +
+    // baris 36·s = 44·s+4, lihat `input_bar`) ≈ 84·s+12. Cadangan
+    // minimum = (basis 100 + basis `composer_extra_height` 8)·s =
+    // 108·s, lebih besar dari isi minimum itu di semua FontScale
+    // 0,85–1,15 (selisih 24·s−12 ≥ 8,4 pada s=0,85) supaya panel
+    // langsung stabil di tinggi ini sejak frame pertama dan daftar
+    // pesan tidak bergeser sesudahnya.
+    let reserve = (100.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
     egui::TopBottomPanel::bottom("chat-composer")
         .frame(egui::Frame::new())
         .min_height(reserve)
@@ -950,44 +958,49 @@ fn activity_panel(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
 }
 
 fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
-    // Struktur komposer: bagian tengah yang bisa BERTUMBUH (strip reply,
-    // saran skill, panel aktivitas, lampiran, lalu kotak teks) bergulir di
-    // dalam ScrollArea sendiri, sedangkan baris aksi (lampirkan + Kirim/
-    // Stop + centang auto-scroll) selalu terpaku di bawahnya di dalam
-    // panel. Jadi sebesar apa pun gabungan isi tengah, tombol Kirim tidak
-    // pernah terpotong keluar panel — ScrollArea yang mengalah, bukan
-    // estimasi `composer_extra_height`.
+    // Struktur komposer: satu unit visual. Bagian tengah yang bisa
+    // BERTUMBUH (strip reply, saran skill, panel aktivitas, lampiran,
+    // lalu baris kotak teks dengan tombol lampir "+" di kiri kotak
+    // teks) bergulir di dalam ScrollArea sendiri, sedangkan strip aksi
+    // ramping (centang auto-scroll + nama provider + Kirim/Stop dalam
+    // SATU baris) selalu terpaku di bawahnya di dalam panel, tanpa
+    // kartu pembungkus. Jadi sebesar apa pun gabungan isi tengah,
+    // tombol Kirim tidak pernah terpotong keluar panel — ScrollArea
+    // yang mengalah, bukan estimasi `composer_extra_height`.
+    // Konsekuensinya tombol lampir ikut tergulir bersama baris kotak
+    // teks di wilayah tengah: pada plafon panel ia bisa berada di
+    // luar viewport gulir dan harus digulir terlihat, sedangkan
+    // Kirim/Stop dan centang tidak pernah.
     //
     // Tinggi maksimum scroll = tinggi panel yang tersedia saat layout
-    // dikurangi cadangan baris aksi, difloor 48·s (kotak teks 40·s +
-    // margin). Floor hanya mengikat bila avail < cadangan+48·s; di bawah
-    // itu viewport gulir tetap 48·s dan kelebihan ruang ditanggung baris
-    // centang di bawah Kirim (Kirim berakhir 60·s+4 di bawah ScrollArea:
-    // spacing 8·s + SP_XS 4 + margin atas kartu 16·s + baris tombol 36·s;
-    // ruang di bawah baris tombol di dalam kartu hanya ~56·s+4: gap
-    // 8·s+4 + centang 32·s + margin bawah 16·s), bukan tombolnya —
-    // panel degeneratif <~200px memang tidak muat semuanya. `TextEdit` multiline
-    // di egui 0.32 memang mengalokasikan tinggi seluruh isinya
-    // (`desired_inner_size.y = galley.size().y.max(desired_height)` di
-    // builder.rs), tetapi di dalam ScrollArea alokasi itu adalah isi
+    // dikurangi cadangan strip terpaku, difloor 48·s. Floor itu tetap
+    // diturunkan dari baris kotak teks: baris itu memuat lampir 36·s
+    // dan kotak teks 40·s berdampingan, jadi tingginya tetap
+    // max(40·s, 36·s) = 40·s, plus margin 8·s = 48·s. Floor hanya
+    // mengikat bila avail < cadangan+48·s; di bawah itu viewport
+    // gulir tetap 48·s dan strip di bawahnya (44·s+4) dapat meluap
+    // melewati clip panel — panel degeneratif yang plafonnya lebih
+    // pendek dari 8 + 48·s + (44·s+4) memang tidak muat semuanya,
+    // bukan tombolnya yang dikorbankan di tata letak normal.
+    // `TextEdit` multiline di egui 0.32 memang mengalokasikan tinggi
+    // seluruh isinya (`desired_inner_size.y = galley.size().y.max(desired_height)`
+    // di builder.rs), tetapi di dalam ScrollArea alokasi itu adalah isi
     // guliran: ScrollArea sendiri tidak pernah melebihi `max_height`,
     // sisanya tergulir.
     let scale = theme::scale_of(ui.ctx());
-    // Cadangan baris aksi terpaku di bawah ScrollArea, ditelusur dari
-    // tata letaknya (s = scale; SP_XS = 4 tak berskala; item_spacing
-    // vertikal = SP_SM·s = 8·s, theme.rs:381): spacing 8·s (sesudah
-    // ScrollArea) + add_space 4 + margin atas kartu 16·s (widgets.rs:43)
-    // + baris tombol 36·s + spacing 8·s + add_space 4 + baris centang
-    // 32·s (interact_size.y, theme.rs:383) + margin bawah kartu 16·s
-    // = 116·s + 8 persis — hanya DUA spacing.
-    // Cadangan 136·s + 8 = aktual itu + slack ~20·s yang disengaja
-    // (jangan "diperbaiki" turun ke aktual): menutup varians
-    // pembulatan/skala font. Terbukti di harness: cadangan lama 104·s
-    // meluapkan dasar kartu ~22px melewati layar pada skenario cap
-    // 400px walau Kirim masih terlihat. Angka inilah yang menjaga
-    // SELURUH kartu aksi (termasuk baris centang di bawah Kirim) tetap
-    // di dalam panel.
-    let action_reserve = 136.0 * scale + 8.0;
+    // Cadangan strip terpaku di bawah ScrollArea, ditelusur dari
+    // tata letaknya (s = scale; SP_XS = 4 tak berskala, theme.rs:20;
+    // item_spacing vertikal = SP_SM·s = 8·s, theme.rs:381): spacing
+    // 8·s (sesudah ScrollArea) + add_space SP_XS 4 + tinggi baris
+    // strip 36·s = 44·s + 4 persis — hanya SATU spacing. Baris strip
+    // adalah SATU baris horizontal: tingginya max(tombol Kirim/Stop
+    // 36·s, widgets.rs:143; centang interact_size.y 32·s,
+    // theme.rs:383; label nama provider teks 11·s) = 36·s, jadi
+    // centang dan Kirim sebaris dan sama-sama terpaku di luar
+    // ScrollArea. Tanpa margin kartu, sinilah seluruh cadangan itu:
+    // tidak ada kontributor lain di bawah ScrollArea. Angka inilah
+    // yang menjaga SELURUH strip tetap di dalam panel.
+    let action_reserve = 44.0 * scale + 4.0;
     let scroll_max = (ui.available_height() - action_reserve).max(48.0 * scale);
     let busy = running(state);
     let mut enter_send = false;
@@ -1086,22 +1099,49 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
         ui.add_space(theme::SP_XS);
     }
 
-    // Kotak teks: bagian terakhir wilayah gulir (urut visual lama).
-    // Lebar penuh sekarang, karena tombol lampir/Kirim pindah ke baris
-    // aksi terpaku di bawah.
+    // Baris kotak teks: bagian terakhir wilayah gulir. Tombol lampir
+    // "+" duduk di baris yang sama, di kiri kotak teks (tata letak
+    // messenger klasik), jadi teks dan lampir terbaca sebagai satu
+    // unit. Kirim/Stop TIDAK di baris ini — ia terpaku di strip bawah.
     let hint = state.tr(
         "Tulis pesan… (Enter kirim, Shift+Enter baris baru)",
         "Type a message… (Enter sends, Shift+Enter adds a line)",
         "メッセージを入力… (Enter で送信、Shift+Enter で改行)",
     );
-    let text_w = ui.available_width().max(120.0);
-    let resp = ui.add_sized(
-        [text_w, 40.0 * scale],
-        egui::TextEdit::multiline(&mut state.draft)
-            .hint_text(hint)
-            .desired_rows(1)
-            .desired_width(text_w),
-    );
+    let resp = ui
+        .horizontal(|ui| {
+            let attach_w = 40.0 * scale;
+            // Lebar kotak teks = lebar baris − lampir − spacing antar
+            // widget (item_spacing.x = SP_SM·s = 8·s, theme.rs:381).
+            // Dihitung dari lebar baris penuh SEBELUM lampir digambar,
+            // supaya sisa lebar yang sudah dikurangi egui sesudah
+            // lampir tidak terpotong dua kali.
+            let text_w =
+                (ui.available_width() - attach_w - theme::SP_SM * scale).max(120.0);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("+").size(fs(ui, 15.0)))
+                        .fill(colors.surface)
+                        .min_size(egui::Vec2::new(attach_w, 36.0 * scale)),
+                )
+                .on_hover_text(state.tr(
+                    "Lampirkan berkas untuk dikirim ke model",
+                    "Attach a file to send to the model",
+                    "モデルに送るファイルを添付",
+                ))
+                .clicked()
+            {
+                *action = Action::AttachViaDialog;
+            }
+            ui.add_sized(
+                [text_w, 40.0 * scale],
+                egui::TextEdit::multiline(&mut state.draft)
+                    .hint_text(hint)
+                    .desired_rows(1)
+                    .desired_width(text_w),
+            )
+        })
+        .inner;
     if state.chat.focus_input {
         resp.request_focus();
         state.chat.focus_input = false;
@@ -1123,67 +1163,43 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
         *action = Action::Send;
     }
 
-    // Baris aksi TERPAKU di luar ScrollArea: selalu tergambar di dalam
-    // panel karena ScrollArea di atas tidak pernah mengambil ruang
-    // cadangannya.
+    // Strip aksi ramping TERPAKU di luar ScrollArea, tanpa kartu
+    // pembungkus: SATU baris horizontal — centang auto-scroll dan
+    // nama provider di kiri, Kirim/Stop rata kanan. Karena strip ini
+    // di luar ScrollArea, ia selalu tergambar di dalam panel selama
+    // ScrollArea di atas tidak pernah mengambil ruang cadangannya.
     ui.add_space(theme::SP_XS);
-    widgets::clay_card(ui, colors, Some(colors.surface_raised), |ui| {
-        ui.horizontal(|ui| {
-            let attach_w = 40.0 * scale;
-
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("+").size(fs(ui, 15.0)))
-                        .fill(colors.surface)
-                        .min_size(egui::Vec2::new(attach_w, 36.0 * scale)),
-                )
-                .on_hover_text(state.tr(
-                    "Lampirkan berkas untuk dikirim ke model",
-                    "Attach a file to send to the model",
-                    "モデルに送るファイルを添付",
-                ))
-                .clicked()
-            {
-                *action = Action::AttachViaDialog;
+    ui.horizontal(|ui| {
+        let mut auto = state.chat.auto_scroll;
+        if ui
+            .checkbox(
+                &mut auto,
+                RichText::new(state.tr("Ikuti bawah", "Auto-scroll", "自動スクロール"))
+                    .size(fs(ui, 11.5)),
+            )
+            .changed()
+        {
+            *action = Action::ToggleAutoScroll;
+        }
+        if !state.chat.provider_id.is_empty() {
+            let name = state
+                .chat
+                .providers
+                .iter()
+                .find(|p| p.id == state.chat.provider_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            ui.label(RichText::new(name).size(fs(ui, 11.0)).color(colors.muted));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if busy {
+                state.tr("Stop", "Stop", "停止")
+            } else {
+                state.tr("Kirim", "Send", "送信")
+            };
+            if widgets::clay_button(ui, colors, &label, true).clicked() {
+                *action = if busy { Action::Stop } else { Action::Send };
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if busy {
-                    state.tr("Stop", "Stop", "停止")
-                } else {
-                    state.tr("Kirim", "Send", "送信")
-                };
-                if widgets::clay_button(ui, colors, &label, true).clicked() {
-                    *action = if busy { Action::Stop } else { Action::Send };
-                }
-            });
-        });
-
-        ui.add_space(theme::SP_XS);
-        ui.horizontal(|ui| {
-            let mut auto = state.chat.auto_scroll;
-            if ui
-                .checkbox(
-                    &mut auto,
-                    RichText::new(state.tr("Ikuti bawah", "Auto-scroll", "自動スクロール"))
-                        .size(fs(ui, 11.5)),
-                )
-                .changed()
-            {
-                *action = Action::ToggleAutoScroll;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !state.chat.provider_id.is_empty() {
-                    let name = state
-                        .chat
-                        .providers
-                        .iter()
-                        .find(|p| p.id == state.chat.provider_id)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_default();
-                    ui.label(RichText::new(name).size(fs(ui, 11.0)).color(colors.muted));
-                }
-            });
         });
     });
 }
