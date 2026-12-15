@@ -3176,6 +3176,45 @@ object ComposerSend {
 }
 
 /**
+ * Logika saran skill untuk ketikan `/` di composer (Android + OpenCode sama,
+ * seperti desktop). Yang dilihat adalah kata TERAKHIR, bukan seluruh input —
+ * jadi "tolong pakai /pdf" tetap memunculkan saran. Murni supaya bisa diuji
+ * di JVM; keputusan tampil/tidak dan penggantian katanya di pemanggil.
+ */
+object SlashSkills {
+
+    /** Awal kata terakhir: sesudah spasi/tab/newline terakhir, atau 0. */
+    private fun lastTokenStart(input: String): Int =
+        maxOf(input.lastIndexOf(' '), input.lastIndexOf('\t'), input.lastIndexOf('\n')) + 1
+
+    /**
+     * Query skill dari kata terakhir, tanpa `/`. Null bila kata terakhir
+     * bukan kata `/…` (termasuk tepat sesudah spasi, mis. "/pdf " yang baru
+     * dipilih) — saran tidak ditampilkan.
+     */
+    fun query(input: String): String? {
+        val token = input.substring(lastTokenStart(input))
+        return if (token.startsWith("/")) token.drop(1) else null
+    }
+
+    /** Skill yang cocok dengan query (case-insensitive contains); kosong bila bukan kata `/…`. */
+    fun filter(skills: List<String>, input: String): List<String> {
+        val q = query(input)?.lowercase() ?: return emptyList()
+        return skills.filter { it.lowercase().contains(q) }
+    }
+
+    /**
+     * Ganti kata `/…` terakhir dengan "/<skill> " supaya pengguna bisa
+     * langsung mengetik argumen sesudahnya. Kata lain tidak disentuh.
+     */
+    fun apply(input: String, skill: String): String {
+        val start = lastTokenStart(input)
+        if (!input.substring(start).startsWith("/")) return input
+        return input.substring(0, start) + "/$skill "
+    }
+}
+
+/**
  * Keputusan terminal loop poll OpenCode yang murni (AND-T6 / I-9), dicerminkan
  * dari semantik desktop `poll_decision` (crates/arka-desktop ocengine.rs T6b)
  * — bukan kode desktopnya. Presedensi: cancel > deadline > fetch beruntun

@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import com.arka.agent.ChatEngine
 import com.arka.agent.ComposerSend
 import com.arka.agent.MainViewModel
+import com.arka.agent.SlashSkills
 import com.arka.agent.OcListScroll
 import com.arka.agent.ui.LocalLanguage
 import com.arka.agent.ui.tr
@@ -264,6 +265,15 @@ fun ChatScreen(vm: MainViewModel) {
     // Muat daftar skill sekali saat layar tampil untuk command suggestions.
     LaunchedEffect(Unit) {
         vm.loadSkills()
+    }
+
+    // Muat ulang tepat saat pengguna mulai mengetik kata "/…": skill yang
+    // baru dipasang (atau muat pertama yang gagal/kosong) langsung muncul
+    // tanpa harus keluar-masuk tab. Key boolean jadi efek hanya jalan
+    // pada transisi tidak-mengetik-slash -> mengetik-slash.
+    val slashActive = SlashSkills.query(input) != null
+    LaunchedEffect(slashActive) {
+        if (slashActive) vm.loadSkills()
     }
 
     LaunchedEffect(currentId, viaOpenCode) {
@@ -469,7 +479,10 @@ fun ChatScreen(vm: MainViewModel) {
                 }
                 InputBar(
                     input = input,
-                    skills = if (viaOpenCode) emptyList() else skills,
+                    // Saran skill berlaku untuk kedua engine (seperti desktop):
+                    // di mode OpenCode sebelumnya daftar ini dipaksa kosong,
+                    // jadi ketik "/" tidak pernah menampilkan skill terpasang.
+                    skills = skills,
                     attachments = attachments,
                     busy = if (viaOpenCode) ocBusy else busy,
                     replyPreview = if (viaOpenCode) ocReplyPreview else replyPreview,
@@ -1409,10 +1422,11 @@ private fun InputBar(
     onStop: () -> Unit,
     onCancelReply: () -> Unit,
 ) {
-    val showSuggestions = input.startsWith("/") && skills.isNotEmpty()
+    // Kata terakhir yang diawali "/" (bukan harus seluruh input diawali "/"),
+    // sama seperti desktop: "tolong pakai /pdf" juga memunculkan saran.
+    val showSuggestions = SlashSkills.query(input) != null && skills.isNotEmpty()
     val filteredSkills = if (showSuggestions) {
-        val query = input.drop(1).lowercase()
-        skills.filter { it.lowercase().contains(query) }
+        SlashSkills.filter(skills, input)
     } else {
         emptyList()
     }
@@ -1472,7 +1486,7 @@ private fun InputBar(
             SkillSuggestions(
                 suggestions = filteredSkills,
                 query = input.drop(1),
-                onSelect = { skill -> onInputChange("/$skill ") },
+                onSelect = { skill -> onInputChange(SlashSkills.apply(input, skill)) },
                 modifier = Modifier.padding(bottom = Space.xs),
             )
         }
