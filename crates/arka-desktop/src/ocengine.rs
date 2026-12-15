@@ -26,7 +26,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// ProviderId semu untuk engine OpenCode lokal. Sama dengan Android: bukan
@@ -85,6 +85,98 @@ fn child_slot() -> &'static Mutex<Option<sys::Proc>> {
 
 fn start_lock() -> &'static Mutex<()> {
     START_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Kunci mutex dengan pemulihan poison (pola yang sama seperti
+/// `gui::engine::lock_recover`): state bookkeeping yang terkontaminasi
+/// panic di thread lain tetap bisa dipakai/dibersihkan, bukan dilewati
+/// diam-diam (`if let Ok`) yang membuat registry/kunci nyangkut selamanya.
+fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ── Registry turn lokal yang sedang berjalan ────────────────────────────────
+//
+// Satu server OpenCode dipakai bersama semua sesi lokal, tetapi server itu
+// hanya bisa berada di satu workspace. Tanpa registry ini, `start_inner`
+// yang memicu restart karena workspace berbeda (kirim chat di sesi B,
+/// load riwayat B, ambil model, mulai OAuth) akan mematikan server di
+// bawah turn sesi A yang sedang berjalan — turn A error atau selesai
+// diam-diam di tengah jalan (audit C-I1/I-1).
+//
+// Aturannya hanya berlaku di cabang restart beda-workspace di dalam
+// `start_inner` (lihat [`restart_blocked_by`]):
+// - start di workspace yang sama dengan server yang sehat: tidak pernah
+//   ditolak — turn paralel di workspace sama tetap boleh berjalan.
+// - tidak ada server yang sehat (start pertama / sesudah stop eksplisit):
+//   tidak pernah ditolak oleh aturan ini.
+// - restart beda workspace: ditolak selama ada turn sesi LAIN yang
+//   terdaftar. Turn pemanggil sendiri tidak menghalangi (registrasi
+//   dilakukan `run_chat` sebelum meminta start, supaya jendela
+//   "server sudah berganti workspace tapi turn pemiliknya belum
+//   terdaftar" tidak ada).
+//
+// Urutan kunci: `START_LOCK` lebih dulu, registry sesudahnya. Pembuatan
+// penjaga hanya memegang registry sebentar lalu melepasnya sebelum
+// pemanggil menyentuh `START_LOCK`, jadi tidak ada inversi urutan.
+
+static IN_FLIGHT: OnceLock<Arc<Mutex<HashSet<String>>>> = OnceLock::new();
+
+fn in_flight_registry() -> Arc<Mutex<HashSet<String>>> {
+    IN_FLIGHT
+        .get_or_init(|| Arc::new(Mutex::new(HashSet::new())))
+        .clone()
+}
+
+/// Penjaga registrasi satu turn lokal (`arka_session`).
+///
+/// Dibuat `run_chat` sebagai item pertama di badannya dan dibiarkan jatuh
+/// di akhir scope: jalur normal, early-return (`?`), maupun unwind panic
+/// semuanya mencabut registrasi lewat `Drop` — tidak ada jalur keluar
+/// `run_chat` yang meninggalkan sesi terdaftar selamanya. `Drop` tidak
+/// boleh panic (panic saat unwind = abort): pengunciannya memakai
+/// [`lock_recover`].
+struct InFlightGuard {
+    registry: Arc<Mutex<HashSet<String>>>,
+    session: String,
+}
+
+impl InFlightGuard {
+    fn register(registry: Arc<Mutex<HashSet<String>>>, session: impl Into<String>) -> Self {
+        let session = session.into();
+        lock_recover(&registry).insert(session.clone());
+        Self { registry, session }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        lock_recover(&self.registry).remove(&self.session);
+    }
+}
+
+/// Snapshot registry turn yang sedang berjalan.
+fn in_flight_snapshot() -> HashSet<String> {
+    lock_recover(&in_flight_registry()).clone()
+}
+
+/// Predikat murni (tanpa lock/IO): apakah restart beda workspace harus
+/// ditolak karena ada turn terdaftar selain milik pemanggil?
+///
+/// `caller` adalah identitas sesi Arka pemanggil start (`run_chat`
+/// meneruskan sesinya sendiri); `None` untuk pemanggil tanpa sesi turn
+/// (load/model/OAuth/start manual) — turn apa pun yang sedang berjalan
+/// menghalangi restart-nya.
+fn restart_blocked_by(in_flight: &HashSet<String>, caller: Option<&str>) -> bool {
+    in_flight.iter().any(|id| caller != Some(id.as_str()))
+}
+
+/// Pesan penolakan restart beda workspace (bahasa pengguna; diteruskan
+/// apa adanya oleh jalur error tiap pemanggil).
+fn restart_refusal_error() -> String {
+    "Sesi lokal lain sedang berjalan di workspace berbeda. Server tidak \
+     di-restart agar turn itu tidak terputus; coba lagi setelah sesi itu selesai."
+        .to_string()
 }
 
 // ── Path ────────────────────────────────────────────────────────────────────
@@ -972,13 +1064,27 @@ pub fn start() -> Result<String, String> {
 
 /// Nyalakan di workspace sesi Arka tertentu ("" = workspace global). Kalau
 /// server yang sehat sedang berjalan di workspace lain, ia di-restart dengan
-/// cwd baru supaya folder yang dilihat OpenCode sama dengan sesi aktif.
+/// cwd baru supaya folder yang dilihat OpenCode sama dengan sesi aktif —
+/// kecuali restart itu ditolak oleh [`restart_blocked_by`] karena sesi
+/// lokal lain sedang menjalankan turn di workspace berbeda (C-I1).
+///
+/// Pemanggil luar (load/model/OAuth/start manual) tidak punya identitas
+/// turn, jadi panggilannya berjalan dengan `caller = None`: turn yang
+/// sedang berjalan dari sesi mana pun menghalangi restart-nya.
 pub fn start_for_workspace(workspace: &str) -> Result<String, String> {
-    let _guard = start_lock().lock().unwrap_or_else(|e| e.into_inner());
-    start_inner(workspace.trim())
+    start_for_workspace_as(None, workspace)
 }
 
-fn start_inner(desired_ws: &str) -> Result<String, String> {
+/// Seperti [`start_for_workspace`], tetapi dengan identitas sesi Arka
+/// pemanggilnya (`Some`). Hanya `run_chat` yang memakai ini: turn-nya
+/// sendiri sudah terdaftar di registry sebelum meminta start, dan
+/// registrasinya tidak boleh menghalangi start-nya sendiri.
+fn start_for_workspace_as(caller: Option<&str>, workspace: &str) -> Result<String, String> {
+    let _guard = lock_recover(start_lock());
+    start_inner(workspace.trim(), caller)
+}
+
+fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String> {
     // Server dari sesi app sebelumnya bisa masih hidup (mis. app ditutup
     // tanpa mematikan server yatim). Kalau teridentifikasi sebagai server
     // OpenCode kita (auth kita diterima + payload /api/info valid) DAN
@@ -990,7 +1096,19 @@ fn start_inner(desired_ws: &str) -> Result<String, String> {
         if desired_ws == launched_workspace() {
             return Ok(format!("Server sudah berjalan di port {}", current_port()));
         }
-        stop()?;
+        // Cabang satu-satunya yang merestart server yang sehat: di sinilah
+        // turn lokal sesi lain bisa terputus (C-I1). Tolak bila ada turn
+        // terdaftar selain milik pemanggil. Cabang workspace-sama di atas
+        // tidak pernah sampai sini, dan start pertama/tanpa server sehat
+        // tidak masuk cabang ini sama sekali — keduanya tidak pernah
+        // ditolak oleh aturan ini.
+        if restart_blocked_by(&in_flight_snapshot(), caller) {
+            return Err(restart_refusal_error());
+        }
+        // Sudah memegang START_LOCK (dari start_for_workspace_as): panggil
+        // stop_inner langsung. stop() publik akan mengambil kunci yang
+        // sama dan deadlock (Mutex std tidak reentrant).
+        stop_inner()?;
     }
     if !is_installed() {
         return Err("Engine belum terpasang. Pasang dulu lewat Setelan → OpenCode (engine).".to_string());
@@ -1136,9 +1254,9 @@ fn kill_port_owner(port: u16) -> Result<(), String> {
         ));
     }
     // Kegagalan kini dilaporkan sebagai Err (dulu selalu Ok apa pun
-    // hasil PowerShell). Pemanggilnya (stop(), dan start_inner lewat
-    // stop()) sudah menangani Err — ini tidak mengubah kontraknya,
-    // hanya berhenti berbohong soal keberhasilan.
+    // hasil PowerShell). Pemanggilnya (stop_inner(), dipanggil publik
+    // lewat stop() maupun start_inner) sudah menangani Err — ini tidak
+    // mengubah kontraknya, hanya berhenti berbohong soal keberhasilan.
     let status = match wait_bounded(&mut proc, CHILD_WAIT_TIMEOUT)? {
         Some(s) => s,
         None => {
@@ -1165,7 +1283,40 @@ fn kill_port_owner(_port: u16) -> Result<(), String> {
 }
 
 /// Matikan server.
+///
+/// Mengambil `START_LOCK` lebih dulu supaya atomik terhadap
+/// `start_inner` (C-I2): Stop yang ditekan selama startup selesai
+/// seluruhnya sebelum start (start lalu berjalan sebagai aksi eksplisit
+/// berikutnya), atau sesudah start (mematikan server yang baru saja
+/// menyala). Tidak ada lagi keadaan "Stop ditekan, server tetap menyala
+/// di port cadangan" dari loop kandidat yang menganggap child-nya
+/// dibunuh stop() sebagai kegagalan bind lalu mencoba port berikutnya.
+///
+/// Semantiknya memang membuat `stop()` selama startup yang panjang ikut
+/// menunggu sampai start selesai — berbatas, karena semua tunggu di
+/// `start_inner` sudah berbatas sejak T2 (loop kandidat per port +
+/// tunggu proses berbatas), jadi stop tidak bisa menggantung tanpa
+/// batas, hanya tertunda. Itu trade-off yang diterima dibanding flag
+/// generasi: flag harus dipolling loop kandidat di tengah spawn/klaim
+/// port (keadaan setengah jadi: port sudah diklaim, workspace sudah
+/// ditulis) dan tetap butuh kunci untuk menutup celah adopsi; kunci
+/// memberi invarian serial sederhana dengan satu titik benar untuk
+/// diperiksa. Pemanggil stop() adalah thread latar (tombol Setelan,
+/// update, restart OAuth), bukan thread UI, jadi tertundanya tidak
+/// membekukan antarmuka.
+///
+/// Pemanggil internal yang sudah memegang `START_LOCK` (cabang adopsi di
+/// `start_inner`) tidak boleh memanggil fungsi ini — ia memanggil
+/// [`stop_inner`] langsung. Mutex std tidak reentrant; mengambil kunci
+/// yang sama dua kali dari thread yang sama adalah deadlock.
 pub fn stop() -> Result<String, String> {
+    let _guard = lock_recover(start_lock());
+    stop_inner()
+}
+
+/// Badan [`stop`] tanpa pengambilan kunci: pemanggilnya wajib sudah
+/// memegang `START_LOCK` (publik `stop()`, atau `start_inner`).
+fn stop_inner() -> Result<String, String> {
     if running() {
         stop_child_silent();
         return Ok("Server dimatikan".to_string());
@@ -1833,7 +1984,19 @@ pub fn run_chat(
     cancelled: &AtomicBool,
     emit: &mut dyn FnMut(ChatEvent),
 ) -> Result<(), String> {
-    start_for_workspace(&job.workspace)?;
+    // Daftarkan turn ini SEBELUM meminta start (C-I1), dan biarkan
+    // penjaga jatuh di akhir scope: registrasi tercabut pada return
+    // normal, early-return `?`, maupun unwind panic — tidak ada jalur
+    // keluar yang meninggalkan sesi terdaftar selamanya. Mendaftarkan
+    // sebelum start menutup race launch→register: bila dua turn dari
+    // workspace berbeda berlomba menyalakan server, yang kalah lock
+    // melihat turn pemenang sudah terdaftar saat gilirannya tiba di
+    // cabang restart, dan restart-nya ditolak alih-alih mematikan
+    // server pemenang. Identitas sendiri diteruskan sebagai caller
+    // supaya start kita tidak terhalangi pendaftaran sendiri.
+    let _in_flight =
+        InFlightGuard::register(in_flight_registry(), job.arka_session.clone());
+    start_for_workspace_as(Some(job.arka_session.as_str()), &job.workspace)?;
     let oc_sid = get_or_create_mapped_session(&job.arka_session)?;
     if let Some(entry) = job.model_entry.as_deref() {
         let _ = apply_model(&oc_sid, entry);
@@ -2505,5 +2668,93 @@ mod tests {
         assert!(!is_opencode_info_payload("{}"));
         assert!(!is_opencode_info_payload("[]"));
         assert!(!is_opencode_info_payload("null"));
+    }
+
+    #[test]
+    fn tabel_predikat_restart() {
+        // Tabel keputusan C-I1: restart beda workspace hanya ditolak bila
+        // ada turn terdaftar selain milik pemanggil.
+        let set = |ids: &[&str]| -> HashSet<String> {
+            ids.iter().map(|i| i.to_string()).collect()
+        };
+        // Registry kosong: tidak pernah ditolak, pemanggil mana pun.
+        assert!(!restart_blocked_by(&set(&[]), None));
+        assert!(!restart_blocked_by(&set(&[]), Some("sesi-a")));
+        // Hanya diri sendiri terdaftar: tidak ditolak.
+        assert!(!restart_blocked_by(&set(&["sesi-a"]), Some("sesi-a")));
+        // Hanya sesi lain: ditolak.
+        assert!(restart_blocked_by(&set(&["sesi-a"]), Some("sesi-b")));
+        // Diri sendiri + sesi lain: ditolak (sesi lain yang menentukan).
+        assert!(restart_blocked_by(&set(&["sesi-a", "sesi-b"]), Some("sesi-a")));
+        assert!(restart_blocked_by(&set(&["sesi-a", "sesi-b"]), Some("sesi-b")));
+        // Caller None (load/model/OAuth/start manual): turn apa pun
+        // menghalangi.
+        assert!(restart_blocked_by(&set(&["sesi-a"]), None));
+        assert!(restart_blocked_by(&set(&["sesi-a", "sesi-b"]), None));
+    }
+
+    #[test]
+    fn penjaga_registrasi_daftar_dan_cabut() {
+        let reg = Arc::new(Mutex::new(HashSet::new()));
+        let ga = InFlightGuard::register(Arc::clone(&reg), "sesi-a");
+        let gb = InFlightGuard::register(Arc::clone(&reg), "sesi-b");
+        {
+            let g = lock_recover(&reg);
+            assert!(g.contains("sesi-a") && g.contains("sesi-b"));
+            assert_eq!(g.len(), 2);
+        }
+        // Menjatuhkan penjaga satu sesi hanya mencabut sesinya sendiri.
+        drop(ga);
+        {
+            let g = lock_recover(&reg);
+            assert!(!g.contains("sesi-a"));
+            assert!(g.contains("sesi-b"));
+        }
+        drop(gb);
+        assert!(lock_recover(&reg).is_empty());
+    }
+
+    #[test]
+    fn penjaga_tercabut_saat_unwind_panic() {
+        // Meniru pola uji TurnGuard T3: registrasi wajib tercabut saat
+        // thread pemiliknya panic (unwind melewati scope penjaga),
+        // bukan tertinggal selamanya sampai restart ditolak permanen.
+        let reg = Arc::new(Mutex::new(HashSet::new()));
+        let reg_thread = Arc::clone(&reg);
+        let handle = std::thread::spawn(move || {
+            let _guard = InFlightGuard::register(reg_thread, "sesi-panic");
+            assert!(lock_recover(&_guard.registry).contains("sesi-panic"));
+            panic!("simulasi panic di tengah run_chat");
+        });
+        assert!(handle.join().is_err(), "thread uji harus benar-benar panic");
+        assert!(
+            lock_recover(&reg).is_empty(),
+            "registrasi harus tercabut oleh Drop saat unwind"
+        );
+    }
+
+    #[test]
+    fn stop_menunggu_start_lock() {
+        // C-I2: stop() publik terblokir selama START_LOCK dipegang
+        // (startup sedang berjalan) dan selesai setelah kunci dilepas —
+        // serialisasi penuh, bukan interleave. Hasil stop() sendiri
+        // tidak diasersikan: di binary uji DB tidak diinisialisasi,
+        // jadi probe port berakhir Absent ("memang tidak berjalan");
+        // yang diuji adalah penahanannya oleh kunci, bukan isinya.
+        let _hold = lock_recover(start_lock());
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(stop());
+        });
+        match rx.recv_timeout(Duration::from_millis(300)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            other => panic!(
+                "stop() harus terblokir oleh START_LOCK, tapi selesai duluan: {other:?}"
+            ),
+        }
+        drop(_hold);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("stop() harus selesai setelah START_LOCK dilepas");
+        handle.join().expect("thread stop harus selesai");
     }
 }
