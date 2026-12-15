@@ -1900,7 +1900,7 @@ fn komposer_panjang_tombol_kirim_tetap_di_layar() {
     // Round 1 I-1: SELURUH kartu aksi harus muat, bukan hanya Kirim —
     // label baris centang (paling bawah kartu) juga di dalam clip panel
     // dan di dalam layar. Dengan cadangan aksi lama (104·s, aktual
-    // terukur 124·s+8) kartu bawah meluap jauh melewati clip panel di
+    // 116·s+8) kartu bawah meluap jauh melewati clip panel di
     // skenario cap 0,7×400px ini walau Kirim masih terlihat.
     let (centang, clip_centang) = teks_dan_clip(&shapes, "Ikuti bawah");
     assert!(

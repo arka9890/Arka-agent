@@ -338,6 +338,11 @@ pub fn fmt_duration(secs: f64) -> String {
 /// 4 byte); berkas ratusan MB hanya membaca prefix seperlunya, ditambah
 /// TEPAT SATU byte sentinel (`take(budget + 1)`) untuk mengintip apakah
 /// ada byte sesudah budget — tidak pernah lebih dari budget + 1 byte.
+/// Residu yang diterima dari semantik sentinel ini: peek hanya
+/// membuktikan ada byte sesudah budget, bukan bahwa karakter yang
+/// terpotong budget benar-benar lengkap, jadi berkas setepat budget+1
+/// byte yang berakhir di tengah karakter mengembalikan `Some(prefix
+/// terpotong)` — kasus patologis berukuran persis itu diterima apa adanya.
 ///
 /// Prefix yang terpotong budget di tengah karakter (ada byte sesudahnya)
 /// dibulatkan ke batas karakter. Berkas yang benar-benar berakhir di

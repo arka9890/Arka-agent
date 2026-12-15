@@ -55,7 +55,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // tengah di `input_bar`: isi yang bertumbuh bergulir di sana, baris
     // aksi selalu terpaku di dalam panel. Basis 176 (dulu 120) menutup
     // isi minimum tata letak baru (kotak teks 40·s di wilayah gulir +
-    // kartu aksi 124·s+8 + SP_SM 8 ≈ 164·s+16 < cadangan 184·s di semua
+    // kartu aksi 116·s+8 + SP_SM 8 ≈ 156·s+16 < cadangan 184·s di semua
     // FontScale 0,85–1,15) supaya panel langsung stabil di tinggi ini
     // sejak frame pertama dan daftar pesan tidak bergeser sesudahnya.
     let reserve = (176.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
@@ -962,26 +962,29 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
     // dikurangi cadangan baris aksi, difloor 48·s (kotak teks 40·s +
     // margin). Floor hanya mengikat bila avail < cadangan+48·s; di bawah
     // itu viewport gulir tetap 48·s dan kelebihan ruang ditanggung baris
-    // centang di bawah Kirim (Kirim berakhir hanya ~68·s+4 di bawah
-    // ScrollArea), bukan tombolnya — panel degeneratif <~200px memang
-    // tidak muat semuanya. `TextEdit` multiline
+    // centang di bawah Kirim (Kirim berakhir 60·s+4 di bawah ScrollArea:
+    // spacing 8·s + SP_XS 4 + margin atas kartu 16·s + baris tombol 36·s;
+    // ruang di bawah baris tombol di dalam kartu hanya ~56·s+4: gap
+    // 8·s+4 + centang 32·s + margin bawah 16·s), bukan tombolnya —
+    // panel degeneratif <~200px memang tidak muat semuanya. `TextEdit` multiline
     // di egui 0.32 memang mengalokasikan tinggi seluruh isinya
     // (`desired_inner_size.y = galley.size().y.max(desired_height)` di
     // builder.rs), tetapi di dalam ScrollArea alokasi itu adalah isi
     // guliran: ScrollArea sendiri tidak pernah melebihi `max_height`,
     // sisanya tergulir.
     let scale = theme::scale_of(ui.ctx());
-    // Cadangan baris aksi terpaku di bawah ScrollArea, dijumlah dari
-    // komponen tata letak nyatanya (s = scale; SP_XS = 4 tak berskala):
-    // item_spacing 8·s ×3 (dua mengelilingi SP_XS sebelum kartu di panel,
-    // satu antar baris di dalam kartu) + SP_XS 4×2 (sebelum kartu + di
-    // dalam kartu) + margin dalam kartu 16·s×2 + baris tombol 36·s
-    // + baris centang 32·s (spacing.interact_size.y) = 124·s + 8.
-    // Round 1 mengukur ini di harness: cadangan 128·s masih meluapkan
-    // dasar kartu 3px melewati clip panel pada skenario cap 400px
-    // (aktual terukur ≈131px pada s=1, cocok dengan 124·s+8).
-    // Dibulatkan ke 136·s + 8: slack 12·s untuk pembulatan/varians
-    // skala font di semua FontScale 0,85–1,15. Angka inilah yang menjaga
+    // Cadangan baris aksi terpaku di bawah ScrollArea, ditelusur dari
+    // tata letaknya (s = scale; SP_XS = 4 tak berskala; item_spacing
+    // vertikal = SP_SM·s = 8·s, theme.rs:381): spacing 8·s (sesudah
+    // ScrollArea) + add_space 4 + margin atas kartu 16·s (widgets.rs:43)
+    // + baris tombol 36·s + spacing 8·s + add_space 4 + baris centang
+    // 32·s (interact_size.y, theme.rs:383) + margin bawah kartu 16·s
+    // = 116·s + 8 persis — hanya DUA spacing.
+    // Cadangan 136·s + 8 = aktual itu + slack ~20·s yang disengaja
+    // (jangan "diperbaiki" turun ke aktual): menutup varians
+    // pembulatan/skala font. Terbukti di harness: cadangan lama 104·s
+    // meluapkan dasar kartu ~22px melewati layar pada skenario cap
+    // 400px walau Kirim masih terlihat. Angka inilah yang menjaga
     // SELURUH kartu aksi (termasuk baris centang di bawah Kirim) tetap
     // di dalam panel.
     let action_reserve = 136.0 * scale + 8.0;
