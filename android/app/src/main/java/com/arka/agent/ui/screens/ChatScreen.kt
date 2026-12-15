@@ -1099,7 +1099,6 @@ private fun MessageList(
         sessionId, messages.size, messages.lastOrNull()?.id, lastContent.length,
         activity.size, liveIndex, autoScroll, highlightedId,
     ) {
-        if (!autoScroll) return@LaunchedEffect
         if (highlightedId != null) {
             // Fix round 1 / Minor-7a: lompatan kutipan selama landing
             // awal menghormati targetnya — tandai sudah-landing di
@@ -1111,6 +1110,10 @@ private fun MessageList(
         val target = if (liveIndex >= 0) liveIndex else messages.lastIndex
         if (target < 0) return@LaunchedEffect
         val landing = messages.isNotEmpty() && landedFor != sessionId
+        // Landing pembukaan TIDAK digerbang autoScroll (paritas desktop:
+        // membuka sesi selalu mendarat di bawah); preferensi itu hanya
+        // mengatur follow streaming sesudahnya.
+        if (!autoScroll && !landing) return@LaunchedEffect
         // Tunggu layout memuat item target lalu clamp ke total terukur
         // (kelas S-1); lompatan INSTAN untuk landing maupun follow.
         // atBottom dibaca SESUDAH tunggu layout (fix round 1 /
@@ -1121,7 +1124,12 @@ private fun MessageList(
         if (clamped < 0) return@LaunchedEffect
         if (landing) landedFor = sessionId
         if (landing || atBottom) {
-            listState.scrollToItem(clamped)
+            // Int.MAX_VALUE: ujung bawah item target menempel ke ujung
+            // bawah viewport (paritas daftar OpenCode). Tanpa offset
+            // ini scrollToItem hanya menaruh puncak pesan terakhir di
+            // atas viewport — pesan terakhir yang panjang tetap harus
+            // digulir manual sampai ujungnya.
+            listState.scrollToItem(clamped, Int.MAX_VALUE)
         }
     }
 

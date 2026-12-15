@@ -750,6 +750,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // ke sesinya sendiri. Yang kita lakukan hanya "lepas" dari tampilan
         // streaming sesi lama supaya UI sesi baru bersih.
         _currentSessionId.value = id
+        // Kosongkan riwayat di layar SEKARANG (paritas jalur OpenCode):
+        // pesan sesi lama yang masih tampil sesudah pindah sesi membuat
+        // efek landing daftar chat mengonsumsi penanda "sudah mendarat"
+        // untuk id baru pada daftar basi; riwayat baru yang tiba sesudah
+        // muat async lalu tidak lagi dianggap landing dan pengguna
+        // berhenti di atas, harus menggulir sendiri. Muat di bawah
+        // mengisi ulang daftar ini begitu tiba.
+        _messages.value = emptyList()
         // Terminal mengikuti sesi yang dibuka: output sesi lain tidak ikut
         // tampil, dan perintah yang diketik di sini masuk ke buffer sesi ini.
         _terminalOwner.value = id
