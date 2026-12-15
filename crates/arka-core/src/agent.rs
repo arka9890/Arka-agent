@@ -58,12 +58,13 @@ impl ChatRequest {
 
 /// Satu entri registry batal per sesi.
 ///
-/// `tombstone` = tidak ada run hidup yang memiliki entri ini; entri dibuat
-/// `request_cancel` yang datang **sebelum** run sempat mendaftarkan flag-nya,
-/// supaya maksud "berhenti" itu tidak hilang dalam celah antar-thread.
+/// Entri dengan flag `true` yang dibuat `request_cancel` **sebelum** run
+/// sempat mendaftarkan flag-nya adalah tombstone secara konseptual: tidak
+/// ada run hidup yang memilikinya, tapi maksud "berhenti" tidak hilang
+/// dalam celah antar-thread. Semantiknya murni dari nilai flag-nya —
+/// tidak ada penanda terpisah di entri.
 struct CancelEntry {
     flag: Arc<AtomicBool>,
-    tombstone: bool,
 }
 
 static CHAT_CANCELS: OnceLock<Mutex<HashMap<String, CancelEntry>>> = OnceLock::new();
@@ -87,19 +88,19 @@ fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// |-----------------------------------------|-------|
 /// | tidak ada entri                         | entri live baru (`false`), run berjalan |
 /// | entri live, belum dibatalkan            | `None` — run baru ditolak sebelum panggilan provider apa pun |
-/// | tombstone (`true` dari `request_cancel`| diadopsi: `Arc` yang sama, kini live; run melihat `true` dan langsung mengambil jalur batal |
-/// | entri live yang sudah dibatalkan        | diadopsi: `Arc` yang sama; run lama sedang selesai, run baru melihat `true` dan keluar batal dengan segera |
+/// | tombstone (`true` dari `request_cancel`) | diadopsi: `Arc` yang sama; `run_chat` keluar batal **segera** di pemeriksaan pasca-registrasi, sebelum `prepare` (Done kosong, tanpa persist) |
+/// | entri live yang sudah dibatalkan        | diadopsi: `Arc` yang sama; run lama sedang selesai, run baru melihat `true` dan keluar batal dengan segera di pemeriksaan yang sama |
 ///
 /// Kasus adopsi flag run-yang-sedang-selesai aman untuk guard: guard run lama
 /// menghapus entri hanya bila map masih memegang `Arc`-nya sendiri
 /// (`ptr_eq`), jadi ia bisa mencabut entri saat run pengadopsi masih memegang
-/// `Arc` lokalnya — run pengadopsi toh sudah akan keluar batal, dan run
-/// ketiga setelah itu mendaftarkan flag baru yang bersih.
+/// `Arc` lokalnya — run pengadopsi toh sudah keluar batal di pemeriksaan
+/// pasca-registrasi, dan run ketiga setelah itu mendaftarkan flag baru yang
+/// bersih.
 fn try_register_chat_cancel(session_id: &str) -> Option<Arc<AtomicBool>> {
     let mut guard = lock_recover(cancel_map());
-    if let Some(entry) = guard.get_mut(session_id) {
+    if let Some(entry) = guard.get(session_id) {
         if entry.flag.load(Ordering::SeqCst) {
-            entry.tombstone = false;
             return Some(Arc::clone(&entry.flag));
         }
         return None;
@@ -109,7 +110,6 @@ fn try_register_chat_cancel(session_id: &str) -> Option<Arc<AtomicBool>> {
         session_id.to_string(),
         CancelEntry {
             flag: Arc::clone(&flag),
-            tombstone: false,
         },
     );
     Some(flag)
@@ -150,9 +150,10 @@ impl Drop for CancelGuard {
 ///
 /// Bila belum ada run untuk sesi ini, sisipkan **tombstone** (flag `true`
 /// tanpa pemilik run): run yang mulai sesaat kemudian mengadopsinya dan
-/// langsung mengambil jalur batal, alih-alih berjalan sampai selesai walau
-/// pengguna sudah menekan Stop. Tombstone hidup sampai run itu selesai
-/// (guard-nya mencabut) atau [`forget_chat_cancel`] dipanggil.
+/// langsung keluar di pemeriksaan pasca-registrasi `run_chat` — sebelum
+/// `prepare` atau kerja berat apa pun — alih-alih berjalan sampai selesai
+/// walau pengguna sudah menekan Stop. Tombstone hidup sampai run itu
+/// selesai (guard-nya mencabut) atau [`forget_chat_cancel`] dipanggil.
 pub fn request_cancel(session_id: &str) {
     let mut guard = lock_recover(cancel_map());
     if let Some(entry) = guard.get_mut(session_id) {
@@ -162,7 +163,6 @@ pub fn request_cancel(session_id: &str) {
             session_id.to_string(),
             CancelEntry {
                 flag: Arc::new(AtomicBool::new(true)),
-                tombstone: true,
             },
         );
     }
@@ -389,6 +389,17 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         session_id: session_id.clone(),
         flag: cancel.clone(),
     };
+    // Pengadopsi (tombstone dari request_cancel yang mendahului run ini,
+    // flag run sebelumnya yang sedang selesai, atau flag bersama induk yang
+    // sudah batal) keluar **di sini**: sebelum prepare, reply quotes,
+    // memory prepare, shell::active(), mkdir, dan Hub::start_enabled().
+    // Terminalnya persis terminal batal-tanpa-teks di seksi akhir: satu
+    // Done kosong, tanpa persist, tanpa error. Run segar (flag false)
+    // tidak terpengaruh.
+    if cancel.load(Ordering::SeqCst) {
+        ev.done("");
+        return Ok(String::new());
+    }
     let depth = opts.depth;
     let permission_session = opts
         .permission_session
@@ -1451,6 +1462,45 @@ pub fn default_system_prompt() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Double `Events` yang hanya merekam terminal (done/error), untuk
+    /// membuktikan run_chat berhenti sebelum prepare/provider.
+    #[derive(Default)]
+    struct TerminalLog(Mutex<Vec<String>>);
+
+    impl TerminalLog {
+        fn entries(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Events for TerminalLog {
+        fn delta(&self, _: &str) {}
+        fn done(&self, text: &str) {
+            self.0.lock().unwrap().push(format!("done:{text}"));
+        }
+        fn error(&self, message: &str) {
+            self.0.lock().unwrap().push(format!("error:{message}"));
+        }
+        fn tool(&self, _: &str, _: &str) {}
+        fn approval(&self, _: &str, _: &str, _: &str, _: &str) {}
+        fn question(&self, _: &str, _: &str, _: &[String], _: &[serde_json::Value]) {}
+        fn progress(&self, _: i32, _: &str) {}
+        fn output(&self, _: &str) {}
+    }
+
+    fn dummy_request(session_id: &str) -> ChatRequest {
+        ChatRequest {
+            session_id: session_id.to_string(),
+            // Invalid di prepare bila sempat tercapai — terminal yang
+            // teramati karenanya membuktikan run berhenti sebelum prepare.
+            provider_id: "provider-hilang".to_string(),
+            model: "model-x".to_string(),
+            messages_json: "[]".to_string(),
+            workspace: String::new(),
+        }
+    }
 
     #[test]
     fn reply_quote_ditambahkan_dan_menunjuk_pesan_tujuan() {
@@ -1770,6 +1820,76 @@ mod tests {
         assert_eq!(
             text,
             "jawaban parsial\n\n_(Provider error: koneksi putus di tengah)_"
+        );
+    }
+
+    #[test]
+    fn run_chat_duplicate_live_session_refused_before_prepare() {
+        forget_chat_cancel("s-refuse-int");
+        let held = try_register_chat_cancel("s-refuse-int").expect("run pertama hidup");
+        let ev = TerminalLog::default();
+
+        let result = run_chat(
+            dummy_request("s-refuse-int"),
+            &ev,
+            RunOpts::default(),
+        );
+
+        let err = result.expect_err("run kedua untuk sesi yang sama harus ditolak");
+        assert!(
+            err.contains("sudah memiliki chat yang berjalan"),
+            "pesan penolakan harus menyebut chat berjalan: {err}"
+        );
+        assert_eq!(
+            ev.entries(),
+            vec!["error:Sesi ini sudah memiliki chat yang berjalan…".to_string()],
+            "tepat satu ev.error (bukan pesan prepare), tanpa ev.done"
+        );
+        remove_chat_cancel("s-refuse-int", &held);
+    }
+
+    #[test]
+    fn run_chat_tombstone_adopter_exits_before_prepare() {
+        forget_chat_cancel("s-adopt-int");
+        request_cancel("s-adopt-int");
+        let ev = TerminalLog::default();
+
+        // Provider invalid hanya akan Err di prepare; Ok di sini membuktikan
+        // run keluar sebelum prepare.
+        let result = run_chat(dummy_request("s-adopt-int"), &ev, RunOpts::default());
+
+        assert_eq!(result, Ok(String::new()));
+        assert_eq!(
+            ev.entries(),
+            vec!["done:".to_string()],
+            "tepat satu ev.done(\"\") terminal batal kosong, tanpa ev.error"
+        );
+        // Guard run pengadopsi mencabut tombstone saat keluar dini.
+        let fresh =
+            try_register_chat_cancel("s-adopt-int").expect("sesi bersih setelah pengadopsi");
+        assert!(!fresh.load(Ordering::SeqCst));
+        remove_chat_cancel("s-adopt-int", &fresh);
+    }
+
+    #[test]
+    fn run_chat_shared_cancelled_subagent_exits_before_prepare() {
+        forget_chat_cancel("s-adopt-shared:sub-int");
+        let ev = TerminalLog::default();
+        let opts = RunOpts {
+            shared_cancel: Some(Arc::new(AtomicBool::new(true))),
+            depth: 1,
+            persist: false,
+            permission_session: Some("s-adopt-shared".to_string()),
+            deadline: None,
+        };
+
+        let result = run_chat(dummy_request("s-adopt-shared:sub-int"), &ev, opts);
+
+        assert_eq!(result, Ok(String::new()));
+        assert_eq!(
+            ev.entries(),
+            vec!["done:".to_string()],
+            "jalur shared_cancel diperiksa di titik yang sama, sebelum prepare"
         );
     }
 }
