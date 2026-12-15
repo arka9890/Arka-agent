@@ -22,7 +22,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Permintaan satu putaran chat dari UI.
@@ -56,35 +56,82 @@ impl ChatRequest {
     }
 }
 
-static CHAT_CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+/// Satu entri registry batal per sesi.
+///
+/// `tombstone` = tidak ada run hidup yang memiliki entri ini; entri dibuat
+/// `request_cancel` yang datang **sebelum** run sempat mendaftarkan flag-nya,
+/// supaya maksud "berhenti" itu tidak hilang dalam celah antar-thread.
+struct CancelEntry {
+    flag: Arc<AtomicBool>,
+    tombstone: bool,
+}
 
-fn cancel_map() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+static CHAT_CANCELS: OnceLock<Mutex<HashMap<String, CancelEntry>>> = OnceLock::new();
+
+fn cancel_map() -> &'static Mutex<HashMap<String, CancelEntry>> {
     CHAT_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Flag batal khusus sesi ini.
+/// Kunci mutex dengan pemulihan poison: panic di thread lain yang sedang
+/// memegang registry tidak boleh membuat semua operasi batal berikutnya
+/// gagal diam-diam (pola lama `if let Ok` menelan kunci teracuni).
+fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Daftarkan run baru untuk sesi ini secara eksklusif.
 ///
-/// Dulu satu flag global dipakai semua sesi: chat sesi lama ikut terbatal saat
-/// pengguna memulai chat baru. Sekarang tiap sesi punya flag sendiri dan run
-/// lama memegang `Arc`-nya sendiri.
-fn new_chat_cancel(session_id: &str) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = cancel_map().lock() {
-        guard.insert(session_id.to_string(), flag.clone());
+/// Semantik per keadaan entri lama:
+///
+/// | Keadaan lama                            | Hasil |
+/// |-----------------------------------------|-------|
+/// | tidak ada entri                         | entri live baru (`false`), run berjalan |
+/// | entri live, belum dibatalkan            | `None` — run baru ditolak sebelum panggilan provider apa pun |
+/// | tombstone (`true` dari `request_cancel`| diadopsi: `Arc` yang sama, kini live; run melihat `true` dan langsung mengambil jalur batal |
+/// | entri live yang sudah dibatalkan        | diadopsi: `Arc` yang sama; run lama sedang selesai, run baru melihat `true` dan keluar batal dengan segera |
+///
+/// Kasus adopsi flag run-yang-sedang-selesai aman untuk guard: guard run lama
+/// menghapus entri hanya bila map masih memegang `Arc`-nya sendiri
+/// (`ptr_eq`), jadi ia bisa mencabut entri saat run pengadopsi masih memegang
+/// `Arc` lokalnya — run pengadopsi toh sudah akan keluar batal, dan run
+/// ketiga setelah itu mendaftarkan flag baru yang bersih.
+fn try_register_chat_cancel(session_id: &str) -> Option<Arc<AtomicBool>> {
+    let mut guard = lock_recover(cancel_map());
+    if let Some(entry) = guard.get_mut(session_id) {
+        if entry.flag.load(Ordering::SeqCst) {
+            entry.tombstone = false;
+            return Some(Arc::clone(&entry.flag));
+        }
+        return None;
     }
-    flag
+    let flag = Arc::new(AtomicBool::new(false));
+    guard.insert(
+        session_id.to_string(),
+        CancelEntry {
+            flag: Arc::clone(&flag),
+            tombstone: false,
+        },
+    );
+    Some(flag)
 }
 
 fn remove_chat_cancel(session_id: &str, flag: &Arc<AtomicBool>) {
-    if let Ok(mut guard) = cancel_map().lock() {
-        if guard
-            .get(session_id)
-            .map(|f| Arc::ptr_eq(f, flag))
-            .unwrap_or(false)
-        {
-            guard.remove(session_id);
-        }
+    let mut guard = lock_recover(cancel_map());
+    if guard
+        .get(session_id)
+        .map(|e| Arc::ptr_eq(&e.flag, flag))
+        .unwrap_or(false)
+    {
+        guard.remove(session_id);
     }
+}
+
+/// Lupakan entri batal sesi ini tanpa syarat (flag hidup, tombstone, apa pun).
+///
+/// Untuk jalur hapus sesi yang akan datang: entri yang tertinggal dari run
+/// yang sudah mati tidak boleh membatalkan run berikutnya selamanya.
+pub fn forget_chat_cancel(session_id: &str) {
+    lock_recover(cancel_map()).remove(session_id);
 }
 
 /// Bersihkan flag saat run selesai (termasuk lewat `?` lebih awal).
@@ -100,13 +147,24 @@ impl Drop for CancelGuard {
 }
 
 /// Set flag batal untuk sesi yang sedang menjawab.
+///
+/// Bila belum ada run untuk sesi ini, sisipkan **tombstone** (flag `true`
+/// tanpa pemilik run): run yang mulai sesaat kemudian mengadopsinya dan
+/// langsung mengambil jalur batal, alih-alih berjalan sampai selesai walau
+/// pengguna sudah menekan Stop. Tombstone hidup sampai run itu selesai
+/// (guard-nya mencabut) atau [`forget_chat_cancel`] dipanggil.
 pub fn request_cancel(session_id: &str) {
-    let flag = cancel_map()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(session_id).cloned());
-    if let Some(flag) = flag {
-        flag.store(true, Ordering::SeqCst);
+    let mut guard = lock_recover(cancel_map());
+    if let Some(entry) = guard.get_mut(session_id) {
+        entry.flag.store(true, Ordering::SeqCst);
+    } else {
+        guard.insert(
+            session_id.to_string(),
+            CancelEntry {
+                flag: Arc::new(AtomicBool::new(true)),
+                tombstone: true,
+            },
+        );
     }
 }
 
@@ -311,10 +369,22 @@ fn with_session_workspace(system: String, root: &std::path::Path) -> String {
 
 fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, String> {
     let session_id = req.session_id.clone();
-    let cancel = opts
-        .shared_cancel
-        .clone()
-        .unwrap_or_else(|| new_chat_cancel(&session_id));
+    // Satu run hidup per sesi pada live (non-subagent) jalan: run kedua
+    // ditolak sebelum prepare/panggilan provider apa pun, persis terminal
+    // tunggalnya jalur Err prepare di bawah. Sub agent memakai flag induk
+    // bersama dan tidak melewati gerbang ini.
+    let cancel = if let Some(shared) = opts.shared_cancel.clone() {
+        shared
+    } else {
+        match try_register_chat_cancel(&session_id) {
+            Some(flag) => flag,
+            None => {
+                let msg = "Sesi ini sudah memiliki chat yang berjalan…";
+                ev.error(msg);
+                return Err(msg.to_string());
+            }
+        }
+    };
     let _guard = CancelGuard {
         session_id: session_id.clone(),
         flag: cancel.clone(),
@@ -325,17 +395,15 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         .clone()
         .unwrap_or_else(|| session_id.clone());
 
-    let (p, mut msgs) = match prepare(&req, &session_id) {
+    // Provider + model dipasangkan oleh resolver terhadap baris sesi
+    // tersimpan (lihat provider::resolve_provider_model): model sesi lama
+    // tidak lagi terbawa ke provider pengganti.
+    let (p, model, mut msgs) = match prepare(&req, &session_id) {
         Ok(v) => v,
         Err(e) => {
             ev.error(&e);
             return Err(e);
         }
-    };
-    let model = if req.model.trim().is_empty() {
-        p.model.clone()
-    } else {
-        req.model.clone()
     };
 
     // Reply: ubah metadata `reply_to` menjadi kutipan teks yang dilihat model.
@@ -378,7 +446,7 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     }
 
     if settings::auto_summary() {
-        msgs = memory::prepare(&p, &model, &session_id, msgs, budget, cancel.as_ref());
+        msgs = memory::prepare(&p, &model, &session_id, msgs, budget, &cancel);
     }
 
     let shell = match shell::active() {
@@ -446,12 +514,13 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
         // tengah tugas. Pangkas output paling lama, bukan pesan terbaru.
         memory::fit_tool_outputs(&mut msgs, effective_budget);
         let mcp_tools = mcp_hub.schemas_for(p.kind == "anthropic");
-        let mut stream = match ai::ChatStream::open_with_tools(
+        let mut stream = match ai::ChatStream::open_with_tools_cancel(
             &p,
             &model,
             &msgs,
             platform,
             &mcp_tools,
+            Some(cancel.clone()),
         ) {
             Ok(s) => s,
             Err(e)
@@ -471,15 +540,14 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                 ev.progress(percent, "Konteks terlalu panjang — meringkas riwayat…");
                 // `prepare` hanya menyaring pesan lama berdasarkan created_at
                 // dan menyimpan urutan relatif, jadi aman dipanggil ulang.
-                msgs = memory::prepare(
-                    &p,
-                    &model,
-                    &session_id,
-                    msgs,
-                    effective_budget,
-                    cancel.as_ref(),
-                );
+                msgs = memory::prepare(&p, &model, &session_id, msgs, effective_budget, &cancel);
                 continue;
+            }
+            // Batal masuk tepat saat open gagal (mis. pre-check sebelum
+            // send): ini bukan error provider — biarkan seksi terminal yang
+            // memutuskan Done-batal vs marker dari teks yang sudah ada.
+            Err(_e) if cancel.load(Ordering::SeqCst) => {
+                break;
             }
             Err(e) => {
                 ev.error(&e);
@@ -515,6 +583,9 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
                 ev.error(&e);
                 return Err(e);
             }
+            // Teks parsial tetap disimpan, tapi jangan tampak utuh: error
+            // providernya ikut tertulis di riwayat yang dibaca turn berikut.
+            append_stream_error_marker(&mut final_text, &e);
             break;
         }
         let calls = stream.take_tool_calls();
@@ -1001,11 +1072,15 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     }
 
     if final_text.trim().is_empty() {
-        let msg = if cancel.load(Ordering::SeqCst) {
-            "Dibatalkan."
-        } else {
-            "Provider tidak mengirim jawaban."
-        };
+        if cancel.load(Ordering::SeqCst) {
+            // Stop dari pengguna sebelum teks apa pun: bukan error di kedua
+            // platform, dan tidak ada pesan asisten yang perlu disimpan.
+            // Tipe terminal harus sama dengan batal-berteks (Done), hanya
+            // isinya kosong; penjaga tunggal-terminal tetap satu Done ini.
+            ev.done("");
+            return Ok(String::new());
+        }
+        let msg = "Provider tidak mengirim jawaban.";
         ev.error(msg);
         return Err(msg.to_string());
     }
@@ -1029,7 +1104,14 @@ fn run_chat(req: ChatRequest, ev: &dyn Events, opts: RunOpts) -> Result<String, 
     // di bubble chat. 0 (provider tanpa metadata `usage`) tetap 0 supaya UI
     // bisa membedakan "tidak diketahui" dari angka asli.
     let message_id = if opts.persist {
-        match session::add_message_full(&session_id, "assistant", &final_text, "[]", None, total_tokens) {
+        match session::add_message_full(
+            &session_id,
+            "assistant",
+            &final_text,
+            "[]",
+            None,
+            total_tokens,
+        ) {
             Ok(m) => m.id,
             Err(e) => {
                 let msg = format!("Jawaban diterima tetapi gagal disimpan: {e}");
@@ -1249,8 +1331,9 @@ fn effective_context_budget(p: &AiProvider, model: &str) -> usize {
         return manual;
     }
     match ai::context_window(p, model) {
-        Some(window) => (window * 6 / 10)
-            .clamp(settings::CONTEXT_BUDGET_MIN, settings::CONTEXT_BUDGET_MAX),
+        Some(window) => {
+            (window * 6 / 10).clamp(settings::CONTEXT_BUDGET_MIN, settings::CONTEXT_BUDGET_MAX)
+        }
         None => manual,
     }
 }
@@ -1339,16 +1422,25 @@ fn skill_location_hint() -> String {
     paths::agent_skills_dir_display()
 }
 
-/// Resolve provider + riwayat pesan dari permintaan UI.
-fn prepare(req: &ChatRequest, _session_id: &str) -> Result<(AiProvider, Vec<ChatMsg>), String> {
-    let p = if req.provider_id.trim().is_empty() {
-        provider::default_provider()?.ok_or("Belum ada provider AI. Tambahkan di tab Provider.")?
-    } else {
-        provider::get(&req.provider_id)?
-    };
+/// Tambahkan penanda jujur error provider tengah-stream ke teks parsial,
+/// mengikuti gaya penanda batal/deadline yang sudah ada.
+fn append_stream_error_marker(final_text: &mut String, error: &str) {
+    final_text.push_str(&format!("\n\n_(Provider error: {error})_"));
+}
+
+/// Resolve provider + model + riwayat pesan dari permintaan UI.
+///
+/// Provider/model dipasangkan lewat
+/// [`provider::resolve_provider_model`] terhadap baris sesi tersimpan —
+/// tidak lagi dua string bebas dari pemanggil.
+fn prepare(
+    req: &ChatRequest,
+    session_id: &str,
+) -> Result<(AiProvider, String, Vec<ChatMsg>), String> {
+    let (p, model) = provider::resolve_provider_model(session_id, &req.provider_id, &req.model)?;
     let msgs: Vec<ChatMsg> = serde_json::from_str::<Vec<ChatMsg>>(&req.messages_json)
         .map_err(|e| format!("Riwayat pesan tidak valid: {e}"))?;
-    Ok((p, msgs))
+    Ok((p, model, msgs))
 }
 
 /// System prompt bawaan untuk platform aktif (dipakai UI "reset ke bawaan").
@@ -1437,7 +1529,6 @@ mod tests {
         assert!(hasil.chars().count() <= 201);
     }
 
-
     #[test]
     fn tail_chars_keeps_tail_and_marks_truncation() {
         let s = "abcdefghij".to_string();
@@ -1515,15 +1606,21 @@ mod tests {
 
     #[test]
     fn cancel_flags_are_per_session() {
-        let a = new_chat_cancel("s-a");
-        let b = new_chat_cancel("s-b");
+        forget_chat_cancel("s-a");
+        forget_chat_cancel("s-b");
+        let a = try_register_chat_cancel("s-a").expect("run pertama terdaftar");
+        let b = try_register_chat_cancel("s-b").expect("run sesi lain terdaftar");
         request_cancel("s-a");
         assert!(a.load(Ordering::SeqCst));
         assert!(!b.load(Ordering::SeqCst));
         remove_chat_cancel("s-a", &a);
-        // Flag yang sudah dilepas tidak lagi bisa dibatalkan dari luar.
+        // Flag yang sudah dilepas (run selesai) tidak lagi bisa dibatalkan
+        // dari luar: request_cancel berikut hanya membuat tombstone baru
+        // untuk run berikutnya, bukan menyalakan ulang Arc lama.
         request_cancel("s-a");
         assert!(a.load(Ordering::SeqCst));
+        forget_chat_cancel("s-a");
+        remove_chat_cancel("s-b", &b);
     }
 
     #[test]
@@ -1559,12 +1656,120 @@ mod tests {
 
     #[test]
     fn cancel_guard_removes_only_its_own_flag() {
-        let old = new_chat_cancel("s-x");
+        forget_chat_cancel("s-x");
+        let old = try_register_chat_cancel("s-x").expect("run lama");
         remove_chat_cancel("s-x", &old);
-        let new = new_chat_cancel("s-x");
+        let new = try_register_chat_cancel("s-x").expect("run baru");
         // Guard run lama tidak boleh menghapus flag run baru.
         remove_chat_cancel("s-x", &old);
         request_cancel("s-x");
         assert!(new.load(Ordering::SeqCst));
+        remove_chat_cancel("s-x", &new);
+    }
+
+    #[test]
+    fn register_twice_live_second_refused() {
+        forget_chat_cancel("s-dup-live");
+        let first = try_register_chat_cancel("s-dup-live").expect("run pertama");
+        assert!(!first.load(Ordering::SeqCst));
+        assert!(
+            try_register_chat_cancel("s-dup-live").is_none(),
+            "run kedua untuk sesi yang sama harus ditolak saat run pertama hidup"
+        );
+        // Penolakan tidak mengganggu flag run pertama.
+        request_cancel("s-dup-live");
+        assert!(first.load(Ordering::SeqCst));
+        remove_chat_cancel("s-dup-live", &first);
+    }
+
+    #[test]
+    fn request_cancel_before_register_tombstone_adopted() {
+        forget_chat_cancel("s-tomb");
+        request_cancel("s-tomb");
+        let flag = try_register_chat_cancel("s-tomb")
+            .expect("tombstone harus diadopsi run yang mulai setelahnya");
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "run pengadopsi harus langsung melihat batal"
+        );
+        // Guard pengadopsi mencabut entri: run berikutnya bersih lagi.
+        remove_chat_cancel("s-tomb", &flag);
+        let fresh = try_register_chat_cancel("s-tomb").expect("run setelah tombstone");
+        assert!(!fresh.load(Ordering::SeqCst));
+        assert!(!Arc::ptr_eq(&fresh, &flag));
+        remove_chat_cancel("s-tomb", &fresh);
+    }
+
+    #[test]
+    fn finishing_flag_adopted_and_third_run_registers_fresh() {
+        forget_chat_cancel("s-finishing");
+        let first = try_register_chat_cancel("s-finishing").expect("run pertama");
+        // Run pertama dibatalkan dan sedang selesai (guard belum jatuh).
+        request_cancel("s-finishing");
+        let second =
+            try_register_chat_cancel("s-finishing").expect("flag run yang sedang selesai diadopsi");
+        assert!(Arc::ptr_eq(&second, &first));
+        assert!(
+            second.load(Ordering::SeqCst),
+            "pengadopsi keluar batal segera"
+        );
+        // Guard run pertama jatuh: entri map tercabut walau pengadopsi
+        // masih memegang Arc yang sama secara lokal.
+        remove_chat_cancel("s-finishing", &first);
+        // Run ketiga sesudah itu mendaftarkan flag baru yang bersih.
+        let third = try_register_chat_cancel("s-finishing").expect("run ketiga");
+        assert!(!third.load(Ordering::SeqCst));
+        assert!(!Arc::ptr_eq(&third, &first));
+        // Guard pengadopsi yang jatuh belakangan tidak mencabut flag ketiga.
+        remove_chat_cancel("s-finishing", &second);
+        request_cancel("s-finishing");
+        assert!(third.load(Ordering::SeqCst));
+        remove_chat_cancel("s-finishing", &third);
+    }
+
+    #[test]
+    fn forget_chat_cancel_removes_any_entry() {
+        forget_chat_cancel("s-forget");
+        let flag = try_register_chat_cancel("s-forget").expect("run");
+        forget_chat_cancel("s-forget");
+        let fresh = try_register_chat_cancel("s-forget").expect("run sesudah forget");
+        assert!(!fresh.load(Ordering::SeqCst));
+        assert!(!Arc::ptr_eq(&fresh, &flag));
+        remove_chat_cancel("s-forget", &fresh);
+
+        // Tombstone pun dilupakan: run berikut tidak mewarisi batal basi.
+        request_cancel("s-forget");
+        forget_chat_cancel("s-forget");
+        let fresh = try_register_chat_cancel("s-forget").expect("run sesudah forget tombstone");
+        assert!(!fresh.load(Ordering::SeqCst));
+        remove_chat_cancel("s-forget", &fresh);
+    }
+
+    #[test]
+    fn cancel_registry_recovers_from_poisoned_lock() {
+        forget_chat_cancel("s-poison");
+        let poison = std::thread::spawn(|| {
+            let _g = cancel_map().lock().unwrap();
+            panic!("racuni kunci registry batal");
+        });
+        assert!(poison.join().is_err());
+
+        // Dengan `if let Ok` lama semua operasi berikut gagal diam-diam.
+        let flag = try_register_chat_cancel("s-poison")
+            .expect("registrasi harus pulih dari kunci teracuni");
+        request_cancel("s-poison");
+        assert!(flag.load(Ordering::SeqCst));
+        remove_chat_cancel("s-poison", &flag);
+        forget_chat_cancel("s-poison");
+    }
+
+    #[test]
+    fn stream_error_marker_appended_to_partial_text() {
+        let mut text = "jawaban parsial".to_string();
+        append_stream_error_marker(&mut text, "koneksi putus di tengah");
+        assert_eq!(
+            text,
+            "jawaban parsial\n\n_(Provider error: koneksi putus di tengah)_"
+        );
     }
 }

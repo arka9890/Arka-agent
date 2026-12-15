@@ -16,6 +16,7 @@ use crate::provider::Provider;
 use crate::{session, skill};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Jumlah pesan terakhir yang selalu dikirim utuh.
 const KEEP_RECENT: usize = 6;
@@ -137,21 +138,25 @@ fn summarize_once(
     model: &str,
     previous: &str,
     transcript: &str,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<String, String> {
     let msgs = vec![
         ChatMsg::plain("system", SUMMARY_SYSTEM),
         ChatMsg::plain("user", &summary_prompt(previous, transcript)),
     ];
-    let text = ai::complete(p, model, &msgs)?;
+    let text = ai::complete_cancel(p, model, &msgs, cancel.cloned())?;
     Ok(truncate_chars(text.trim(), MAX_SUMMARY_CHARS))
 }
 
 /// Ringkas [msgs] per potongan kecil, lalu gabungkan dengan [previous].
+/// [cancel] (kalau ada) dicek antar-potongan dan di dalam stream tiap
+/// potongan lewat [`ai::complete_cancel`].
 fn summarize_batch(
     p: &Provider,
     model: &str,
     previous: &str,
     msgs: &[ChatMsg],
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<String, String> {
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -170,7 +175,10 @@ fn summarize_batch(
 
     let mut summary = previous.trim().to_string();
     for chunk in chunks {
-        summary = summarize_once(p, model, &summary, &chunk)?;
+        if cancel.map_or(false, |f| f.load(Ordering::SeqCst)) {
+            return Err("Dibatalkan.".to_string());
+        }
+        summary = summarize_once(p, model, &summary, &chunk, cancel)?;
     }
     Ok(truncate_chars(&summary, MAX_SUMMARY_CHARS))
 }
@@ -227,11 +235,17 @@ pub fn context_section_with(
          - Folder konfigurasi skill: `{config_dir}`\n"
     );
     if skills.is_empty() {
-        env.push_str("- Skill terpasang: (belum ada). Gunakan `install_skill` + persetujuan pengguna.\n");
+        env.push_str(
+            "- Skill terpasang: (belum ada). Gunakan `install_skill` + persetujuan pengguna.\n",
+        );
     } else {
         env.push_str("- Skill terpasang (nama persis):\n");
         for (name, desc) in skills {
-            env.push_str(&format!("  - `{}` — {}\n", one_line(name, 80), one_line(desc, 160)));
+            env.push_str(&format!(
+                "  - `{}` — {}\n",
+                one_line(name, 80),
+                one_line(desc, 160)
+            ));
         }
     }
     env.push_str(
@@ -265,7 +279,10 @@ pub fn context_section_with(
             if !path_token(word) {
                 continue;
             }
-            let p = one_line(word.trim_matches(|c: char| c == '`' || c == '"' || c == '\''), 140);
+            let p = one_line(
+                word.trim_matches(|c: char| c == '`' || c == '"' || c == '\''),
+                140,
+            );
             if p.len() > 2 && !paths_seen.iter().any(|x| x == &p) {
                 paths_seen.push(p);
                 if paths_seen.len() >= 12 {
@@ -280,12 +297,16 @@ pub fn context_section_with(
         brief.push('\n');
     }
 
-    let menunggu = ["belum", "lanjut", "todo", "next", "nanti", "tersisa", "pending"];
+    let menunggu = [
+        "belum", "lanjut", "todo", "next", "nanti", "tersisa", "pending",
+    ];
     let pending: Vec<&ChatMsg> = history
         .iter()
         .filter(|m| {
             m.role == "assistant"
-                && menunggu.iter().any(|k| m.content.to_lowercase().contains(k))
+                && menunggu
+                    .iter()
+                    .any(|k| m.content.to_lowercase().contains(k))
         })
         .rev()
         .take(6)
@@ -376,7 +397,7 @@ pub fn prepare(
     session_id: &str,
     msgs: Vec<ChatMsg>,
     budget: usize,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Vec<ChatMsg> {
     let Some(system_idx) = msgs.iter().position(|m| m.role == "system") else {
         return msgs;
@@ -421,10 +442,10 @@ pub fn prepare(
             .filter_map(|m| m.created_at)
             .max()
             .unwrap_or(summary_upto);
-        let new_count = summary_count
-            + batch.iter().filter(|m| m.created_at.is_some()).count() as i64;
+        let new_count =
+            summary_count + batch.iter().filter(|m| m.created_at.is_some()).count() as i64;
 
-        match summarize_batch(p, model, &summary, &batch) {
+        match summarize_batch(p, model, &summary, &batch, Some(cancel)) {
             Ok(s) => {
                 summary = s;
                 summary_upto = new_upto;
@@ -559,7 +580,9 @@ pub fn compact_now(p: &Provider, model: &str, session_id: &str) -> Result<String
         return Err("Tidak ada pesan baru yang perlu diringkas.".into());
     }
     let batch = &pending[..take];
-    summary = summarize_batch(p, model, &summary, batch)?;
+    // compact_now berjalan di luar run chat (menu sesi): tidak ada flag
+    // batal run yang bisa diteruskan, jadi jalur tanpa cancel dipertahankan.
+    summary = summarize_batch(p, model, &summary, batch, None)?;
     let new_upto = batch
         .iter()
         .filter_map(|m| m.created_at)
@@ -621,8 +644,14 @@ mod tests {
     #[test]
     fn memory_card_keeps_goal_paths_and_skills() {
         let history = vec![
-            ChatMsg::plain("user", "Perbaiki terminal Android di /data/arka/workspace/repos/arka"),
-            ChatMsg::plain("assistant", "Sudah coba satu perbaikan, belum diverifikasi."),
+            ChatMsg::plain(
+                "user",
+                "Perbaiki terminal Android di /data/arka/workspace/repos/arka",
+            ),
+            ChatMsg::plain(
+                "assistant",
+                "Sudah coba satu perbaikan, belum diverifikasi.",
+            ),
             ChatMsg::plain("user", "Gunakan skill code-review jika ada"),
         ];
         let skills = vec![("code-review".to_string(), "Tinjau kode".to_string())];

@@ -8,10 +8,11 @@ use crate::paths::Platform;
 use crate::provider::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
-use std::sync::{Mutex, OnceLock};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChatMsg {
@@ -71,6 +72,58 @@ fn client() -> Result<reqwest::blocking::Client, String> {
         .user_agent("ArkaAgent/1.0")
         .build()
         .map_err(|e| format!("Klien HTTP gagal dibuat: {e}"))
+}
+
+/// Interval pemeriksaan saat stream sunyi: [`ChatStream::next`] bangun dari
+/// menunggu channel tiap interval ini untuk memeriksa flag batal dan batas
+/// idle, bukan menunggu timeout total 600 detik. Batas ini diterapkan di
+/// sisi penerima channel (lihat `ChatStream`), bukan `reqwest`
+/// `read_timeout`: builder blocking reqwest 0.12 tidak menyediakan
+/// `read_timeout`, dan timeout di tengah `read_line` mergegukan baris parsial
+/// maupun kelanjutan stream-nya.
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Batas sunyi tanpa data sebelum stream sungguhan dinyatakan timeout.
+///
+/// 180 detik dipilih jauh di atas jeda normal antar-token (termasuk
+/// first-token model penalaran yang lambat, yang bisa sunyi puluhan detik),
+/// jauh di bawah timeout total 600 detik dan deadline chat bawaan 900 detik.
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Pesan dari thread pembaca stream ke [`ChatStream::next`].
+enum StreamLine {
+    Line(String),
+    /// Read gagal di thread pembaca; thread selesai setelah mengirim ini.
+    ReadError(std::io::ErrorKind, String),
+}
+
+/// Keputusan loop baca setelah sebuah read gagal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOutcome {
+    /// Coba baca lagi (timeout per-read biasa, stream belum terlalu lama sunyi).
+    Retry,
+    /// Anggap stream selesai (biasanya karena dibatalkan pemanggil).
+    Eof,
+    /// Kegagalan sungguhan: stream sunyi terlalu lama atau koneksi rusak.
+    Error,
+}
+
+/// Keputusan murni hasil read: dibatalkan selalu menang (EOF supaya jalur
+/// batal pemanggil yang berjalan), error timeout hanya gagal setelah idle
+/// melewati [`STREAM_IDLE_TIMEOUT`], error lain langsung gagal.
+fn decide_read_outcome(cancelled: bool, kind: std::io::ErrorKind, idle: Duration) -> ReadOutcome {
+    if cancelled {
+        return ReadOutcome::Eof;
+    }
+    let is_timeout = matches!(
+        kind,
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    );
+    if is_timeout && idle < STREAM_IDLE_TIMEOUT {
+        ReadOutcome::Retry
+    } else {
+        ReadOutcome::Error
+    }
 }
 
 /// Susun URL endpoint dari Base URL provider.
@@ -248,12 +301,21 @@ fn request_body(
 /// Stream jawaban model. Pakai [ChatStream::next] sampai `None`, lalu
 /// [ChatStream::take_tool_calls] untuk melihat permintaan tool (kalau ada).
 pub struct ChatStream {
-    reader: BufReader<reqwest::blocking::Response>,
+    /// Baris dari thread pembaca jaringan. Thread itu yang memblokir di
+    /// `read_line` reqwest; `next()` menunggu channel ini dengan timeout,
+    /// sehingga stream sunyi tetap bisa diperiksa flag batalnya berkala dan
+    /// baris parsial di tangan thread pembaca tidak pernah terusik.
+    reader: std::sync::mpsc::Receiver<StreamLine>,
     anthropic: bool,
     finished: bool,
     calls: Vec<ToolCall>,
     /// Total token yang dilaporkan provider (kalau endpoint mengirim `usage`).
     usage_tokens: i64,
+    /// Flag batal pemanggil (kalau ada): diperiksa di setiap read timeout
+    /// dan antar-baris, supaya Stop terasa cepat walau stream sunyi.
+    cancel: Option<Arc<AtomicBool>>,
+    /// Terakhir kali baris `data:` diterima; dasar batas idle sunyi.
+    last_data_at: Instant,
 }
 
 impl ChatStream {
@@ -279,7 +341,29 @@ impl ChatStream {
         platform: Platform,
         extra_tools: &[Value],
     ) -> Result<Self, String> {
-        Self::open_inner(provider, model, messages, true, platform, extra_tools)
+        Self::open_with_tools_cancel(provider, model, messages, platform, extra_tools, None)
+    }
+
+    /// Seperti [open_with_tools], dengan flag batal: connect/send yang masih
+    /// menunggu tidak dimulai setelah batal, dan [`next`](Self::next) yang
+    /// sunyi berhenti pada timeout read berikutnya.
+    pub fn open_with_tools_cancel(
+        provider: &Provider,
+        model: &str,
+        messages: &[ChatMsg],
+        platform: Platform,
+        extra_tools: &[Value],
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
+        Self::open_inner(
+            provider,
+            model,
+            messages,
+            true,
+            platform,
+            extra_tools,
+            cancel,
+        )
     }
 
     /// Seperti [open], tetapi tanpa tool schema. Dipakai untuk peringkasan
@@ -289,7 +373,26 @@ impl ChatStream {
         model: &str,
         messages: &[ChatMsg],
     ) -> Result<Self, String> {
-        Self::open_inner(provider, model, messages, false, Platform::Android, &[])
+        Self::open_without_tools_cancel(provider, model, messages, None)
+    }
+
+    /// Seperti [open_without_tools], dengan flag batal (lihat
+    /// [open_with_tools_cancel]).
+    pub fn open_without_tools_cancel(
+        provider: &Provider,
+        model: &str,
+        messages: &[ChatMsg],
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
+        Self::open_inner(
+            provider,
+            model,
+            messages,
+            false,
+            Platform::Android,
+            &[],
+            cancel,
+        )
     }
 
     fn open_inner(
@@ -299,6 +402,7 @@ impl ChatStream {
         allow_tools: bool,
         platform: Platform,
         extra_tools: &[Value],
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
         if provider.api_key.trim().is_empty() {
             return Err(format!(
@@ -325,6 +429,13 @@ impl ChatStream {
             &[(false, true), (false, false)]
         };
         for &(with_tools, include_usage) in combos {
+            // Pre-check murah sebelum send blocking: batal yang sudah masuk
+            // sebelum percobaan ini tidak memulai panggilan provider baru.
+            // Connect/send yang sedang terbang tetap dibatasi timeout klien
+            // yang ada (connect 30s, total 600s) — tidak bisa diputus paksa.
+            if cancel.as_ref().map_or(false, |f| f.load(Ordering::SeqCst)) {
+                return Err("Dibatalkan.".to_string());
+            }
             let body = request_body(
                 anthropic,
                 model,
@@ -339,12 +450,41 @@ impl ChatStream {
                 .send()
                 .map_err(|e| format!("Gagal menghubungi provider: {e}"))?;
             if resp.status().is_success() {
+                // Thread pembaca: satu-satunya yang memblokir di jaringan.
+                // Channel terbatas memberi backpressure; receiver yang
+                // di-drop (stream ditinggalkan karena batal/error/done)
+                // membuat send berikutnya gagal dan thread keluar,
+                // menutup koneksi responsnya.
+                let (tx, rx) = std::sync::mpsc::sync_channel::<StreamLine>(64);
+                std::thread::Builder::new()
+                    .name("arka-ai-stream".into())
+                    .spawn(move || {
+                        let mut reader = BufReader::new(resp);
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    if tx.send(StreamLine::Line(line)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(StreamLine::ReadError(e.kind(), e.to_string()));
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("Thread pembaca stream gagal dimulai: {e}"))?;
                 return Ok(Self {
-                    reader: BufReader::new(resp),
+                    reader: rx,
                     anthropic,
                     finished: false,
                     calls: Vec::new(),
                     usage_tokens: 0,
+                    cancel: cancel.clone(),
+                    last_data_at: Instant::now(),
                 });
             }
             let status = resp.status().as_u16();
@@ -418,26 +558,65 @@ impl ChatStream {
         }
     }
 
-    /// Potongan teks berikutnya. `None` = stream selesai.
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .map_or(false, |f| f.load(Ordering::SeqCst))
+    }
+
+    /// Potongan teks berikutnya. `None` = stream selesai (atau dibatalkan).
     pub fn next(&mut self) -> Option<Result<String, String>> {
         if self.finished {
             return None;
         }
-        let mut line = String::new();
         loop {
-            line.clear();
-            match self.reader.read_line(&mut line) {
-                Ok(0) => {
+            // Antar-baris (termasuk banjir keepalive non-data) batal tetap
+            // terlihat tanpa menunggu data teks berikutnya.
+            if self.cancelled() {
+                self.finished = true;
+                return None;
+            }
+            // Menunggu channel dengan timeout per-read: thread pembaca tetap
+            // memblokir di read_line-nya (baris parsial aman di sana), loop
+            // ini bangun berkala untuk memutuskan Retry/Eof/Error.
+            let line_owned = match self.reader.recv_timeout(STREAM_READ_TIMEOUT) {
+                Ok(StreamLine::Line(l)) => l,
+                Ok(StreamLine::ReadError(kind, msg)) => {
+                    // Thread pembaca sudah selesai; retry tidak mungkin.
+                    self.finished = true;
+                    if decide_read_outcome(self.cancelled(), kind, self.last_data_at.elapsed())
+                        == ReadOutcome::Eof
+                    {
+                        return None;
+                    }
+                    return Some(Err(format!("Koneksi ke provider terputus: {msg}")));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    match decide_read_outcome(
+                        self.cancelled(),
+                        std::io::ErrorKind::TimedOut,
+                        self.last_data_at.elapsed(),
+                    ) {
+                        ReadOutcome::Eof => {
+                            self.finished = true;
+                            return None;
+                        }
+                        ReadOutcome::Retry => continue,
+                        ReadOutcome::Error => {
+                            self.finished = true;
+                            return Some(Err(format!(
+                                "Koneksi ke provider timeout: tidak ada data selama {} detik.",
+                                STREAM_IDLE_TIMEOUT.as_secs()
+                            )));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     self.finished = true;
                     return None;
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    self.finished = true;
-                    return Some(Err(format!("Koneksi ke provider terputus: {e}")));
-                }
-            }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
+            };
+            let trimmed = line_owned.trim_end_matches(['\r', '\n']);
             let Some(payload) = trimmed.strip_prefix("data:") else {
                 continue;
             };
@@ -449,6 +628,7 @@ impl ChatStream {
             if payload.is_empty() {
                 continue;
             }
+            self.last_data_at = Instant::now();
             let Ok(json) = serde_json::from_str::<Value>(payload) else {
                 continue;
             };
@@ -498,13 +678,29 @@ pub fn is_context_error(message: &str) -> bool {
 /// Kirim percakapan dan kembalikan seluruh teks jawaban (tanpa streaming ke
 /// UI, tanpa tools). Dipakai untuk meringkas konteks lama.
 pub fn complete(provider: &Provider, model: &str, messages: &[ChatMsg]) -> Result<String, String> {
-    let mut stream = ChatStream::open_without_tools(provider, model, messages)?;
+    complete_cancel(provider, model, messages, None)
+}
+
+/// Seperti [`complete`], dengan flag batal: stream yang dibatalkan di tengah
+/// menghasilkan `Err("Dibatalkan.")`, bukan teks parsial yang tampak utuh
+/// (pemanggil ringkasan akan menyimpannya sebagai ringkasan jadi).
+pub fn complete_cancel(
+    provider: &Provider,
+    model: &str,
+    messages: &[ChatMsg],
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<String, String> {
+    let mut stream =
+        ChatStream::open_without_tools_cancel(provider, model, messages, cancel.clone())?;
     let mut out = String::new();
     while let Some(item) = stream.next() {
         match item {
             Ok(delta) => out.push_str(&delta),
             Err(e) => return Err(e),
         }
+    }
+    if cancel.as_ref().map_or(false, |f| f.load(Ordering::SeqCst)) {
+        return Err("Dibatalkan.".into());
     }
     if out.trim().is_empty() {
         return Err("Provider tidak mengirim ringkasan.".into());
@@ -1115,5 +1311,61 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, "toolu_1");
         assert_eq!(calls[0].arguments, r#"{"command":"cat /etc/os-release"}"#);
+    }
+
+    #[test]
+    fn read_outcome_cancel_wins_as_eof() {
+        use std::io::ErrorKind;
+        assert_eq!(
+            decide_read_outcome(true, ErrorKind::TimedOut, Duration::from_secs(0)),
+            ReadOutcome::Eof
+        );
+        assert_eq!(
+            decide_read_outcome(true, ErrorKind::ConnectionReset, Duration::from_secs(999)),
+            ReadOutcome::Eof
+        );
+    }
+
+    #[test]
+    fn read_outcome_timeout_retries_until_idle_bound() {
+        use std::io::ErrorKind;
+        let bound = STREAM_IDLE_TIMEOUT;
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert_eq!(
+                decide_read_outcome(false, kind, Duration::from_secs(5)),
+                ReadOutcome::Retry,
+                "{kind:?} sesaat harus retry"
+            );
+            assert_eq!(
+                decide_read_outcome(false, kind, bound - Duration::from_secs(1)),
+                ReadOutcome::Retry,
+                "{kind:?} tepat di bawah batas harus retry"
+            );
+            assert_eq!(
+                decide_read_outcome(false, kind, bound),
+                ReadOutcome::Error,
+                "{kind:?} di batas harus Error"
+            );
+            assert_eq!(
+                decide_read_outcome(false, kind, bound + Duration::from_secs(60)),
+                ReadOutcome::Error
+            );
+        }
+    }
+
+    #[test]
+    fn read_outcome_non_timeout_errors_fail_immediately() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::InvalidData,
+        ] {
+            assert_eq!(
+                decide_read_outcome(false, kind, Duration::from_secs(1)),
+                ReadOutcome::Error,
+                "{kind:?} bukan timeout read: langsung Error"
+            );
+        }
     }
 }

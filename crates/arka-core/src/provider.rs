@@ -270,6 +270,96 @@ pub fn default_provider() -> Result<Option<Provider>, String> {
         .or_else(|| all.first().cloned()))
 }
 
+/// Inti murni pemilihan model untuk [`resolve_provider_model`].
+///
+/// Model dari pemanggil dipakai apa adanya (termasuk nama manual bebas)
+/// **kecuali** satu pola warisan berbahaya: model itu persis model yang
+/// tersimpan di sesi, padahal provider yang terpilih bukan provider
+/// tersimpan sesi. Pasangan seperti itu hampir selalu sisa sesi lama yang
+/// providernya sudah dihapus/diganti — memakai model provider mati melawan
+/// provider default. Dalam kasus itu (dan saat model yang diminta kosong)
+/// model utama provider terpilih yang dipakai.
+fn resolve_model_pure(
+    stored_pid: Option<&str>,
+    stored_model: Option<&str>,
+    resolved_is_stored: bool,
+    requested_model: &str,
+    resolved_primary: &str,
+) -> String {
+    let requested = requested_model.trim();
+    let has_stored_pid = stored_pid.map_or(false, |v| !v.trim().is_empty());
+    let stored = stored_model.unwrap_or("").trim();
+    let carried_over =
+        has_stored_pid && !resolved_is_stored && !stored.is_empty() && requested == stored;
+    if !requested.is_empty() && !carried_over {
+        return requested.to_string();
+    }
+    resolved_primary.trim().to_string()
+}
+
+/// Pasangkan provider + model yang **valid satu sama lain** untuk sebuah sesi.
+///
+/// Dipakai `agent::prepare` untuk semua chat, dan terbuka untuk pemanggil
+/// JNI seperti `compactSession` (task T3b akan mengganti logika fallback-nya
+/// sendiri dengan resolver ini; pemanggilan dengan pasangan tersimpan sesi
+/// apa adanya sudah benar: provider tersimpan yang masih ada memakai model
+/// tersimpannya, provider yang hilang jatuh ke default **dengan model utama
+/// default**, bukan model provider mati).
+///
+/// Urutan provider: id yang diminta (trimmed, tidak kosong) → provider
+/// tersimpan sesi bila masih ada → [`default_provider`]. Model mengikuti
+/// [`resolve_model_pure`]. Sesi yang tidak ditemukan (termasuk id sub agent
+/// yang disintetis) diperlakukan sebagai "tidak ada data tersimpan".
+pub fn resolve_provider_model(
+    session_id: &str,
+    requested_pid: &str,
+    requested_model: &str,
+) -> Result<(Provider, String), String> {
+    let stored = if session_id.trim().is_empty() {
+        None
+    } else {
+        crate::session::get(session_id).ok()
+    };
+    let stored_pid = stored
+        .as_ref()
+        .and_then(|s| s.provider_id.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let stored_model = stored
+        .as_ref()
+        .and_then(|s| s.model.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    let no_provider = || "Belum ada provider AI. Tambahkan di tab Provider.".to_string();
+    let requested_pid = requested_pid.trim();
+    let resolved = if !requested_pid.is_empty() {
+        get(requested_pid)?
+    } else if let Some(pid) = stored_pid.as_deref() {
+        // Provider tersimpan yang sudah dihapus tidak boleh gagal keras di
+        // sini: sesi lama tetap harus bisa chat lewat provider default.
+        match get(pid) {
+            Ok(p) => p,
+            Err(_) => default_provider()?.ok_or_else(no_provider)?,
+        }
+    } else {
+        default_provider()?.ok_or_else(no_provider)?
+    };
+    let resolved_is_stored = stored_pid
+        .as_deref()
+        .map_or(false, |pid| pid == resolved.id);
+    let model = resolve_model_pure(
+        stored_pid.as_deref(),
+        stored_model.as_deref(),
+        resolved_is_stored,
+        requested_model,
+        &resolved.model,
+    );
+    Ok((resolved, model))
+}
+
 /// Simpan (insert kalau `id` kosong, update kalau sudah ada).
 pub fn save(mut p: Provider) -> Result<Provider, String> {
     if p.name.trim().is_empty() {
@@ -688,5 +778,200 @@ mod tests {
             err.contains("provider-yang-hilang"),
             "pesan error harus menyebut id-nya: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_model_pure_table() {
+        // Legacy cloud-pid-overwritten: model tersimpan terbawa ke provider
+        // default → model utama provider terpilih, bukan model provider mati.
+        assert_eq!(
+            resolve_model_pure(
+                Some("cloud-old"),
+                Some("model-x"),
+                false,
+                "model-x",
+                "model-default"
+            ),
+            "model-default"
+        );
+        // Model manual berbeda dari model tersimpan dipercaya apa adanya,
+        // walau providernya berbeda.
+        assert_eq!(
+            resolve_model_pure(
+                Some("cloud-old"),
+                Some("model-x"),
+                false,
+                "model-manual",
+                "model-default"
+            ),
+            "model-manual"
+        );
+        // Model kosong → model utama provider terpilih.
+        assert_eq!(
+            resolve_model_pure(
+                Some("cloud-old"),
+                Some("model-x"),
+                false,
+                "",
+                "model-default"
+            ),
+            "model-default"
+        );
+        assert_eq!(
+            resolve_model_pure(
+                Some("cloud-old"),
+                Some("model-x"),
+                true,
+                "  ",
+                "model-default"
+            ),
+            "model-default"
+        );
+        // Provider terpilih == provider tersimpan: model yang diminta utuh.
+        assert_eq!(
+            resolve_model_pure(
+                Some("prov-a"),
+                Some("model-x"),
+                true,
+                "model-x",
+                "model-utama-a"
+            ),
+            "model-x"
+        );
+        assert_eq!(
+            resolve_model_pure(
+                Some("prov-a"),
+                Some("model-x"),
+                true,
+                "model-lain-a",
+                "model-utama-a"
+            ),
+            "model-lain-a"
+        );
+        // Tanpa data tersimpan: pasangan eksplisit dipercaya.
+        assert_eq!(
+            resolve_model_pure(None, None, false, "model-bebas", "model-default"),
+            "model-bebas"
+        );
+        // Pinggir: tidak ada pid tersimpan, jadi tidak ada provider tersimpan
+        // untuk "berbeda" — model yang diminta tetap dipakai.
+        assert_eq!(
+            resolve_model_pure(None, Some("model-x"), false, "model-x", "model-default"),
+            "model-x"
+        );
+    }
+
+    fn seed_provider_full(id: &str, model: &str, is_default: bool) {
+        db::with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO providers
+                 (id, name, kind, base_url, api_key, model, models, is_default, created_at)
+                 VALUES (?1, ?2, 'openai', 'https://contoh/v1', '', ?3, '[]', ?4, 1)",
+                params![
+                    id,
+                    format!("Uji {id}"),
+                    model,
+                    if is_default { 1 } else { 0 }
+                ],
+            )
+            .map_err(|e| e.to_string())
+            .map(|_| ())
+        })
+        .unwrap();
+    }
+
+    fn seed_session_row(id: &str, provider_id: &str, model: &str) {
+        db::with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO sessions (id, title, provider_id, model, created_at, updated_at)
+                 VALUES (?1, 'Uji', ?2, ?3, 1, 1)",
+                params![id, provider_id, model],
+            )
+            .map_err(|e| e.to_string())
+            .map(|_| ())
+        })
+        .unwrap();
+    }
+
+    /// Seperti [`resolve_provider_model`] dengan baris sesi yang baru
+    /// disisipkan, diulang sampai resolver melihat pasangan yang diharapkan.
+    ///
+    /// Test modul `session` berjalan paralel di binary yang sama dan
+    /// `init_db`-nya menghapus **seluruh** tabel sessions (DB global bersama,
+    /// kunci test terpisah per modul), jadi baris yang baru disisipkan bisa
+    /// hilang di antara seed dan resolve. Mengulang seed memberi modul itu
+    /// selesai; tetap gagal keras kalau resolver tidak pernah cocok.
+    fn resolve_expecting_pairing(
+        session_id: &str,
+        stored_pid: &str,
+        stored_model: &str,
+        requested_pid: &str,
+        requested_model: &str,
+        expected_pid: &str,
+        expected_model: &str,
+    ) -> (Provider, String) {
+        for _ in 0..100 {
+            seed_session_row(session_id, stored_pid, stored_model);
+            let (p, m) = resolve_provider_model(session_id, requested_pid, requested_model).unwrap();
+            if p.id == expected_pid && m == expected_model {
+                return (p, m);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!(
+            "resolver tidak pernah memasangkan {expected_pid}/{expected_model} \
+             untuk sesi tersimpan {stored_pid}/{stored_model}"
+        );
+    }
+
+    #[test]
+    fn resolve_provider_model_legacy_dead_provider_pairing() {
+        let _guard = init_db();
+        seed_provider_full("def-uji", "model-default", true);
+        seed_provider_full("lain-uji", "model-lain", false);
+        // Sesi lama: provider tersimpan sudah dihapus, modelnya tertinggal.
+        // Model provider mati tidak boleh terbawa ke provider default.
+        let (p, m) = resolve_expecting_pairing(
+            "s-resolver", "cloud-old", "model-x", "def-uji", "model-x", "def-uji",
+            "model-default",
+        );
+        assert_eq!(p.id, "def-uji");
+        assert_eq!(m, "model-default");
+
+        // Provider tersimpan hilang → default dengan model utamanya.
+        let (p, m) = resolve_expecting_pairing(
+            "s-resolver", "cloud-old", "model-x", "", "", "def-uji", "model-default",
+        );
+        assert_eq!(p.id, "def-uji", "provider tersimpan hilang → default");
+        assert_eq!(m, "model-default");
+
+        let (p, m) = resolve_expecting_pairing(
+            "s-resolver", "cloud-old", "model-x", "lain-uji", "model-manual", "lain-uji",
+            "model-manual",
+        );
+        assert_eq!(p.id, "lain-uji");
+        assert_eq!(m, "model-manual");
+
+        // Provider tersimpan masih ada: model tersimpan tetap sah dipakai.
+        let (p, m) = resolve_expecting_pairing(
+            "s-resolver", "lain-uji", "model-x", "", "model-x", "lain-uji", "model-x",
+        );
+        assert_eq!(p.id, "lain-uji");
+        assert_eq!(m, "model-x");
+        let (_, m) = resolve_expecting_pairing(
+            "s-resolver", "lain-uji", "model-x", "", "", "lain-uji", "model-lain",
+        );
+        assert_eq!(m, "model-lain");
+
+        // Id provider eksplisit yang hilang tetap Err seperti sebelumnya.
+        let err = resolve_provider_model("s-resolver", "provider-hilang", "x").unwrap_err();
+        assert!(err.contains("Provider tidak ditemukan"), "{err}");
+
+        db::with(|c| {
+            c.execute("DELETE FROM sessions WHERE id = 's-resolver'", [])
+                .map_err(|e| e.to_string())
+                .map(|_| ())
+        })
+        .unwrap();
     }
 }
