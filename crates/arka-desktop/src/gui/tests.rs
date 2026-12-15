@@ -1845,6 +1845,273 @@ fn pencarian_dropdown_model_bisa_diketik_dan_memilih() {
     assert!(!h.state().chat.model_menu_open, "popup harus tertutup setelah memilih");
 }
 
+/// T8 (A-I4): komposer penuh sesak di jendela pendek — panel aktivitas
+/// terbuka, reply terpasang, saran skill diminta, dan banyak lampiran
+/// ber-nama panjang membungkus — tombol Kirim harus tetap tergambar DI
+/// DALAM clip panel/layar (di kode BASE ia terpotong keluar panel,
+/// bentuk teksnya dibuang egui/di luar clip), dan kotak teks bisa
+/// dicapai dengan menggulir wilayah tengah komposer.
+#[test]
+fn komposer_panjang_tombol_kirim_tetap_di_layar() {
+    let mut h = Harness::with_default_state();
+    h.screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 400.0));
+    let s = h.state_mut();
+    s.tab = Tab::Chat;
+    s.active_session = Some("uji".into());
+    s.chat.push_step("uji", "run_command ls", 1.0);
+    s.chat.steps_open = true;
+    s.chat.reply_target = Some("target-pesan".into());
+    s.draft = "/a".to_string();
+    for i in 0..8 {
+        s.chat.attachments.push(Attachment {
+            path: format!("C:\\uji\\lampiran-{i}.txt"),
+            name: format!("nama-berkas-sangat-panjang-nomor-{i}-sekali.txt"),
+            kind: "text".to_string(),
+        });
+    }
+
+    // Biarkan panel dua-pass menetap beberapa frame.
+    let mut shapes = h.frame_clipped();
+    for _ in 0..4 {
+        shapes = h.frame_clipped();
+    }
+    let (kirim, clip) = teks_dan_clip(&shapes, "Kirim");
+    assert!(
+        kirim.min.x >= clip.min.x - 1.0
+            && kirim.max.x <= clip.max.x + 1.0
+            && kirim.min.y >= clip.min.y - 1.0
+            && kirim.max.y <= clip.max.y + 1.0,
+        "tombol Kirim terpotong clip panel: rect={kirim:?} clip={clip:?}"
+    );
+    assert!(
+        clip.min.x >= h.screen.min.x - 1.0
+            && clip.max.x <= h.screen.max.x + 1.0
+            && clip.min.y >= h.screen.min.y - 1.0
+            && clip.max.y <= h.screen.max.y + 1.0,
+        "clip tombol Kirim keluar layar: clip={clip:?} layar={:?}",
+        h.screen
+    );
+    assert!(
+        kirim.max.y <= h.screen.max.y,
+        "tombol Kirim keluar layar: {kirim:?} vs layar {:?}",
+        h.screen
+    );
+
+    // Kotak teks adalah bagian terakhir wilayah gulir tengah: gulir
+    // roda mouse di atas komposer membawanya ke dalam viewport.
+    h.frame_with(vec![Event::PointerMoved(Pos2::new(640.0, 220.0))]);
+    for _ in 0..40 {
+        h.frame_with(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -10.0),
+            modifiers: Modifiers::default(),
+        }]);
+    }
+    let shapes = h.frame_clipped();
+    assert!(
+        teks_tergambar(&shapes, "/a"),
+        "isi kotak teks harus tampak sesudah tengah komposer digulir"
+    );
+}
+
+/// Seed dropdown tiga bagian untuk uji T8 (A-I3): dua provider cloud
+/// (p1 aktif) + bagian lokal OpenCode.
+fn seed_dropdown_tiga_bagian(h: &mut Harness) {
+    use crate::gui::state::ProviderRow;
+    let s = h.state_mut();
+    s.tab = Tab::Chat;
+    s.active_session = Some("s1".into());
+    s.chat.providers = vec![
+        ProviderRow {
+            id: "p1".into(),
+            name: "OpenAI".into(),
+            model: "gpt-utama".into(),
+            models: vec!["gpt-utama".into()],
+            has_key: true,
+            is_default: true,
+        },
+        ProviderRow {
+            id: "p2".into(),
+            name: "Mistral".into(),
+            model: "mistral-utama".into(),
+            models: vec!["mistral-utama".into()],
+            has_key: true,
+            is_default: false,
+        },
+        ProviderRow {
+            id: crate::ocengine::LOCAL_PROVIDER_ID.into(),
+            name: "OpenCode (lokal)".into(),
+            model: "prov/model-lokal".into(),
+            models: vec!["prov/model-lokal".into()],
+            has_key: true,
+            is_default: false,
+        },
+    ];
+    s.chat.provider_id = "p1".into();
+    s.chat.model = "gpt-utama".into();
+    seed_model_lokal(h);
+}
+
+fn buka_dropdown(h: &mut Harness) -> Vec<Shape> {
+    let shapes = h.frame();
+    let trigger = find_text(&shapes, "gpt-utama");
+    h.click(trigger.center());
+    assert!(h.state().chat.model_menu_open, "popup model harus terbuka");
+    h.frame()
+}
+
+/// Rect tombol "Ambil dari server" ke-`idx` (urut atas ke bawah).
+fn rect_tombol_ambil(shapes: &[Shape], idx: usize) -> Rect {
+    let mut rects: Vec<Rect> = texts(shapes)
+        .into_iter()
+        .filter(|(_, t)| t == "Ambil dari server")
+        .map(|(r, _)| r)
+        .collect();
+    rects.sort_by(|a, b| a.min.y.partial_cmp(&b.min.y).unwrap());
+    rects[idx]
+}
+
+/// T8 (A-I3): tiap bagian provider (termasuk lokal) punya tombol ambil
+/// sendiri, dan tidak ada tombol global duplikat di footer.
+#[test]
+fn tombol_ambil_per_bagian_tanpa_global() {
+    let mut h = Harness::with_default_state();
+    seed_dropdown_tiga_bagian(&mut h);
+    let shapes = buka_dropdown(&mut h);
+
+    let count = texts(&shapes)
+        .iter()
+        .filter(|(_, t)| t == "Ambil dari server")
+        .count();
+    assert_eq!(
+        count, 3,
+        "tepat satu tombol ambil per bagian (2 cloud + lokal), tanpa global"
+    );
+}
+
+/// T8 (A-I3): klik ambil di bagian NON-aktif memulai pekerjaan untuk
+/// provider bagian itu (origin tertangkap Chat{pid bagian}), provider
+/// aktif tidak berubah, dan menu tetap terbuka. Seam cfg(test) di
+/// `provider_for_fetch` memasok Provider tiruan loopback karena harness
+/// DB-less; origin job diamati dari slot sebelum poll Provider mana pun.
+#[test]
+fn klik_ambil_bagian_nonaktif_origin_ke_bagian_itu() {
+    use crate::gui::jobs::JobOrigin;
+
+    let mut h = Harness::with_default_state();
+    seed_dropdown_tiga_bagian(&mut h);
+    let shapes = buka_dropdown(&mut h);
+    let tombol_p2 = rect_tombol_ambil(&shapes, 1);
+    h.click(tombol_p2.center());
+
+    assert_eq!(
+        h.state().provider.job.as_ref().map(|j| j.origin.clone()),
+        Some(JobOrigin::Chat {
+            pid: "p2".to_string()
+        }),
+        "origin pekerjaan harus Chat{{p2}} (bagian yang diklik)"
+    );
+    assert_eq!(
+        h.state().chat.provider_id, "p1",
+        "fetch tidak boleh mengganti provider aktif"
+    );
+    assert!(
+        h.state().chat.model_menu_open,
+        "menu harus tetap terbuka sesudah klik ambil"
+    );
+}
+
+/// T8 (A-I3): pekerjaan sedang berjalan (seed seam cfg(test)) membuat
+/// klik ambil bagian lain jujur memberitahu, tidak memulai yang baru.
+#[test]
+fn klik_ambil_saat_pekerjaan_berjalan_memberitahu() {
+    use crate::gui::jobs::{JobKind as NetJobKind, JobOrigin, NetJob};
+
+    let mut h = Harness::with_default_state();
+    seed_dropdown_tiga_bagian(&mut h);
+    let shapes = buka_dropdown(&mut h);
+    h.state_mut().provider.job = Some(NetJob::finished_for_test(
+        NetJobKind::Models,
+        JobOrigin::Chat {
+            pid: "p1".to_string(),
+        },
+        Err("belum selesai".to_string()),
+    ));
+    let tombol_p2 = rect_tombol_ambil(&shapes, 1);
+    h.click(tombol_p2.center());
+
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("sedang berjalan"),
+        "notice sudah-berjalan harus tampil: {notice:?}"
+    );
+    assert_eq!(
+        h.state().provider.job.as_ref().map(|j| j.origin.clone()),
+        Some(JobOrigin::Chat {
+            pid: "p1".to_string()
+        }),
+        "tidak boleh ada pekerjaan baru; slot lama utuh"
+    );
+    assert_eq!(h.state().chat.provider_id, "p1");
+    assert!(h.state().chat.model_menu_open, "menu harus tetap terbuka");
+}
+
+/// T8 (A-I3): klik ambil bagian LOKAL saat pekerjaan model lokal
+/// sedang berjalan juga jujur memberitahu dan tidak memulai apa pun.
+/// (Klik lokal saat tidak berjalan tidak didorong di harness: ia akan
+/// men-spawn thread start-server sungguhan; jalur mulai-untuk-lokal
+/// adalah `oc_refresh_models` yang sama dengan auto-fetch menu.)
+#[test]
+fn klik_ambil_lokal_saat_berjalan_memberitahu() {
+    let mut h = Harness::with_default_state();
+    seed_dropdown_tiga_bagian(&mut h);
+    let shapes = buka_dropdown(&mut h);
+    h.state_mut()
+        .oc
+        .running
+        .insert(crate::ocengine::JobKind::Models);
+    let tombol_lokal = rect_tombol_ambil(&shapes, 2);
+    h.click(tombol_lokal.center());
+
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("sedang berjalan"),
+        "notice sudah-berjalan harus tampil: {notice:?}"
+    );
+    assert!(
+        h.state().provider.job.is_none(),
+        "pekerjaan jaringan cloud tidak boleh dimulai"
+    );
+    assert_eq!(h.state().chat.provider_id, "p1");
+    assert!(h.state().chat.model_menu_open, "menu harus tetap terbuka");
+}
+
+/// T8 (A-I3): jalur senyap (announce_running=false, dipakai auto-fetch
+/// lokal/throttle) untuk target lokal yang sedang berjalan tidak
+/// memberitahu apa pun dan tidak memulai pekerjaan.
+#[test]
+fn refresh_lokal_senyap_tetap_senyap_saat_berjalan() {
+    let mut h = Harness::with_default_state();
+    seed_dropdown_tiga_bagian(&mut h);
+    h.state_mut()
+        .oc
+        .running
+        .insert(crate::ocengine::JobKind::Models);
+    let ctx = h.ctx.clone();
+
+    let started = h.state_mut().refresh_chat_models_for(
+        crate::ocengine::LOCAL_PROVIDER_ID,
+        &ctx,
+        false,
+    );
+
+    assert!(!started);
+    assert_eq!(
+        h.state().notice, None,
+        "jalur senyap tidak boleh memberitahu saat sudah berjalan"
+    );
+}
+
 /// Gagal membaca riwayat membatalkan pengiriman SEBELUM pesan disimpan:
 /// draft, lampiran, dan target balasan utuh, tidak ada bubble, engine
 /// tidak jalan, dan kegagalan tampil ke pengguna. Harness berjalan tanpa

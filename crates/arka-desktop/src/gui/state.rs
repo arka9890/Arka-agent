@@ -331,6 +331,40 @@ pub fn fmt_duration(secs: f64) -> String {
     }
 }
 
+/// Baca paling banyak `max_chars` karakter pertama sebuah berkas teks,
+/// tanpa pernah memuat seluruh berkas ke memori.
+///
+/// Budget byte dibatasi `max_chars * 4 + 4` (karakter UTF-8 terpanjang
+/// 4 byte) lewat [`std::io::Read::take`], jadi berkas ratusan MB hanya
+/// membaca prefix seperlunya. Prefix yang terpotong di tengah karakter
+/// dibulatkan ke batas karakter; UTF-8 tidak valid atau error I/O
+/// menghasilkan `None` — sama seperti perilaku lama `read_to_string`
+/// yang gagal lalu lampiran/pratinjau dilewati pemanggil.
+pub(crate) fn read_text_prefix(path: &std::path::Path, max_chars: usize) -> Option<String> {
+    use std::io::Read;
+    let budget = max_chars.saturating_mul(4).saturating_add(4) as u64;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(budget)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut end = bytes.len();
+    let text = loop {
+        match std::str::from_utf8(&bytes[..end]) {
+            Ok(s) => break s.to_owned(),
+            // `error_len() == None` = potongan berakhir di tengah karakter
+            // (akibat budget `take`): buang karakter parsialnya, sisanya
+            // valid. Error lain = byte tidak valid sungguhan -> None.
+            Err(e) if e.error_len().is_none() => {
+                end = e.valid_up_to();
+            }
+            Err(_) => return None,
+        }
+    };
+    Some(text.chars().take(max_chars).collect())
+}
+
 /// Batas langkah per sesi dan output per langkah (sama seperti Android).
 const MAX_STEPS: usize = 40;
 const MAX_STEP_OUTPUT: usize = 6_000;
@@ -2418,11 +2452,38 @@ impl AppState {
         }
     }
 
-    /// Ambil daftar model provider aktif dari server (thread latar).
+    /// Ambil daftar model provider target dari server (thread latar).
     ///
     /// Hasilnya disimpan ke provider di database, jadi dropdown model ikut
     /// terisi tanpa perlu membuka tab Provider lebih dulu.
-    pub fn refresh_chat_models(&mut self, ctx: &eframe::egui::Context) {
+    ///
+    /// Untuk provider target `pid` — tombol ambil per-bagian di dropdown
+    /// memakai ini supaya fetch selalu menyasar bagian yang tombolnya
+    /// diklik, bukan provider aktif. Fetch tidak pernah mengganti
+    /// provider aktif; origin pekerjaan menangkap `pid` target sejak
+    /// pekerjaan dimulai.
+    ///
+    /// Mengembalikan `true` hanya bila pekerjaan benar-benar dimulai.
+    /// Bila sudah ada pekerjaan berjalan dan `announce_running` (jalur
+    /// klik tombol), pengguna diberi tahu alih-alih diam-diam berhenti;
+    /// jalur senyap (auto-fetch lokal saat menu dibuka) tetap tidak
+    /// memberitahu apa pun.
+    pub fn refresh_chat_models_for(
+        &mut self,
+        pid: &str,
+        ctx: &eframe::egui::Context,
+        announce_running: bool,
+    ) -> bool {
+        let already = |s: &mut Self| {
+            if announce_running {
+                s.notify(s.tr(
+                    "Pengambilan model sedang berjalan. Tunggu sampai selesai, lalu coba lagi.",
+                    "A model fetch is already running. Wait for it to finish, then try again.",
+                    "モデルの取得はすでに実行中です。完了を待ってから再試行してください。",
+                ));
+            }
+            false
+        };
         if self
             .provider
             .job
@@ -2430,36 +2491,44 @@ impl AppState {
             .map(|j| j.running())
             .unwrap_or(false)
         {
-            return; // satu pekerjaan jaringan pada satu waktu
+            return already(self); // satu pekerjaan jaringan pada satu waktu
         }
-        let Some(pid) = Some(self.chat.provider_id.clone()).filter(|p| !p.trim().is_empty()) else {
+        if pid.trim().is_empty() {
             self.notify(self.tr(
                 "Pilih provider dulu.",
                 "Choose a provider first.",
                 "先にプロバイダーを選択してください。",
             ));
-            return;
-        };
-        if pid == crate::ocengine::LOCAL_PROVIDER_ID {
-            self.oc_refresh_models(ctx);
-            return;
+            return false;
         }
-        let p = match arka_core::provider::get(&pid) {
+        let pid = pid.to_string();
+        if pid == crate::ocengine::LOCAL_PROVIDER_ID {
+            if self.oc.is_running(crate::ocengine::JobKind::Models) {
+                return already(self);
+            }
+            return self.oc_refresh_models(ctx);
+        }
+        let p = match self.provider_for_fetch(&pid) {
             Ok(p) => p,
             Err(e) => {
                 self.notify(e);
-                return;
+                return false;
             }
         };
         // Tanpa kunci, `GET /models` pasti 401 dan pesan provider hanya
-        // membingungkan; sebab yang sebenarnya dikatakan di sini.
+        // membingungkan; sebab yang sebenarnya dikatakan di sini. Pesan
+        // menyebut nama provider TARGET (bukan provider aktif).
         if p.api_key.trim().is_empty() {
-            self.notify(self.tr(
-                "API key provider ini belum diisi. Isi di tab Provider.",
-                "This provider has no API key yet. Fill it in the Provider tab.",
-                "このプロバイダーのAPIキーが未入力です。プロバイダータブで入力してください。",
+            let name = p.name.clone();
+            self.notify(format!(
+                "{} ({name})",
+                self.tr(
+                    "API key provider ini belum diisi. Isi di tab Provider.",
+                    "This provider has no API key yet. Fill it in the Provider tab.",
+                    "このプロバイダーのAPIキーが未入力です。プロバイダータブで入力してください。",
+                )
             ));
-            return;
+            return false;
         }
         // Origin + pid target tertangkap di pekerjaan itu sendiri; hasil
         // nanti dirutekan dari sini, bukan dari keadaan UI saat tiba.
@@ -2469,6 +2538,42 @@ impl AppState {
             super::jobs::JobOrigin::Chat { pid },
             ctx.clone(),
         ));
+        true
+    }
+
+    /// Provider target untuk pekerjaan fetch dari dropdown chat.
+    ///
+    /// Produksi membaca baris database (URL + kunci terdekripsi). Di
+    /// bawah `cfg(test)` harness berjalan tanpa database yang
+    /// diinisialisasi (sengaja: test lain mengassert jalur gagal-DB),
+    /// jadi bila `get` gagal tetapi baris dropdown provider itu ada dan
+    /// berkey, seam ini membuat provider tiruan loopback-tak-terjangkau
+    /// supaya klik fetch sungguhan bisa diamati originnya di slot job
+    /// tanpa jaringan keluar. Cabang ini tidak pernah terkompilasi ke
+    /// binary produksi.
+    fn provider_for_fetch(&self, pid: &str) -> Result<arka_core::provider::Provider, String> {
+        match arka_core::provider::get(pid) {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                #[cfg(test)]
+                if let Some(row) = self.chat.providers.iter().find(|r| r.id == pid && r.has_key) {
+                    return Ok(arka_core::provider::Provider {
+                        id: row.id.clone(),
+                        name: row.name.clone(),
+                        kind: "openai".to_string(),
+                        base_url: "http://127.0.0.1:9/v1".to_string(),
+                        api_key: "test-key".to_string(),
+                        model: row.model.clone(),
+                        models: row.models.clone(),
+                        is_default: row.is_default,
+                        created_at: 0,
+                        key_unreadable: false,
+                    });
+                }
+                #[allow(unreachable_code)]
+                Err(e)
+            }
+        }
     }
 
     /// Buka form: `None` = provider baru, `Some(id)` = ubah.
@@ -2938,10 +3043,12 @@ impl AppState {
     }
 
     /// Ambil daftar model dari server lokal (menyalakan server dulu bila
-    /// perlu). Dipakai tombol "Ambil dari server" saat provider lokal aktif.
-    pub fn oc_refresh_models(&mut self, ctx: &eframe::egui::Context) {
+    /// perlu). Dipakai tombol ambil bagian lokal di dropdown dan
+    /// auto-fetch senyap saat menu dibuka. `true` hanya bila pekerjaan
+    /// benar-benar dimulai; pemanggil senyap mengabaikan nilainya.
+    pub fn oc_refresh_models(&mut self, ctx: &eframe::egui::Context) -> bool {
         if !self.oc_begin(crate::ocengine::JobKind::Models) {
-            return;
+            return false;
         }
         self.oc.last_models_try = ctx.input(|i| i.time);
         let ws = self.session_workspace().to_string_lossy().to_string();
@@ -2955,6 +3062,7 @@ impl AppState {
             let _ = tx.send(crate::ocengine::JobEvent::Models(result));
             ctx2.request_repaint();
         });
+        true
     }
 
     /// Muat pesan sesi OpenCode yang terpetakan ke sesi Arka aktif, sekali
@@ -3359,6 +3467,68 @@ mod tests {
         assert_eq!(fmt_duration(99.0), "1m 39s");
         assert_eq!(fmt_duration(60.0), "1m 0s");
         assert_eq!(fmt_duration(-3.0), "0,0s");
+    }
+
+    /// Berkas uji unik per pemanggilan (pola `preview::tests::tmp`):
+    /// pid + nanos supaya test paralel tidak berebut path yang sama.
+    fn berkas_uji(konten: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arka-state-readprefix-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("isi.txt");
+        std::fs::write(&path, konten).unwrap();
+        path
+    }
+
+    #[test]
+    fn read_text_prefix_ascii_dipotong_tepat_pada_batas() {
+        let path = berkas_uji(b"a".repeat(5_000).as_slice());
+        let got = read_text_prefix(&path, 100).expect("ascii harus terbaca");
+        assert_eq!(got.chars().count(), 100);
+        assert!(got.bytes().all(|b| b == b'a'));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_text_prefix_multibyte_tepat_dan_benar_isinya() {
+        // 'é' = 2 byte; 30.000 karakter > batas 20.000.
+        let path = berkas_uji("é".repeat(30_000).as_bytes());
+        let got = read_text_prefix(&path, 20_000).expect("utf-8 harus terbaca");
+        assert_eq!(got.chars().count(), 20_000);
+        assert_eq!(got.len(), 40_000, "20.000 × 'é' (2 byte)");
+        assert!(got.chars().all(|c| c == 'é'));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_text_prefix_berkas_besar_hanya_prefix_yang_penting() {
+        // ~4 MB di disk lebih dari cukup membuktikan hasil benar tanpa
+        // mengassert waktu/alokasi: yang dikembalikan hanya prefix yang
+        // diminta, benar isinya, dari awal berkas.
+        let path = berkas_uji(b"ab".repeat(2_000_000).as_slice());
+        let got = read_text_prefix(&path, 20_000).expect("ascii harus terbaca");
+        assert_eq!(got.chars().count(), 20_000);
+        assert!(got.starts_with("ababab"));
+        assert!(got.ends_with("ab"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_text_prefix_utf8_invalid_dan_berkas_hilang_gagal() {
+        let path = berkas_uji(&[0xFF, 0xFE, b'a', 0x80]);
+        assert_eq!(
+            read_text_prefix(&path, 100),
+            None,
+            "byte tidak valid harus dilewati seperti read_to_string lama"
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_text_prefix(&path, 100), None, "berkas hilang -> None");
     }
 
     #[test]

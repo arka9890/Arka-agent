@@ -11,7 +11,7 @@ use eframe::egui::{self, RichText, Ui};
 use arka_core::agent::ChatRequest;
 
 use crate::gui::bubble;
-use crate::gui::state::{fmt_duration, AppState, Attachment, MsgView};
+use crate::gui::state::{fmt_duration, read_text_prefix, AppState, Attachment, MsgView};
 use crate::gui::theme::{self, fs, ClayColors};
 use crate::gui::widgets;
 
@@ -32,8 +32,9 @@ enum Action {
     ApplyManualModel,
     /// Tutup dialog model manual.
     CloseManualModel,
-    /// Ambil daftar model dari server provider aktif (thread latar).
-    RefreshModels,
+    /// Ambil daftar model dari server provider target (thread latar).
+    /// Pid adalah bagian yang tombolnya diklik — bukan provider aktif.
+    RefreshModels(String),
     /// Lampirkan berkas lewat dialog Explorer Windows.
     AttachViaDialog,
     ToggleAutoScroll,
@@ -48,9 +49,15 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
 
     // Komposer sebagai panel bawah: ruangnya dihitung egui, jadi kotak chat
     // tidak bisa lagi "ngambang"/terdorong saat panel aktivitas terbuka.
-    // `min_height` menutup kelemahan panel dua-pass: frame pertama egui belum
-    // tahu tinggi isinya, jadi disediakan perkiraan yang cukup sejak awal.
-    let reserve = (120.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
+    // `min_height` menutup kelemahan panel dua-pass HANYA untuk frame
+    // pertama (egui belum tahu tinggi isi) — perkiraan ini bukan jaminan
+    // anti-klip. Jaminan Kirim/Stop tetap tergambar adalah ScrollArea
+    // tengah di `input_bar`: isi yang bertumbuh bergulir di sana, baris
+    // aksi selalu terpaku di dalam panel. Basis 176 (dulu 120) menutup
+    // isi minimum tata letak baru (kotak teks di wilayah gulir + kartu
+    // aksi terpaku ≈ 170) supaya panel langsung stabil di tinggi ini
+    // sejak frame pertama dan daftar pesan tidak bergeser sesudahnya.
+    let reserve = (176.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
     egui::TopBottomPanel::bottom("chat-composer")
         .frame(egui::Frame::new())
         .min_height(reserve)
@@ -161,7 +168,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
             }
         }
         Action::CloseManualModel => state.chat.model_input = None,
-        Action::RefreshModels => state.refresh_chat_models(ui.ctx()),
+        // Klik fetch tidak menutup menu dan tidak mengganti provider:
+        // keduanya memang tidak disentuh di sini; target berjalan hanya
+        // lewat origin pekerjaan yang tertangkap di dalam refresh.
+        Action::RefreshModels(pid) => {
+            state.refresh_chat_models_for(&pid, ui.ctx(), true);
+        }
         Action::ToggleAutoScroll => state.chat.auto_scroll = !state.chat.auto_scroll,
         Action::RemoveAttachment(i) => {
             if i < state.chat.attachments.len() {
@@ -250,8 +262,9 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
 /// Popupnya **manual** (`Area`), bukan `ComboBox`: popup ComboBox menutup
 /// diri pada klik pertama, sehingga kotak cari di dalamnya tidak bisa diketik
 /// sama sekali. Di sini popup hanya tertutup lewat pilihan model, tombol
-/// "Ambils/Ketik", Esc, atau klik di luar. "Ketik model…" tetap dialog
-/// tersendiri supaya bisa difokuskan dengan andal.
+/// "Ketik", Esc, atau klik di luar. Tombol ambil per-bagian TIDAK menutup
+/// popup. "Ketik model…" tetap dialog tersendiri supaya bisa difokuskan
+/// dengan andal.
 fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
     let current = if state.chat.model.trim().is_empty() {
         state.tr("model", "model", "モデル")
@@ -397,6 +410,29 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                             if ui.selectable_label(p.id == cur_pid, label).clicked() {
                                 *action = Action::SetProvider(p.id.clone());
                             }
+                            // Tombol ambil PER BAGIAN: menyasar provider
+                            // bagian ini (termasuk lokal), tidak mengganti
+                            // provider aktif, dan tidak menutup menu —
+                            // hanya pilihan model yang menutup menu.
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if widgets::clay_pill_button(
+                                        ui,
+                                        colors,
+                                        &state.tr(
+                                            "Ambil dari server",
+                                            "Fetch from server",
+                                            "サーバーから取得",
+                                        ),
+                                        colors.muted,
+                                    )
+                                    .clicked()
+                                    {
+                                        *action = Action::RefreshModels(p.id.clone());
+                                    }
+                                },
+                            );
                         });
                         if models.is_empty() {
                             ui.label(
@@ -471,21 +507,6 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
 
             ui.separator();
             ui.horizontal(|ui| {
-                if widgets::clay_pill_button(
-                    ui,
-                    colors,
-                    &state.tr(
-                        "Ambil dari server",
-                        "Fetch from server",
-                        "サーバーから取得",
-                    ),
-                    colors.muted,
-                )
-                .clicked()
-                {
-                    *action = Action::RefreshModels;
-                    state.chat.model_menu_open = false;
-                }
                 if widgets::clay_pill_button(
                     ui,
                     colors,
@@ -612,7 +633,12 @@ fn manual_model_dialog(
 ///
 /// Daftar pesan dan komposer berbagi satu kolom vertikal, jadi ruang ini harus
 /// disisihkan. Tanpa itu panel aktivitas yang terbuka mendorong kotak chat
-/// keluar layar (tombol Kirim tidak tergambar).
+/// keluar layar. Angka-angka datar di sini (lampiran/saran skill selalu
+/// satu baris perkiraan, padahal bisa membungkus) hanya PERKIRAAN frame
+/// pertama untuk `min_height` panel — bukan jaminan anti-klip. Jaminan
+/// tombol Kirim/Stop selalu tergambar adalah ScrollArea tengah di
+/// `input_bar`, yang membuat isi bertumbuh bergulir internal berapa pun
+/// perkiraan ini meleset.
 fn composer_extra_height(ui: &Ui, state: &AppState) -> f32 {
     let scale = theme::scale_of(ui.ctx());
     let mut extra = 8.0;
@@ -923,6 +949,39 @@ fn activity_panel(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
 }
 
 fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
+    // Struktur komposer: bagian tengah yang bisa BERTUMBUH (strip reply,
+    // saran skill, panel aktivitas, lampiran, lalu kotak teks) bergulir di
+    // dalam ScrollArea sendiri, sedangkan baris aksi (lampirkan + Kirim/
+    // Stop + centang auto-scroll) selalu terpaku di bawahnya di dalam
+    // panel. Jadi sebesar apa pun gabungan isi tengah, tombol Kirim tidak
+    // pernah terpotong keluar panel — ScrollArea yang mengalah, bukan
+    // estimasi `composer_extra_height`.
+    //
+    // Tinggi maksimum scroll = tinggi panel yang tersedia saat layout
+    // dikurangi cadangan baris aksi, difloor 48 (kotak teks 40 + margin)
+    // supaya kotak teks tetap punya ruang minimum walau panel sedang
+    // kecil (frame pertama panel masih memakai cadangan `min_height`,
+    // lihat `show`) — floor rendah menjaga jaminan Kirim tetap masuk
+    // panel bahkan di jendela sangat pendek. `TextEdit` multiline
+    // di egui 0.32 memang mengalokasikan tinggi seluruh isinya
+    // (`desired_inner_size.y = galley.size().y.max(desired_height)` di
+    // builder.rs), tetapi di dalam ScrollArea alokasi itu adalah isi
+    // guliran: ScrollArea sendiri tidak pernah melebihi `max_height`,
+    // sisanya tergulir.
+    let scale = theme::scale_of(ui.ctx());
+    // Cadangan baris aksi terpaku: margin kartu 32 + tombol 36 + spasi +
+    // baris centang, dibulatkan ke atas — estimasi inilah satu-satunya
+    // angka yang menjaga Kirim tetap di dalam panel, jadi sengaja longgar.
+    let action_reserve = 104.0 * scale;
+    let scroll_max = (ui.available_height() - action_reserve).max(48.0 * scale);
+    let busy = running(state);
+    let mut enter_send = false;
+
+    egui::ScrollArea::vertical()
+        .id_salt("composer-scroll")
+        .max_height(scroll_max)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
     // Pill "membalas pesan …", sama seperti kutipan di Android. Klik silang
     // membatalkan reply sebelum pesan dikirim.
     if let Some(target) = state.chat.reply_target.clone() {
@@ -1012,18 +1071,56 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
         ui.add_space(theme::SP_XS);
     }
 
+    // Kotak teks: bagian terakhir wilayah gulir (urut visual lama).
+    // Lebar penuh sekarang, karena tombol lampir/Kirim pindah ke baris
+    // aksi terpaku di bawah.
+    let hint = state.tr(
+        "Tulis pesan… (Enter kirim, Shift+Enter baris baru)",
+        "Type a message… (Enter sends, Shift+Enter adds a line)",
+        "メッセージを入力… (Enter で送信、Shift+Enter で改行)",
+    );
+    let text_w = ui.available_width().max(120.0);
+    let resp = ui.add_sized(
+        [text_w, 40.0 * scale],
+        egui::TextEdit::multiline(&mut state.draft)
+            .hint_text(hint)
+            .desired_rows(1)
+            .desired_width(text_w),
+    );
+    if state.chat.focus_input {
+        resp.request_focus();
+        state.chat.focus_input = false;
+    }
+    // Enter mengirim, Shift+Enter menambah baris. `consume_key` dipakai
+    // supaya newline-nya tidak ikut masuk ke teks.
+    let enter = ui.input(|i| {
+        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift && !i.modifiers.command
+    });
+    if resp.has_focus() && enter && !busy {
+        ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        });
+        enter_send = true;
+    }
+        });
+
+    if enter_send {
+        *action = Action::Send;
+    }
+
+    // Baris aksi TERPAKU di luar ScrollArea: selalu tergambar di dalam
+    // panel karena ScrollArea di atas tidak pernah mengambil ruang
+    // cadangannya.
+    ui.add_space(theme::SP_XS);
     widgets::clay_card(ui, colors, Some(colors.surface_raised), |ui| {
         ui.horizontal(|ui| {
-            let busy = running(state);
-            let button_w = 96.0 * theme::scale_of(ui.ctx());
-            let attach_w = 40.0 * theme::scale_of(ui.ctx());
-            let w = (ui.available_width() - button_w - attach_w - theme::SP_MD * 2.0).max(120.0);
+            let attach_w = 40.0 * scale;
 
             if ui
                 .add(
                     egui::Button::new(RichText::new("+").size(fs(ui, 15.0)))
                         .fill(colors.surface)
-                        .min_size(egui::Vec2::new(attach_w, 36.0 * theme::scale_of(ui.ctx()))),
+                        .min_size(egui::Vec2::new(attach_w, 36.0 * scale)),
                 )
                 .on_hover_text(state.tr(
                     "Lampirkan berkas untuk dikirim ke model",
@@ -1035,44 +1132,16 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
                 *action = Action::AttachViaDialog;
             }
 
-            let hint = state.tr(
-                "Tulis pesan… (Enter kirim, Shift+Enter baris baru)",
-                "Type a message… (Enter sends, Shift+Enter adds a line)",
-                "メッセージを入力… (Enter で送信、Shift+Enter で改行)",
-            );
-            let resp = ui.add_sized(
-                [w, 40.0 * theme::scale_of(ui.ctx())],
-                egui::TextEdit::multiline(&mut state.draft)
-                    .hint_text(hint)
-                    .desired_rows(1)
-                    .desired_width(w),
-            );
-
-            if state.chat.focus_input {
-                resp.request_focus();
-                state.chat.focus_input = false;
-            }
-
-            // Enter mengirim, Shift+Enter menambah baris. `consume_key` dipakai
-            // supaya newline-nya tidak ikut masuk ke teks.
-            let enter = ui.input(|i| {
-                i.key_pressed(egui::Key::Enter) && !i.modifiers.shift && !i.modifiers.command
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if busy {
+                    state.tr("Stop", "Stop", "停止")
+                } else {
+                    state.tr("Kirim", "Send", "送信")
+                };
+                if widgets::clay_button(ui, colors, &label, true).clicked() {
+                    *action = if busy { Action::Stop } else { Action::Send };
+                }
             });
-            if resp.has_focus() && enter && !busy {
-                ui.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                });
-                *action = Action::Send;
-            }
-
-            let label = if busy {
-                state.tr("Stop", "Stop", "停止")
-            } else {
-                state.tr("Kirim", "Send", "送信")
-            };
-            if widgets::clay_button(ui, colors, &label, true).clicked() {
-                *action = if busy { Action::Stop } else { Action::Send };
-            }
         });
 
         ui.add_space(theme::SP_XS);
@@ -1251,8 +1320,7 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
             if a.kind != "text" {
                 continue;
             }
-            if let Ok(content) = std::fs::read_to_string(&a.path) {
-                let cuplikan: String = content.chars().take(20_000).collect();
+            if let Some(cuplikan) = read_text_prefix(std::path::Path::new(&a.path), 20_000) {
                 final_text.push_str(&format!(
                     "\n\nIsi file `{}`:\n```\n{}\n```",
                     a.name, cuplikan
@@ -1416,8 +1484,7 @@ pub fn send(state: &mut AppState, ctx: &egui::Context) {
         if a.kind != "text" {
             continue;
         }
-        if let Ok(content) = std::fs::read_to_string(&a.path) {
-            let cuplikan: String = content.chars().take(20_000).collect();
+        if let Some(cuplikan) = read_text_prefix(std::path::Path::new(&a.path), 20_000) {
             file_ctx.push_str(&format!(
                 "\n\nIsi file `{}`:\n```\n{}\n```",
                 a.name, cuplikan

@@ -12,7 +12,9 @@ use eframe::egui::{self, RichText, Ui};
 
 use std::collections::HashMap;
 
-use super::state::{AppState, ApprovalCard, OcReplyKind, OcReplyOutcome, QuestionCard};
+use super::state::{
+    read_text_prefix, AppState, ApprovalCard, OcReplyKind, OcReplyOutcome, QuestionCard,
+};
 use super::theme::{self, fs, ClayColors};
 use super::widgets;
 use arka_core::ui;
@@ -696,8 +698,7 @@ fn file_card(ui: &mut Ui, colors: &ClayColors, f: &serde_json::Value) {
         // Isi teks pendek langsung ditampilkan supaya pengguna tahu apa yang
         // disetujui tanpa membuka aplikasi lain.
         if kind == "file" && !host.is_empty() {
-            if let Ok(text) = std::fs::read_to_string(host) {
-                let cuplikan: String = text.chars().take(400).collect();
+            if let Some(cuplikan) = read_text_prefix(std::path::Path::new(host), 400) {
                 ui.add_space(theme::SP_XS);
                 ui.label(
                     RichText::new(cuplikan)
