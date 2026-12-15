@@ -335,28 +335,42 @@ pub fn fmt_duration(secs: f64) -> String {
 /// tanpa pernah memuat seluruh berkas ke memori.
 ///
 /// Budget byte dibatasi `max_chars * 4 + 4` (karakter UTF-8 terpanjang
-/// 4 byte) lewat [`std::io::Read::take`], jadi berkas ratusan MB hanya
-/// membaca prefix seperlunya. Prefix yang terpotong di tengah karakter
-/// dibulatkan ke batas karakter; UTF-8 tidak valid atau error I/O
-/// menghasilkan `None` — sama seperti perilaku lama `read_to_string`
-/// yang gagal lalu lampiran/pratinjau dilewati pemanggil.
+/// 4 byte); berkas ratusan MB hanya membaca prefix seperlunya, ditambah
+/// TEPAT SATU byte sentinel (`take(budget + 1)`) untuk mengintip apakah
+/// ada byte sesudah budget — tidak pernah lebih dari budget + 1 byte.
+///
+/// Prefix yang terpotong budget di tengah karakter (ada byte sesudahnya)
+/// dibulatkan ke batas karakter. Berkas yang benar-benar berakhir di
+/// tengah karakter (EOF asli, termasuk panjang pas-pasan budget) adalah
+/// UTF-8 tidak valid sungguhan -> `None`, sama seperti `read_to_string`
+/// lama; byte tidak valid di dalam prefix yang dipertahankan dan error
+/// I/O juga `None` — pemanggil mempertahankan perilaku lewati-lampiran
+/// lama pada semua kasus `None` ini.
 pub(crate) fn read_text_prefix(path: &std::path::Path, max_chars: usize) -> Option<String> {
     use std::io::Read;
     let budget = max_chars.saturating_mul(4).saturating_add(4) as u64;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
-        .take(budget)
+        .take(budget.saturating_add(1))
         .read_to_end(&mut bytes)
         .ok()?;
+    // Sentinel terpakai hanya sebagai bukti ada-b/tidaknya byte sesudah
+    // budget; isinya sendiri tidak pernah dipertahankan.
+    let truncated = (bytes.len() as u64) > budget;
+    if truncated {
+        bytes.truncate(budget as usize);
+    }
     let mut end = bytes.len();
     let text = loop {
         match std::str::from_utf8(&bytes[..end]) {
             Ok(s) => break s.to_owned(),
-            // `error_len() == None` = potongan berakhir di tengah karakter
-            // (akibat budget `take`): buang karakter parsialnya, sisanya
-            // valid. Error lain = byte tidak valid sungguhan -> None.
-            Err(e) if e.error_len().is_none() => {
+            // `error_len() == None` = potongan berakhir di tengah karakter.
+            // Bila budget yang memotong (ada sentinel, artinya berkas
+            // berlanjut): buang karakter parsialnya, sisanya valid.
+            // Bila tidak, ini EOF asli di tengah karakter: berkas memang
+            // tidak valid, sama seperti `read_to_string` akan gagal.
+            Err(e) if e.error_len().is_none() && truncated => {
                 end = e.valid_up_to();
             }
             Err(_) => return None,
@@ -3529,6 +3543,54 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
         assert_eq!(read_text_prefix(&path, 100), None, "berkas hilang -> None");
+    }
+
+    /// Round 1 I-2(a): budget memotong karakter multibyte dengan byte
+    /// sesudahnya masih ada -> prefix valid sampai batas karakter,
+    /// dipotong tepat `limit` karakter. Limit 3 -> budget 16 byte;
+    /// konten 'a'×14 + 😀 (4 byte) = 18 byte, budget berhenti di byte
+    /// ke-2 emoji sehingga sentinel membuktikan ada lanjutan.
+    #[test]
+    fn read_text_prefix_potongan_budget_di_tengah_karakter_ada_sentinel() {
+        let mut konten = b"a".repeat(14);
+        konten.extend_from_slice("😀".as_bytes());
+        assert_eq!(konten.len(), 18);
+        let path = berkas_uji(&konten);
+        let got = read_text_prefix(&path, 3).expect("potongan budget harus tetap Some");
+        assert_eq!(got, "aaa");
+        assert_eq!(got.chars().count(), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Round 1 I-2(b): berkas berakhir di tengah karakter jauh di bawah
+    /// budget (EOF asli) -> None, sama seperti `read_to_string` lama.
+    #[test]
+    fn read_text_prefix_eof_di_tengah_karakter_gagal() {
+        let path = berkas_uji(&[b'a', 0xC3]);
+        assert_eq!(
+            read_text_prefix(&path, 100),
+            None,
+            "EOF di tengah karakter harus None, bukan prefix parsial"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Round 1 I-2(c): panjang berkas TEPAT budget dan berakhir di tengah
+    /// karakter, tanpa byte sesudahnya — kasus ambigu `error_len()==None`
+    /// yang diselesaikan byte sentinel: tidak ada lanjutan -> None.
+    /// Limit 3 -> budget 16: 'a'×15 + satu byte awal karakter 2-byte.
+    #[test]
+    fn read_text_prefix_pas_budget_berakhir_di_tengah_karakter_gagal() {
+        let mut konten = b"a".repeat(15);
+        konten.push(0xC3);
+        assert_eq!(konten.len(), 16);
+        let path = berkas_uji(&konten);
+        assert_eq!(
+            read_text_prefix(&path, 3),
+            None,
+            "pas tepat budget + EOF tengah karakter harus None"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

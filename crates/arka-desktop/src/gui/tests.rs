@@ -1897,6 +1897,65 @@ fn komposer_panjang_tombol_kirim_tetap_di_layar() {
         h.screen
     );
 
+    // Round 1 I-1: SELURUH kartu aksi harus muat, bukan hanya Kirim —
+    // label baris centang (paling bawah kartu) juga di dalam clip panel
+    // dan di dalam layar. Dengan cadangan aksi lama (104·s, aktual
+    // terukur 124·s+8) kartu bawah meluap jauh melewati clip panel di
+    // skenario cap 0,7×400px ini walau Kirim masih terlihat.
+    let (centang, clip_centang) = teks_dan_clip(&shapes, "Ikuti bawah");
+    assert!(
+        centang.min.x >= clip_centang.min.x - 1.0
+            && centang.max.x <= clip_centang.max.x + 1.0
+            && centang.min.y >= clip_centang.min.y - 1.0
+            && centang.max.y <= clip_centang.max.y + 1.0,
+        "baris centang kartu aksi terpotong clip panel: rect={centang:?} clip={clip_centang:?}"
+    );
+    assert!(
+        centang.max.y <= h.screen.max.y
+            && centang.max.x <= h.screen.max.x
+            && clip_centang.max.y <= h.screen.max.y + 1.0,
+        "baris centang kartu aksi keluar layar: rect={centang:?} clip={clip_centang:?} layar={:?}",
+        h.screen
+    );
+    assert!(
+        centang.max.y > kirim.max.y,
+        "prasyarat uji: label centang harus di bawah Kirim (centang={centang:?} kirim={kirim:?})"
+    );
+    // Round 1 I-1 lanjutan: bentuk PALING BAWAH di clip panel yang sama
+    // dengan Kirim (rect kartu aksi terpaku) juga harus di dalam layar —
+    // label centang saja tidak cukup karena ia duduk di dalam margin
+    // bawah kartu dan tetap di dalam clip walau dasar kartu meluap
+    // (kasus cadangan 104·s lama: dasar kartu ~20px di bawah clip panel,
+    // labelnya masih terlihat). Filter clip yang sama dengan Kirim
+    // membuang bentuk isi ScrollArea tengah yang memang sengaja
+    // tergambar melewati viewport gulirnya.
+    // Hanya fill opak yang dihitung: rect bayangan kartu (alpha < 255,
+    // ter-offset +5 dari kartu) sengaja melewati dasar kartu beberapa px
+    // dan bukan bagian tata letak yang harus dimuat panel.
+    fn bawah_terdalam(s: &Shape, m: &mut f32) {
+        match s {
+            Shape::Vec(v) => {
+                for x in v {
+                    bawah_terdalam(x, m);
+                }
+            }
+            Shape::Rect(r) if r.fill.a() == 255 => *m = m.max(r.rect.max.y),
+            Shape::Text(t) => *m = m.max(t.pos.y + t.galley.size().y),
+            _ => {}
+        }
+    }
+    let mut bawah = 0.0f32;
+    for c in &shapes {
+        if c.clip_rect == clip {
+            bawah_terdalam(&c.shape, &mut bawah);
+        }
+    }
+    assert!(
+        bawah <= h.screen.max.y + 1.0,
+        "bentuk terbawah (dasar kartu aksi) meluap keluar layar: bawah={bawah} layar={:?}",
+        h.screen
+    );
+
     // Kotak teks adalah bagian terakhir wilayah gulir tengah: gulir
     // roda mouse di atas komposer membawanya ke dalam viewport.
     h.frame_with(vec![Event::PointerMoved(Pos2::new(640.0, 220.0))]);

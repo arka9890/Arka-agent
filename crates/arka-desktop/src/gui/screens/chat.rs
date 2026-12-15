@@ -54,8 +54,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, colors: &ClayColors) {
     // anti-klip. Jaminan Kirim/Stop tetap tergambar adalah ScrollArea
     // tengah di `input_bar`: isi yang bertumbuh bergulir di sana, baris
     // aksi selalu terpaku di dalam panel. Basis 176 (dulu 120) menutup
-    // isi minimum tata letak baru (kotak teks di wilayah gulir + kartu
-    // aksi terpaku ≈ 170) supaya panel langsung stabil di tinggi ini
+    // isi minimum tata letak baru (kotak teks 40·s di wilayah gulir +
+    // kartu aksi 124·s+8 + SP_SM 8 ≈ 164·s+16 < cadangan 184·s di semua
+    // FontScale 0,85–1,15) supaya panel langsung stabil di tinggi ini
     // sejak frame pertama dan daftar pesan tidak bergeser sesudahnya.
     let reserve = (176.0 + composer_extra_height(ui, state)) * theme::scale_of(ui.ctx());
     egui::TopBottomPanel::bottom("chat-composer")
@@ -958,21 +959,32 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
     // estimasi `composer_extra_height`.
     //
     // Tinggi maksimum scroll = tinggi panel yang tersedia saat layout
-    // dikurangi cadangan baris aksi, difloor 48 (kotak teks 40 + margin)
-    // supaya kotak teks tetap punya ruang minimum walau panel sedang
-    // kecil (frame pertama panel masih memakai cadangan `min_height`,
-    // lihat `show`) — floor rendah menjaga jaminan Kirim tetap masuk
-    // panel bahkan di jendela sangat pendek. `TextEdit` multiline
+    // dikurangi cadangan baris aksi, difloor 48·s (kotak teks 40·s +
+    // margin). Floor hanya mengikat bila avail < cadangan+48·s; di bawah
+    // itu viewport gulir tetap 48·s dan kelebihan ruang ditanggung baris
+    // centang di bawah Kirim (Kirim berakhir hanya ~68·s+4 di bawah
+    // ScrollArea), bukan tombolnya — panel degeneratif <~200px memang
+    // tidak muat semuanya. `TextEdit` multiline
     // di egui 0.32 memang mengalokasikan tinggi seluruh isinya
     // (`desired_inner_size.y = galley.size().y.max(desired_height)` di
     // builder.rs), tetapi di dalam ScrollArea alokasi itu adalah isi
     // guliran: ScrollArea sendiri tidak pernah melebihi `max_height`,
     // sisanya tergulir.
     let scale = theme::scale_of(ui.ctx());
-    // Cadangan baris aksi terpaku: margin kartu 32 + tombol 36 + spasi +
-    // baris centang, dibulatkan ke atas — estimasi inilah satu-satunya
-    // angka yang menjaga Kirim tetap di dalam panel, jadi sengaja longgar.
-    let action_reserve = 104.0 * scale;
+    // Cadangan baris aksi terpaku di bawah ScrollArea, dijumlah dari
+    // komponen tata letak nyatanya (s = scale; SP_XS = 4 tak berskala):
+    // item_spacing 8·s ×3 (dua mengelilingi SP_XS sebelum kartu di panel,
+    // satu antar baris di dalam kartu) + SP_XS 4×2 (sebelum kartu + di
+    // dalam kartu) + margin dalam kartu 16·s×2 + baris tombol 36·s
+    // + baris centang 32·s (spacing.interact_size.y) = 124·s + 8.
+    // Round 1 mengukur ini di harness: cadangan 128·s masih meluapkan
+    // dasar kartu 3px melewati clip panel pada skenario cap 400px
+    // (aktual terukur ≈131px pada s=1, cocok dengan 124·s+8).
+    // Dibulatkan ke 136·s + 8: slack 12·s untuk pembulatan/varians
+    // skala font di semua FontScale 0,85–1,15. Angka inilah yang menjaga
+    // SELURUH kartu aksi (termasuk baris centang di bawah Kirim) tetap
+    // di dalam panel.
+    let action_reserve = 136.0 * scale + 8.0;
     let scroll_max = (ui.available_height() - action_reserve).max(48.0 * scale);
     let busy = running(state);
     let mut enter_send = false;
