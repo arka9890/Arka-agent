@@ -119,6 +119,7 @@ fun ChatScreen(vm: MainViewModel) {
     val ocBusy by vm.ocBusy.collectAsState()
     val ocPendingPermission by vm.ocPendingPermission.collectAsState()
     val ocPendingQuestion by vm.ocPendingQuestion.collectAsState()
+    val ocFormSubmittingKey by vm.ocFormSubmittingKey.collectAsState()
     val ocSessions by vm.ocSessions.collectAsState()
     val ocSessionId by vm.ocSessionId.collectAsState()
     val ocStatus by vm.opencodeStatus.collectAsState()
@@ -307,7 +308,11 @@ fun ChatScreen(vm: MainViewModel) {
                         OpenCodeMessageList(
                             messages = ocMessages,
                             modifier = Modifier.fillMaxSize(),
-                            busy = ocBusy,
+                            // "Berpikir…" hanya untuk turn sesi ini (fix
+                            // round 1 / Minor-9): _ocBusy global bisa
+                            // stale dari turn sesi lain yang selesai di
+                            // latar / masih jalan di sesi lain.
+                            busy = ocBusy && vm.isOcTurnForCurrent(),
                             sessionKey = "$currentId|$ocSessionId",
                             onReplyClick = { item ->
                                 ocReplyingTo = item
@@ -404,6 +409,8 @@ fun ChatScreen(vm: MainViewModel) {
                         OpenCodeFormCard(
                             form = form,
                             onSubmit = { answers -> vm.answerOpenCodeQuestion(answers) },
+                            submitting = ocFormSubmittingKey ==
+                                "${form.sessionId}:${form.id}",
                         )
                     }
                 }
@@ -970,8 +977,16 @@ private fun MessageList(
             onJumpConsumed()
             return@LaunchedEffect
         }
+        // Clamp terhadap layout terukur saat ini (fix round 1 /
+        // Minor-7d): daftar bisa menyusut sejak idx dihitung.
+        val totalNow = listState.layoutInfo.totalItemsCount
+        if (totalNow <= 0) {
+            onJumpConsumed()
+            return@LaunchedEffect
+        }
+        val target = OcListScroll.clampTarget(idx, totalNow)
         highlightedId = id
-        listState.animateScrollToItem(idx)
+        listState.animateScrollToItem(target)
         kotlinx.coroutines.delay(1400)
         if (highlightedId == id) highlightedId = null
         onJumpConsumed()
@@ -1004,18 +1019,30 @@ private fun MessageList(
         sessionId, messages.size, messages.lastOrNull()?.id, lastContent.length,
         activity.size, liveIndex, autoScroll, highlightedId,
     ) {
-        if (!autoScroll || highlightedId != null) return@LaunchedEffect
+        if (!autoScroll) return@LaunchedEffect
+        if (highlightedId != null) {
+            // Fix round 1 / Minor-7a: lompatan kutipan selama landing
+            // awal menghormati targetnya — tandai sudah-landing di
+            // sini supaya efek sesudah highlight bersih tidak melompat
+            // ke bawah menimpanya.
+            if (messages.isNotEmpty()) landedFor = sessionId
+            return@LaunchedEffect
+        }
         val target = if (liveIndex >= 0) liveIndex else messages.lastIndex
         if (target < 0) return@LaunchedEffect
         val landing = messages.isNotEmpty() && landedFor != sessionId
-        if (!landing && !atBottom) return@LaunchedEffect
         // Tunggu layout memuat item target lalu clamp ke total terukur
         // (kelas S-1); lompatan INSTAN untuk landing maupun follow.
+        // atBottom dibaca SESUDAH tunggu layout (fix round 1 /
+        // Minor-7b): gulir naik selama menunggu tidak lagi ditarik
+        // balik oleh keputusan follow yang diambil sebelum tunggu.
         snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > target }
         val clamped = OcListScroll.clampTarget(target, listState.layoutInfo.totalItemsCount)
         if (clamped < 0) return@LaunchedEffect
         if (landing) landedFor = sessionId
-        listState.scrollToItem(clamped)
+        if (landing || atBottom) {
+            listState.scrollToItem(clamped)
+        }
     }
 
     // SelectionContainer: teks bisa dipilih/dicopy dengan long-press sistem,

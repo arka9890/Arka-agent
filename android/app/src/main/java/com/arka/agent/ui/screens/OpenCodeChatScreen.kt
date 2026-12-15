@@ -243,6 +243,10 @@ fun OpenCodeMessageList(
     // keying sesi via remember{} penghasil LazyListState baru.
     val listState = remember(sessionKey) { LazyListState() }
     var landedFor by remember(sessionKey) { mutableStateOf<String?>(null) }
+    // Penjaga landing untuk sessionKey null (fix round 1 / Minor-7c):
+    // default API tanpa key tetap boleh landing SEKALI, bukan tidak
+    // pernah (landedFor null == sessionKey null) atau setiap poll.
+    var landedOnce by remember { mutableStateOf(false) }
     // Baris "Berpikir…" (AND-T6 / M-12): string sama dengan bubble inti.
     val showThinking = busy && (messages.isEmpty() || messages.lastOrNull()?.kind == "user")
     val lastItem = messages.lastOrNull()
@@ -266,8 +270,11 @@ fun OpenCodeMessageList(
         snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > target0 }
         val target = OcListScroll.clampTarget(target0, listState.layoutInfo.totalItemsCount)
         if (target < 0) return@LaunchedEffect
-        val landing = landedFor != sessionKey
-        if (landing) landedFor = sessionKey
+        val landing = if (sessionKey == null) !landedOnce else landedFor != sessionKey
+        if (landing) {
+            landedFor = sessionKey
+            landedOnce = true
+        }
         if (landing || atBottom) {
             listState.scrollToItem(target, Int.MAX_VALUE)
         }
@@ -314,6 +321,7 @@ fun OpenCodeMessageList(
 fun OpenCodeFormCard(
     form: OpenCodeFormUi,
     onSubmit: (Map<String, List<String>>) -> Unit,
+    submitting: Boolean = false,
 ) {
     var texts by remember(form.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var selections by remember(form.id) { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
@@ -373,11 +381,15 @@ fun OpenCodeFormCard(
             // bersih bila server menerima, sisi VM).
             Button(
                 onClick = { onSubmit(answers) },
-                enabled = !OcFormAnswers.hasMissingRequired(form.fields, answers),
+                enabled = !submitting &&
+                    !OcFormAnswers.hasMissingRequired(form.fields, answers),
             ) {
                 Text(tr("Jawab", "Answer", "回答"))
             }
-            OutlinedButton(onClick = { onSubmit(emptyMap()) }) {
+            OutlinedButton(
+                onClick = { onSubmit(emptyMap()) },
+                enabled = !submitting,
+            ) {
                 Text(tr("Lewati", "Skip", "スキップ"))
             }
         }

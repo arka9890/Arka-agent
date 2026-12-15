@@ -252,13 +252,18 @@ class OcPollDecisionTest {
     @Test
     fun rustHttp404IsDefinitive() {
         assertTrue(OcHttpError.isNotFound("HTTP 404 Not Found: session not found"))
-        assertTrue(OcHttpError.isNotFound("404"))
+        assertTrue(OcHttpError.isNotFound("HTTP 404"))
     }
 
     @Test
     fun transportAndOtherErrorsAreNot404() {
         assertFalse(OcHttpError.isNotFound("Server OpenCode tidak terjangkau: timeout"))
         assertFalse(OcHttpError.isNotFound("HTTP 500 Internal Server Error: x"))
+        // Fix round 1 / Minor-1: hanya awalan kontrak Rust yang sah —
+        // "404" telanjang dan "HTTP 404" di tengah snippet bukan 404.
+        assertFalse(OcHttpError.isNotFound("404"))
+        assertFalse(OcHttpError.isNotFound("HTTP 500 Internal Server Error: HTTP 404 Not Found"))
+        assertFalse(OcHttpError.isNotFound("gagal: HTTP 404 Not Found: x"))
         assertFalse(OcHttpError.isNotFound(null))
         assertFalse(OcHttpError.isNotFound(""))
     }
@@ -360,6 +365,11 @@ class OcPollDecisionTest {
         val n = listOf(field("skor", type = "number", required = true))
         assertTrue(OcFormAnswers.hasMissingRequired(n, mapOf("skor" to listOf("abc"))))
         assertFalse(OcFormAnswers.hasMissingRequired(n, mapOf("skor" to listOf("0"))))
+        // Fix round 1 / Minor-5: non-finite ter-parse sebagai Double
+        // tapi adalah belum-terjawab (JSONObject.put menolaknya).
+        assertTrue(OcFormAnswers.hasMissingRequired(n, mapOf("skor" to listOf("NaN"))))
+        assertTrue(OcFormAnswers.hasMissingRequired(n, mapOf("skor" to listOf("Infinity"))))
+        assertTrue(OcFormAnswers.hasMissingRequired(n, mapOf("skor" to listOf("1e999"))))
 
         val i = listOf(field("jumlah", type = "integer", required = true))
         assertTrue(OcFormAnswers.hasMissingRequired(i, mapOf("jumlah" to listOf("1.5"))))
@@ -391,6 +401,17 @@ class OcPollDecisionTest {
             "banyak" to listOf(""),
         )
         assertTrue(OcFormAnswers.buildValues(fields, junk).isEmpty())
+        // Fix round 1 / Minor-5: non-finite diomit, tidak pernah
+        // mencapai JSONObject.put(Double) yang melempar.
+        assertTrue(
+            OcFormAnswers.buildValues(fields, mapOf("angka" to listOf("NaN"))).isEmpty()
+        )
+        assertTrue(
+            OcFormAnswers.buildValues(fields, mapOf("angka" to listOf("Infinity"))).isEmpty()
+        )
+        assertTrue(
+            OcFormAnswers.buildValues(fields, mapOf("angka" to listOf("1e999"))).isEmpty()
+        )
     }
 
     @Test
