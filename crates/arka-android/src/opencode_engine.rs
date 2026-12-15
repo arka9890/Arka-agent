@@ -189,24 +189,36 @@ fn serve_log_paths() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-/// Apakah file ada DAN non-empty? (syarat kandidat log MINOR-5).
-fn log_candidate_nonempty(path: &std::path::Path) -> bool {
-    fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+/// State satu kandidat log (MINOR-5/N-2): (ada dan non-empty, mtime).
+/// Satu kali metadata per path.
+fn log_candidate_state(path: &std::path::Path) -> (bool, Option<SystemTime>) {
+    match fs::metadata(path) {
+        Ok(m) => (m.is_file() && m.len() > 0, m.modified().ok()),
+        Err(_) => (false, None),
+    }
 }
 
-/// Pilihan murni kandidat log (MINOR-5): primary yang non-empty menang;
-/// bila tidak, alternate yang non-empty; bila keduanya tidak, primary
+/// Pilihan murni kandidat log. MINOR-5: satu kandidat non-empty → yang
+/// itu. N-2: KEDUA kandidat non-empty → yang mtime-nya PALING BARU
+/// menang (tie / mtime tak terbaca → primary): sesudah toggle mode GPU,
+/// log basi non-empty di path primary mode baru tidak boleh membayangi
+/// log run berjalan di path alternate. Keduanya kosong/hilang → primary
 /// (read_log_tail atasnya menghasilkan "" seperti perilaku lama).
 fn pick_log_candidate<'a>(
     primary: &'a std::path::Path,
     primary_nonempty: bool,
+    primary_mtime: Option<SystemTime>,
     alternate: &'a std::path::Path,
     alternate_nonempty: bool,
+    alternate_mtime: Option<SystemTime>,
 ) -> &'a std::path::Path {
-    if primary_nonempty || !alternate_nonempty {
-        primary
-    } else {
-        alternate
+    match (primary_nonempty, alternate_nonempty) {
+        (true, true) => match (primary_mtime, alternate_mtime) {
+            (Some(p), Some(a)) if a > p => alternate,
+            _ => primary,
+        },
+        (false, true) => alternate,
+        _ => primary,
     }
 }
 
@@ -240,15 +252,19 @@ fn read_log_tail(path: &std::path::Path, max_chars: usize) -> String {
 }
 
 fn log_tail(max_chars: usize) -> String {
-    // MINOR-5: fallback silang mode GPU — path primer mode aktif; bila
-    // hilang/kosong, path mode sebaliknya bila ada isinya.
+    // MINOR-5 + N-2: fallback silang mode GPU; bila kedua path berisi,
+    // yang paling baru dimodifikasi yang menang.
     match serve_log_paths() {
         Some((primary, alternate)) => {
+            let (p_nonempty, p_mtime) = log_candidate_state(&primary);
+            let (a_nonempty, a_mtime) = log_candidate_state(&alternate);
             let chosen = pick_log_candidate(
                 &primary,
-                log_candidate_nonempty(&primary),
+                p_nonempty,
+                p_mtime,
                 &alternate,
-                log_candidate_nonempty(&alternate),
+                a_nonempty,
+                a_mtime,
             );
             read_log_tail(chosen, max_chars)
         }
@@ -786,6 +802,12 @@ fn install_inner<F: FnMut(i32, &str)>(
         // Foreign/Absent → binary file tidak dipakai kita, lanjut.
         // Di jalur update() server sudah distop sebelum install_inner
         // (dan update() tidak memegang kunci ini), probe Absent di sini.
+        // N-1: emit progress SEBELUM mengambil START_LOCK — closure
+        // progress menyeberang ke Kotlin (JniEvents); handler yang
+        // re-enter secara sinkron akan deadlock pada mutex non-reentrant
+        // ini, dan handler jinak pun memperpanjang masa pegang kunci.
+        // Callback TIDAK BOLEH PERNAH berjalan di bawah START_LOCK.
+        progress(95, "Mengekstrak engine…");
         let extract_result = {
             let _guard = lock_recover(start_lock());
             if probe_port(current_port()) == PortProbe::Ours {
@@ -795,7 +817,6 @@ fn install_inner<F: FnMut(i32, &str)>(
                     )
                 })?;
             }
-            progress(95, "Mengekstrak engine…");
             extract_binary(&archive, &binary)
         };
         let _ = fs::remove_file(&archive);
@@ -2340,14 +2361,30 @@ mod tests {
 
     #[test]
     fn pilih_kandidat_log_fallback_mode() {
-        // MINOR-5: primary non-empty menang; primary kosong/hilang →
-        // alternate non-empty; keduanya kosong → primary (hasil "").
+        // MINOR-5 + N-2: satu non-empty → yang itu; keduanya non-empty →
+        // mtime terbaru menang, tie → primary; keduanya kosong → primary.
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let t = |secs: u64| Some(UNIX_EPOCH + Duration::from_secs(secs));
         let p = std::path::Path::new("/primer.log");
         let a = std::path::Path::new("/alt.log");
-        assert_eq!(pick_log_candidate(p, true, a, true), p);
-        assert_eq!(pick_log_candidate(p, false, a, true), a);
-        assert_eq!(pick_log_candidate(p, true, a, false), p);
-        assert_eq!(pick_log_candidate(p, false, a, false), p);
+        let pick = |pe: bool, pm: Option<SystemTime>, ae: bool, am: Option<SystemTime>| {
+            pick_log_candidate(p, pe, pm, a, ae, am)
+        };
+        // Keduanya non-empty: primary lebih baru → primary.
+        assert_eq!(pick(true, t(200), true, t(100)), p);
+        // Keduanya non-empty: alternate lebih baru (toggle GPU, log run
+        // berjalan di path lama) → alternate, bukan primary basi.
+        assert_eq!(pick(true, t(100), true, t(200)), a);
+        // Tie mtime → primary.
+        assert_eq!(pick(true, t(100), true, t(100)), p);
+        // mtime tak terbaca salah satu → primary.
+        assert_eq!(pick(true, None, true, t(200)), p);
+        assert_eq!(pick(true, t(100), true, None), p);
+        // Satu kosong (perilaku lama tak berubah).
+        assert_eq!(pick(false, t(999), true, t(1)), a);
+        assert_eq!(pick(true, t(1), false, t(999)), p);
+        // Keduanya kosong/hilang → primary.
+        assert_eq!(pick(false, None, false, None), p);
     }
 
     #[test]
