@@ -383,11 +383,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             OPENCODE_LOCAL_PROVIDER_ID
 
     /**
-     * Dipanggil UI saat sesi provider lokal dibuka: pastikan engine sehat
-     * di workspace sesi ini, muat sesi OpenCode yang terpetakan, dan
-     * segarkan daftar model dari server.
+     * Dipanggil UI saat sesi provider lokal dibuka: muat sesi OpenCode
+     * yang terpetakan dan segarkan daftar model dari server — hanya
+     * bila server sudah sehat di workspace sesi ini. Membuka/menampilkan
+     * sesi tidak menyalakan server kecuali [startServer] (pemilihan
+     * provider lokal yang disengaja); jalur kirim yang menyalakan.
      */
-    fun onLocalProviderSessionShown() {
+    fun onLocalProviderSessionShown(startServer: Boolean = false) {
         // Turn lama yang selesai saat sesi lain tampil meninggalkan
         // _ocBusy=true (finally-nya digerbang sesi); pulihkan di sini.
         if (!ocSendInFlight) _ocBusy.value = false
@@ -430,26 +432,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val loadSid = sidToLoad
         viewModelScope.launch {
+            // Tampil pasif (mis. kembali ke tab Chat) TIDAK menyalakan
+            // server: muat riwayat + segarkan daftar hanya bila server
+            // sudah sehat di workspace sesi ini. Start hanya dari jalur
+            // kirim, tombol mulai eksplisit, dan pemilihan provider
+            // lokal yang disengaja ([startServer]).
             val res = ensureOpenCodeServerForWorkspace(
                 desiredWs,
                 excludeOwnerArkaId = null,
+                startIfNeeded = startServer,
             )
-            if (res == OcEnsureResult.DEFERRED) {
-                notify(
-                    "Memindahkan server OpenCode ditunda: turn OpenCode lain masih berjalan.",
-                )
-            }
+            if (res != OcEnsureResult.READY) return@launch
             if (loadSid != null &&
                 _currentSessionId.value == arkaId &&
                 _ocSessionId.value == loadSid
             ) {
                 loadOpenCodeMessages(
-                    allowNotFoundClear = res == OcEnsureResult.READY,
+                    allowNotFoundClear = true,
                 )
             }
+            refreshOpenCodeSessions(selectFirst = false)
+            refreshOpenCodeModels()
         }
-        refreshOpenCodeSessions(selectFirst = false)
-        refreshOpenCodeModels()
     }
 
     /** Pilih OpenCode lokal sebagai provider sesi saat ini. */
@@ -459,7 +463,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             OPENCODE_LOCAL_PROVIDER_ID,
             cur?.model?.takeIf { it.contains('/') } ?: "",
         )
-        onLocalProviderSessionShown()
+        // Pemilihan eksplisit lewat dropdown adalah niat menyalakan:
+        // server boleh start + riwayat/daftar model dimuat sekarang.
+        onLocalProviderSessionShown(startServer = true)
     }
 
     /** Segarkan daftar model dari server OpenCode (`GET /api/model`). */
@@ -816,16 +822,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun newSession(workspace: String = "") = viewModelScope.launch {
         val provider = _providers.value.firstOrNull { it.isDefault } ?: _providers.value.firstOrNull()
-        // Sesi baru mewarisi provider sesi sekarang: kalau sedang di
-        // OpenCode lokal, sesi baru juga OpenCode lokal (bukan default Arka).
-        val current = _sessions.value.firstOrNull { it.id == _currentSessionId.value }
-        val inheritLocal = current?.providerId == OPENCODE_LOCAL_PROVIDER_ID
+        // Sesi baru SELALU mulai dari provider default, bukan mewarisi
+        // provider sesi yang sedang dibuka: warisan OpenCode lokal
+        // membuat chat baru diam-diam terkunci ke engine lokal (dan
+        // servernya menyala saat tab Chat dibuka) padahal pengguna
+        // tidak memilihnya untuk sesi baru. Provider lokal tetap bisa
+        // dipilih eksplisit lewat dropdown model di header.
         runCatching {
             val ws = workspace.ifBlank { repo.newSessionWorkspace() }
             val s = repo.createSession(
                 "Sesi baru",
-                if (inheritLocal) OPENCODE_LOCAL_PROVIDER_ID else provider?.id,
-                if (inheritLocal) current?.model else provider?.model,
+                provider?.id,
+                provider?.model,
                 ws,
             )
             // Tunggu daftar sesi terisi dulu supaya UI tidak sempat menampilkan
@@ -1574,6 +1582,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun ensureOpenCodeServerForWorkspace(
         desired: String,
         excludeOwnerArkaId: String?,
+        startIfNeeded: Boolean = true,
     ): OcEnsureResult {
         var startedBusy = false
         try {
@@ -1582,6 +1591,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 ?: return OcEnsureResult.SKIPPED
             if (!st.installed) return OcEnsureResult.SKIPPED
             if (st.healthy && st.workspace == desired) return OcEnsureResult.READY
+            // Tampil pasif (tab Chat dibuka / sesi ditampilkan): jangan
+            // menyalakan server hanya karena layar dibuka. Start hanya
+            // dari jalur kirim dan tombol mulai eksplisit.
+            if (!startIfNeeded) return OcEnsureResult.SKIPPED
             val turnInFlight = (ocSendInFlight || ocTurnOwnerArkaId != null) &&
                 ocTurnOwnerArkaId != excludeOwnerArkaId
             val serverWs = OcWorkspaceDefer.effectiveServerWorkspace(
