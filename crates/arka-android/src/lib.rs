@@ -1347,6 +1347,12 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeTurnEnd<'local>(
     }
 }
 
+/// Batas atas timeout HTTP JNI (B-M13): 900 dtk = maksimum tunggu
+/// server-side milik askOpenCode di Kotlin; pemanggil yang mau lebih
+/// cepat mengirim nilai lebih kecil. Tanpa clamp, thread IO Kotlin bisa
+/// terblokir tanpa batas dari Rust.
+const OPENCODE_HTTP_TIMEOUT_MAX_SECS: u64 = 900;
+
 /// Satu permintaan HTTP ke server OpenCode lokal (basic auth ditambahkan
 /// di Rust). Mengembalikan body apa adanya; error HTTP menjadi exception
 /// berisi status + cuplikan body dari server.
@@ -1363,7 +1369,12 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_opencodeHttp<'local>(
     let path = ju::arg_str(&mut env, &path);
     let body = ju::arg_str(&mut env, &body);
     json_result(&mut env, || {
-        opencode_engine::http(&method, &path, &body, timeout_secs.max(1) as u64)
+        opencode_engine::http(
+            &method,
+            &path,
+            &body,
+            (timeout_secs.max(1) as u64).min(OPENCODE_HTTP_TIMEOUT_MAX_SECS),
+        )
     })
 }
 

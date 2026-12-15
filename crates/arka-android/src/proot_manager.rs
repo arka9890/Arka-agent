@@ -167,13 +167,61 @@ fn verify_sha256(path: &Path) -> Result<bool, String> {
     Ok(format!("{:x}", hasher.finalize()) == ROOTFS_SHA256)
 }
 
+/// Batas stall unduhan (B-M5): tidak ada byte baru selama ini = unduhan
+/// macet, walau koneksi TCP belum putus. Reqwest 0.12.28 blocking TIDAK
+/// punya `read_timeout` (hanya `timeout` total + `connect_timeout` di
+/// `blocking::ClientBuilder`; `read_timeout` hanya ada di builder async),
+/// jadi stall ditangani dengan thread pembaca + `recv_timeout` di loop
+/// utama — persis pola stream reader `run_capture`.
+pub(crate) const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_POLL: Duration = Duration::from_millis(500);
+
+/// Keputusan murni (tanpa jaringan): apakah unduhan macet karena tidak ada
+/// kemajuan sejak `last_progress`?
+pub(crate) fn download_stalled(last_progress: Instant, now: Instant) -> bool {
+    now.duration_since(last_progress) >= DOWNLOAD_STALL_TIMEOUT
+}
+
+/// Jalankan body respons blocking di thread pembaca sendiri dan kirim
+/// chunk lewat channel TERBATAS (64). Baca error dikirim sekali sebagai
+/// `Err` lalu thread selesai; EOF = channel tertutup tanpa `Err`.
+/// Bila pemanggil menyerah (cancel/stall), receiver di-drop: thread yang
+/// sedang macet di `read()` socket tertinggal sampai TCP menyerah, tapi
+/// tidak pernah memblokir pemanggil (semantik abandon seperti reader
+/// `run_capture`); kiriman berikutnya gagal di channel tertutup.
+pub(crate) fn spawn_body_reader(
+    mut resp: reqwest::blocking::Response,
+    err_label: &str,
+) -> std::sync::mpsc::Receiver<Result<Vec<u8>, String>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(64);
+    let label = err_label.to_string();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match resp.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("{label}: {e}")));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
 fn download(ev: &dyn Events, cancel: &AtomicBool, dest: &Path) -> Result<(), String> {
     ev.progress(0, "Mengunduh Ubuntu 24…");
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut resp = client
+    let resp = client
         .get(ROOTFS_URL)
         .send()
         .map_err(|e| format!("Gagal mengunduh rootfs: {e}"))?;
@@ -186,44 +234,74 @@ fn download(ev: &dyn Events, cancel: &AtomicBool, dest: &Path) -> Result<(), Str
     let total = resp.content_length().unwrap_or(0);
     let part = dest.with_extension("part");
     let mut out = fs::File::create(&part).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 64 * 1024];
+    // B-M5: body dibaca thread pembaca; loop utama menunggu chunk dengan
+    // recv_timeout supaya cancel tetap responsif dan stall terdeteksi
+    // (blocking read() langsung tidak punya batas baca). Hasher sha256
+    // diumpan dari chunk yang diterima di loop utama, streaming.
+    let rx = spawn_body_reader(resp, "Unduhan terputus");
+    let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut last_pct = -1i32;
+    let mut last_progress = Instant::now();
+    let mut stream_err: Option<String> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(out);
+            drop(rx);
             let _ = fs::remove_file(&part);
             return Err("Dibatalkan".into());
         }
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| format!("Unduhan terputus: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        written += n as u64;
-        if total > 0 {
-            // 0..65% untuk unduhan; sisanya ekstraksi + tools.
-            let pct = ((written as f64 / total as f64) * 65.0) as i32;
-            if pct != last_pct {
-                last_pct = pct;
-                ev.progress(
-                    pct,
-                    &format!(
-                        "Mengunduh Ubuntu 24… {} / {} MB",
-                        written / 1024 / 1024,
-                        total / 1024 / 1024
-                    ),
-                );
+        match rx.recv_timeout(DOWNLOAD_POLL) {
+            Ok(Ok(chunk)) => {
+                out.write_all(&chunk).map_err(|e| e.to_string())?;
+                hasher.update(&chunk);
+                written += chunk.len() as u64;
+                last_progress = Instant::now();
+                if total > 0 {
+                    // 0..65% untuk unduhan; sisanya ekstraksi + tools.
+                    let pct = ((written as f64 / total as f64) * 65.0) as i32;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        ev.progress(
+                            pct,
+                            &format!(
+                                "Mengunduh Ubuntu 24… {} / {} MB",
+                                written / 1024 / 1024,
+                                total / 1024 / 1024
+                            ),
+                        );
+                    }
+                }
             }
+            Ok(Err(e)) => {
+                stream_err = Some(e);
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if download_stalled(last_progress, Instant::now()) {
+                    drop(out);
+                    drop(rx);
+                    let _ = fs::remove_file(&part);
+                    return Err(format!(
+                        "Unduhan rootfs berhenti tanpa kemajuan selama {} detik; \
+                         periksa koneksi lalu coba lagi.",
+                        DOWNLOAD_STALL_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    if let Some(e) = stream_err {
+        drop(out);
+        let _ = fs::remove_file(&part);
+        return Err(e);
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
 
     ev.progress(66, "Memeriksa checksum rootfs…");
-    if !verify_sha256(&part)? {
+    if format!("{:x}", hasher.finalize()) != ROOTFS_SHA256 {
         let _ = fs::remove_file(&part);
         return Err("Checksum rootfs tidak cocok — unduhan korup, silakan coba lagi.".into());
     }
@@ -1159,7 +1237,26 @@ pub fn desktop_status() -> Result<String, String> {
         .iter()
         .any(|p| rootfs.join(p).is_file());
     let xfce = rootfs.join("usr/bin/startxfce4").is_file();
-    let running = !lock_recover(desktop_children()).is_empty();
+    // B-M11: status tidak boleh berbohong selamanya — child yang sudah
+    // mati di-reap (try_wait) dan dibuang dari tracking (folder tmp-nya
+    // dibersihkan seperti stop_desktop); hanya child yang terbukti masih
+    // hidup yang membuat status "running".
+    let running = {
+        let mut guard = lock_recover(desktop_children());
+        let mut alive: Vec<(std::process::Child, PathBuf)> = Vec::new();
+        for (child, tmp) in guard.drain(..) {
+            let mut child = child;
+            match child.try_wait() {
+                Ok(None) => alive.push((child, tmp)),
+                _ => {
+                    let _ = fs::remove_dir_all(&tmp);
+                }
+            }
+        }
+        let running = !alive.is_empty();
+        *guard = alive;
+        running
+    };
     Ok(json!({
         "ubuntu": installed,
         "vnc_installed": vnc,
@@ -1296,6 +1393,11 @@ pub fn start_desktop() -> Result<String, String> {
                    -rfbport 5901 -localhost yes -ac -SecurityTypes None -desktop Arka \
                    > /tmp/arka-vnc.log 2>&1";
     let vnc = spawn_daemon(vnc_cmd)?;
+    // B-M11: catat child VNC di tracking SEGERA setelah spawn — sebelum
+    // probe port / spawn WM — supaya jalur gagal "tidak siap" di bawah
+    // (stop_desktop) benar-benar menjangkau proses ini, bukan membocorkan
+    // VNC yatim yang menahan port 5901.
+    lock_recover(desktop_children()).push(vnc);
     std::thread::sleep(Duration::from_secs(2));
 
     // Pastikan port benar-benar terbuka sebelum UI mulai menghubungkan viewer.
@@ -1362,7 +1464,8 @@ pub fn start_desktop() -> Result<String, String> {
         "export DISPLAY=:1; exec /usr/bin/startxfce4 > /tmp/arka-wm.log 2>&1"
     };
     let wm = spawn_daemon(prefix)?;
-    lock_recover(desktop_children()).extend([vnc, wm]);
+    // VNC sudah tercatat sejak spawn (B-M11); WM menyusul di sini.
+    lock_recover(desktop_children()).push(wm);
     Ok(json!({
         "port": 5901,
         "width": 1024,
@@ -1489,7 +1592,8 @@ impl Shell for ProotShell {
 #[cfg(test)]
 mod tests {
     use super::{
-        daemon_env_plan, libs_ready_cached, proc_stat_state, send_abandon_aware, Utf8Decoder,
+        daemon_env_plan, download_stalled, libs_ready_cached, proc_stat_state,
+        send_abandon_aware, Utf8Decoder, DOWNLOAD_STALL_TIMEOUT,
     };
     use std::sync::Mutex;
 
@@ -1606,6 +1710,24 @@ mod tests {
         assert_eq!(proc_stat_state(""), None);
         assert_eq!(proc_stat_state("tanpa kurung sama sekali"), None);
         assert_eq!(proc_stat_state("123 (proot)"), None);
+    }
+
+    #[test]
+    fn stall_unduhan_atas_batas_waktu() {
+        use std::time::{Duration, Instant};
+        // B-M5: keputusan stall murni — di bawah batas bukan stall, tepat
+        // di/se lewat batas adalah stall.
+        let now = Instant::now();
+        assert!(!download_stalled(now, now));
+        assert!(!download_stalled(
+            now - (DOWNLOAD_STALL_TIMEOUT - Duration::from_secs(1)),
+            now
+        ));
+        assert!(download_stalled(now - DOWNLOAD_STALL_TIMEOUT, now));
+        assert!(download_stalled(
+            now - (DOWNLOAD_STALL_TIMEOUT + Duration::from_secs(60)),
+            now
+        ));
     }
 
     #[test]
