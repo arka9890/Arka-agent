@@ -3175,6 +3175,22 @@ impl AppState {
     }
 
     pub fn oc_cancel_login(&mut self, ctx: &eframe::egui::Context) {
+        // Cancel-vs-poll (T9 round 1, Minor-2): poll OAuth yang sedang
+        // berjalan bisa mendarat sesudah attempt dicabut di sini, dan
+        // jalur Complete+gagal-restart-nya memasang ulang penanda untuk
+        // attempt yang sudah dibuang. Selama poll berjalan, jangan cabut
+        // attempt — beri tahu user untuk mengulang cancel sesudah poll
+        // mendarat (paling lama satu timeout http).
+        if self.oc.oauth_attempt.is_some()
+            && self.oc.is_running(crate::ocengine::JobKind::OAuthPoll)
+        {
+            self.notify(self.tr(
+                "Tunggu poll login selesai dulu, lalu batalkan lagi.",
+                "Wait for the login poll to finish first, then cancel again.",
+                "ログインのポーリングが終わるのを待ってから、もう一度キャンセルしてください。",
+            ));
+            return;
+        }
         let Some(att) = self.oc.oauth_attempt.take() else {
             return;
         };

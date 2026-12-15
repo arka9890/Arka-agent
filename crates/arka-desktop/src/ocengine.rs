@@ -2630,6 +2630,12 @@ pub struct OAuthAttempt {
     pub instructions: String,
     pub mode: String,
     pub integration_id: String,
+    /// Workspace yang ditangkap saat begin (T9 fix round 1): poll memakai
+    /// workspace ini untuk lookup penanda dan restart, bukan workspace
+    /// sesi yang sedang aktif saat poll jalan — sesi bisa berpindah di
+    /// belakang attempt yang masih hidup. Kosong hanya pada jalur
+    /// constructor lain; poll lalu jatuh ke workspace param-nya.
+    pub workspace: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2707,6 +2713,24 @@ fn clear_oauth_pending_restart_for_attempt(attempt_id: &str) {
     let mut slot = lock_recover(oauth_pending_restart_slot());
     if slot.as_ref().is_some_and(|m| m.attempt_id == attempt_id) {
         *slot = None;
+    }
+}
+
+/// Workspace efektif satu poll OAuth (T9 fix round 1), sebagai fungsi
+/// murni supaya tabelnya bisa diuji: workspace yang ditangkap attempt
+/// saat begin selalu menang atas param poll (param UI adalah workspace
+/// sesi yang sedang aktif — sesi bisa berpindah di belakang attempt yang
+/// hidup, dan restart yang menyasar workspace baru akan gagal engage
+/// dengan penanda lama). Param hanya fallback bila attempt tidak membawa
+/// workspace (constructor lain). Keduanya di-trim seperti helper penanda;
+/// keduanya kosong menghasilkan `""` (workspace global, semantik
+/// `start_for_workspace("")`).
+fn effective_poll_workspace(attempt_workspace: &str, param_workspace: &str) -> String {
+    let attempt_ws = attempt_workspace.trim();
+    if !attempt_ws.is_empty() {
+        attempt_ws.to_string()
+    } else {
+        param_workspace.trim().to_string()
     }
 }
 
@@ -3043,6 +3067,9 @@ pub fn begin_oauth() -> Result<OAuthAttempt, String> {
         instructions: str_of(&v, "instructions"),
         mode,
         integration_id: integ.id,
+        // Diisi `begin_oauth_for_workspace` (satu-satunya pemanggil):
+        // begin_oauth tidak tahu workspace pemanggilnya.
+        workspace: String::new(),
     })
 }
 
@@ -3050,7 +3077,12 @@ pub fn begin_oauth() -> Result<OAuthAttempt, String> {
 /// workspace sesi aktif supaya lokasi integrasinya benar.
 pub fn begin_oauth_for_workspace(workspace: &str) -> Result<OAuthAttempt, String> {
     start_for_workspace(workspace)?;
-    let attempt = begin_oauth()?;
+    let mut attempt = begin_oauth()?;
+    // Tangkap workspace attempt sekarang (T9 round 1): poll sesudahnya
+    // memakai workspace ini untuk restart, bukan workspace sesi yang
+    // kebetulan aktif saat poll jalan. Trim sama seperti helper penanda
+    // dan `start_for_workspace_as`.
+    attempt.workspace = workspace.trim().to_string();
     // Titik mulai attempt baru (C-I9/T9): sisa restart login sebelumnya
     // yang belum tuntas digantikan attempt ini, yang poll-nya sendiri
     // akan menyelesaikan pemuatan kredensial — penanda lama dicabut di
@@ -3142,7 +3174,16 @@ pub fn oauth_cancel(attempt: &OAuthAttempt) -> Result<(), String> {
 /// sini — tombol Stop Setelan dan stop di `update()` adalah aksi
 /// eksplisit pengguna dan sengaja tidak digerbang.
 pub fn oauth_poll_and_restart(attempt: &OAuthAttempt, workspace: &str) -> Result<OAuthPoll, String> {
-    let ws = workspace.trim();
+    // Workspace efektif (T9 round 1): workspace tertangkap attempt menang
+    // atas param. Param yang diteruskan UI adalah workspace sesi yang
+    // sedang aktif SAAT poll jalan; tanpa ini, pindah sesi di belakang
+    // attempt yang hidup membuat lookup penanda meleset (jalur penanda
+    // tidak engage, poll menanyai server mati) dan restart sesudah
+    // Complete menyasar workspace yang salah. Semua lookup penanda,
+    // set/clear penanda, dan `start_for_workspace` di bawah memakai
+    // workspace efektif ini — bukan param mentah.
+    let ws_owned = effective_poll_workspace(&attempt.workspace, workspace);
+    let ws = ws_owned.as_str();
     let marker_set = oauth_pending_restart_for(ws).is_some();
     let auth = if marker_set {
         // Jalur penanda: JANGAN tanya status auth — server bisa sedang
@@ -4098,5 +4139,34 @@ mod tests {
         set_oauth_pending_restart("ws-a", "att-2");
         clear_oauth_pending_restart();
         assert!(oauth_pending_restart_for("ws-a").is_none());
+        // Simulasi poll sesudah pindah sesi (T9 round 1), di level
+        // resolver+helper penanda (executor butuh jaringan/proses):
+        // param poll adalah workspace sesi aktif sekarang (ws-b),
+        // attempt membawa workspace tertangkapnya (ws-a) — jalur penanda
+        // harus engage untuk ws-a, bukan ws-b.
+        set_oauth_pending_restart("ws-a", "att-3");
+        let effective = effective_poll_workspace("ws-a", "ws-b");
+        assert_eq!(effective, "ws-a");
+        assert!(
+            oauth_pending_restart_for(&effective).is_some(),
+            "jalur penanda harus engage untuk workspace attempt"
+        );
+        assert!(oauth_pending_restart_for("ws-b").is_none());
+        clear_oauth_pending_restart();
+        assert!(oauth_pending_restart_for("ws-a").is_none());
+    }
+
+    #[test]
+    fn tabel_workspace_poll_efektif() {
+        // T9 round 1: workspace attempt menang atas param yang berbeda.
+        assert_eq!(effective_poll_workspace("ws-a", "ws-b"), "ws-a");
+        assert_eq!(effective_poll_workspace("  ws-a  ", "ws-b"), "ws-a");
+        assert_eq!(effective_poll_workspace("ws-a", "ws-a"), "ws-a");
+        // Attempt kosong/whitespace: fallback ke param (constructor lain).
+        assert_eq!(effective_poll_workspace("", "ws-b"), "ws-b");
+        assert_eq!(effective_poll_workspace("   ", "  ws-b "), "ws-b");
+        // Keduanya kosong: "" (workspace global di start_for_workspace).
+        assert_eq!(effective_poll_workspace("", ""), "");
+        assert_eq!(effective_poll_workspace("  ", " "), "");
     }
 }
