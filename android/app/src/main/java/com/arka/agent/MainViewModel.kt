@@ -287,10 +287,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * jadi [_ocBusy] bisa tertinggal `true` setelah turn selesai di latar;
      * tanda ini yang dipakai untuk mengenali kondisi basi itu (di
      * [onLocalProviderSessionShown] dan pintu masuk [sendOpenCodeChat])
-     * supaya tidak terkunci selamanya.
+     * supaya tidak terkunci selamanya. Dikosongkan TERAKHIR di finally
+     * turn — sesudah `opencodeTurnEnd` — supaya kirim berikutnya
+     * (Begin berikutnya) tidak pernah menyusul End turn sebelumnya yang
+     * masih antre (serialisasi Begin/End registry Rust).
      */
     @Volatile
     private var ocSendInFlight = false
+
+    /**
+     * Cermin optimistis mapping OC yang tulis DB-nya belum terkonfirmasi
+     * snapshot settings berikutnya. Dipakai [mergePendingOcMappingMirrors]
+     * supaya muat ulang settings tidak menghapus cermin kunci lain yang
+     * snapshot-nya diambil sebelum tulis DB kunci itu mendarat. Semua
+     * akses di thread utama (aksi UI + viewModelScope).
+     */
+    private val pendingOcMappingMirrors = mutableMapOf<String, String>()
 
     // OpenCode lokal bukan mode terpisah lagi: ia satu provider
     // (OPENCODE_LOCAL_PROVIDER_ID) yang dipilih per sesi lewat dropdown
@@ -332,7 +344,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // sesi ini belum punya percakapan OpenCode sendiri (null).
             val derived = OcSessionRouting.resolveShownOcSessionId(
                 mapped = _settings.value["oc_session_for_$arkaId"],
-                currentOcId = _ocSessionId.value,
             )
             if (derived != _ocSessionId.value) {
                 _ocSessionId.value = derived
@@ -1302,12 +1313,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // Polling dipilih daripada SSE untuk potongan pertama ini karena jalur
     // request/response yang sudah ada; UI tetap terasa live.
 
+    /**
+     * Segarkan daftar sesi OpenCode dari server.
+     *
+     * [selectFirst] hanya berlaku tanpa konteks sesi Arka berjalan
+     * (`_currentSessionId == null`, jalur layar standalone): sesi pertama
+     * server boleh mengisi slot. Dengan sesi Arka aktif, slot dimiliki
+     * penurunan mapping di [onLocalProviderSessionShown] — memilih sesi
+     * pertama server di sini akan menimpa percakapan sesi itu (C-1).
+     */
     fun refreshOpenCodeSessions(selectFirst: Boolean = true) = viewModelScope.launch {
         runCatching {
             val raw = repo.opencodeHttp("GET", "/api/session?limit=50&order=desc", "", 30)
             val parsed = parseOpenCodeSessions(raw)
             _ocSessions.value = parsed
-            if (selectFirst && _ocSessionId.value == null) {
+            if (selectFirst && _ocSessionId.value == null && _currentSessionId.value == null) {
                 parsed.firstOrNull()?.id?.let { id ->
                     _ocSessionId.value = id
                     loadOpenCodeMessages()
@@ -1325,8 +1345,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun persistOcSessionMapping(arkaId: String, ocSessionId: String) {
         val key = "oc_session_for_$arkaId"
+        pendingOcMappingMirrors[key] = ocSessionId
         _settings.value = _settings.value + (key to ocSessionId)
         updateSetting(key, ocSessionId)
+    }
+
+    /**
+     * Gabungkan snapshot settings dari DB dengan cermin optimistis
+     * mapping OC yang belum terkonfirmasi: kunci yang nilai DB-nya sudah
+     * sama dengan cermin dibuang dari antrean, kunci lain ditimpa cermin
+     * (dan dipertahankan sampai muat ulang yang snapshot-nya melihat
+     * nilai DB yang sama). Tanpa ini, snapshot yang diambil sebelum
+     * tulis DB kunci lain mendarat menghapus cermin kunci itu.
+     */
+    private fun mergePendingOcMappingMirrors(dbSettings: Map<String, String>): Map<String, String> {
+        if (pendingOcMappingMirrors.isEmpty()) return dbSettings
+        val merged = dbSettings.toMutableMap()
+        val entries = pendingOcMappingMirrors.entries.iterator()
+        while (entries.hasNext()) {
+            val (key, mirrorValue) = entries.next()
+            if (dbSettings[key] == mirrorValue) {
+                entries.remove()
+            } else {
+                merged[key] = mirrorValue
+            }
+        }
+        return merged
     }
 
     fun selectOpenCodeSession(id: String) {
@@ -1368,14 +1412,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         val q = text.trim()
         if (q.isEmpty()) return
-        // Satu turn OpenCode dalam satu waktu (global): kirim dari sesi
-        // lain selagi turn sesi sebelumnya berjalan ditolak, bukan
-        // memulai poll paralel yang menulis ke slot global yang sama.
-        if (_ocBusy.value && !ocSendInFlight) _ocBusy.value = false
-        if (_ocBusy.value) {
+        // Satu turn OpenCode dalam satu waktu (global), terserialisasi
+        // penuh terhadap lifecycle turn sebelumnya: selama turn lain
+        // masih in-flight (termasuk sampai `opencodeTurnEnd`-nya selesai
+        // di finally), kirim ditolak di sini — tidak ada yang dimulai
+        // atau ditangkap. Ini yang menjamin Begin turn berikutnya tidak
+        // pernah mendahului End turn sebelumnya untuk id yang sama.
+        if (ocSendInFlight) {
             notify("Chat OpenCode lain masih berjalan. Tunggu selesai atau hentikan dulu.")
             return
         }
+        // Baru bila tidak ada turn berjalan: _ocBusy yang tertinggal
+        // `true` adalah basi (finally turn latar digerbang sesi) dan
+        // dipulihkan di sini.
+        if (_ocBusy.value) _ocBusy.value = false
         _ocBusy.value = true
         ocSendInFlight = true
         ocInterrupt = false
@@ -1387,13 +1437,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 // Petakan sesi Arka -> sesi OpenCode supaya satu sesi chat
                 // Arka selalu membuka percakapan OpenCode yang sama.
+                // Sid dihitung lokal dulu (mapping sesi asal > slot >
+                // buat baru); slot global hanya ditulis bila sesi asal
+                // masih tampil, supaya prep kirim turn latar tidak
+                // menanamkan percakapannya ke sesi yang sedang dibuka.
                 val arkaId = capturedArkaId
-                if (_ocSessionId.value == null && arkaId != null) {
-                    _settings.value["oc_session_for_$arkaId"]
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { _ocSessionId.value = it }
+                val mappedSid = arkaId?.let {
+                    _settings.value["oc_session_for_$it"]?.takeIf { v -> v.isNotBlank() }
                 }
-                sid = _ocSessionId.value ?: createOpenCodeSessionInternal(capturedArkaId)
+                sid = mappedSid ?: _ocSessionId.value ?: createOpenCodeSessionInternal(capturedArkaId)
+                if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
+                    _ocSessionId.value = sid
+                }
                 // Terapkan model sesi (bentuk providerID/modelID) di server.
                 val entry = _sessions.value.firstOrNull { it.id == arkaId }
                     ?.model?.takeIf { it.contains('/') }
@@ -1450,14 +1505,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 repo.opencodeHttp("POST", "/api/session/$sid/prompt", bodyObj.toString(), 30)
                 val deadline = System.currentTimeMillis() + 900_000
+                // Loop terus berjalan di server setelah pengguna pindah
+                // sesi (tidak dibatalkan), tetapi tulis UI hanya berlaku
+                // bila sesi asal masih tampil DAN percakapan yang
+                // ditampilkan masih sesi ini. Dievaluasi ulang tiap tulis.
+                fun appliesNow() = OcSessionRouting.shouldApplyOcWrite(
+                    capturedArkaId, _currentSessionId.value,
+                ) && _ocSessionId.value == sid
                 while (!ocInterrupt && System.currentTimeMillis() < deadline) {
-                    // Loop terus berjalan di server setelah pengguna
-                    // pindah sesi (tidak dibatalkan), tetapi tulis UI
-                    // hanya berlaku bila sesi asal masih tampil DAN
-                    // percakapan yang ditampilkan masih sesi ini.
-                    fun appliesNow() = OcSessionRouting.shouldApplyOcWrite(
-                        capturedArkaId, _currentSessionId.value,
-                    ) && _ocSessionId.value == sid
                     runCatching { fetchOpenCodeMessages(sid) }
                         .onSuccess { if (appliesNow()) _ocMessages.value = it }
                     val perm = runCatching { fetchOpenCodePermission(sid) }.getOrNull()
@@ -1477,35 +1532,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 runCatching { fetchOpenCodeMessages(sid) }
-                    .onSuccess { msgs ->
-                        if (OcSessionRouting.shouldApplyOcWrite(
-                                capturedArkaId, _currentSessionId.value,
-                            ) && _ocSessionId.value == sid
-                        ) {
-                            _ocMessages.value = msgs
-                        }
-                    }
+                    .onSuccess { msgs -> if (appliesNow()) _ocMessages.value = msgs }
             } catch (e: Exception) {
-                notify(e.message ?: "Gagal mengirim ke OpenCode")
-            } finally {
-                ocSendInFlight = false
-                // Siklus hidup _ocBusy/pending hanya tulis bila sesi asal
-                // masih tampil: finally turn lama tidak boleh menghapus
-                // pending turn sesi yang sedang dibuka. Bila sudah pindah,
-                // _ocBusy tertinggal true secara sadar — dipulihkan oleh
-                // !ocSendInFlight di onLocalProviderSessionShown/pintu
-                // masuk kirim berikutnya. Tulis UI dilakukan SEBELUM
-                // TurnEnd (titik suspend) supaya finally ini tidak pernah
-                // membersihkan busy turn baru yang sempat dimulai sesudah
-                // gerbang di sini lolos.
+                // Error turn latar tidak muncul di sesi depan.
                 if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
-                    _ocBusy.value = false
-                    _ocPendingPermission.value = null
-                    _ocPendingQuestion.value = null
+                    notify(e.message ?: "Gagal mengirim ke OpenCode")
                 }
-                if (capturedArkaId != null) {
-                    runCatching { repo.opencodeTurnEnd(capturedArkaId) }
-                        .onFailure { Log.e("MainViewModel", "opencodeTurnEnd gagal", it) }
+            } finally {
+                // Urutan serialisasi Begin/End: tulis UI digerbang sesi,
+                // lalu TurnEnd, dan `ocSendInFlight=false` TERAKHIR dalam
+                // finally-nya sendiri. Pintu masuk kirim menolak selama
+                // in-flight, jadi Begin(n+1) ter-dispatch ketat sesudah
+                // End(n) selesai — End(n) yang antre tidak bisa lagi
+                // menghapus registrasi turn yang lebih baru (id sama).
+                // Bila sudah pindah sesi, _ocBusy tertinggal true secara
+                // sadar; dipulihkan !ocSendInFlight di
+                // onLocalProviderSessionShown/pintu masuk kirim berikutnya.
+                try {
+                    if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
+                        _ocBusy.value = false
+                        _ocPendingPermission.value = null
+                        _ocPendingQuestion.value = null
+                    }
+                    if (capturedArkaId != null) {
+                        runCatching { repo.opencodeTurnEnd(capturedArkaId) }
+                            .onFailure { Log.e("MainViewModel", "opencodeTurnEnd gagal", it) }
+                    }
+                } finally {
+                    ocSendInFlight = false
                 }
                 refreshOpenCodeSessions(selectFirst = false)
             }
@@ -2259,7 +2313,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun updateSetting(key: String, value: String) = viewModelScope.launch {
         runCatching {
             repo.setSetting(key, value)
-            _settings.value = repo.settings()
+            _settings.value = mergePendingOcMappingMirrors(repo.settings())
         }.onFailure { notify(it.message ?: "Gagal menyimpan pengaturan") }
     }
 
@@ -2284,7 +2338,7 @@ object OcSessionRouting {
      * artinya sesi ini belum punya percakapan OpenCode sendiri),
      * terlepas dari sesi yang sedang terpasang di slot global.
      */
-    fun resolveShownOcSessionId(mapped: String?, currentOcId: String?): String? =
+    fun resolveShownOcSessionId(mapped: String?): String? =
         mapped?.takeIf { it.isNotBlank() }
 
     /**

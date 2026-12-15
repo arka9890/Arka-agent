@@ -16,39 +16,34 @@ class OcSessionRoutingTest {
     // ------------------------------------------------ resolveShownOcSessionId
 
     @Test
-    fun resolveMappedEqualsCurrentKeepsCurrent() {
+    fun resolveMappedReturnsMapped() {
         assertEquals(
             "oc-a",
-            OcSessionRouting.resolveShownOcSessionId(mapped = "oc-a", currentOcId = "oc-a"),
+            OcSessionRouting.resolveShownOcSessionId(mapped = "oc-a"),
         )
     }
 
     @Test
-    fun resolveMappedDiffersDerivesMapped() {
+    fun resolveOtherMappedReturnsOther() {
         assertEquals(
             "oc-b",
-            OcSessionRouting.resolveShownOcSessionId(mapped = "oc-b", currentOcId = "oc-a"),
+            OcSessionRouting.resolveShownOcSessionId(mapped = "oc-b"),
         )
     }
 
     @Test
-    fun resolveMappedBlankDerivesNullEvenWhenCurrentExists() {
-        assertNull(OcSessionRouting.resolveShownOcSessionId(mapped = "", currentOcId = "oc-a"))
-        assertNull(OcSessionRouting.resolveShownOcSessionId(mapped = "   ", currentOcId = "oc-a"))
+    fun resolveMappedBlankDerivesNull() {
+        assertNull(OcSessionRouting.resolveShownOcSessionId(mapped = ""))
+    }
+
+    @Test
+    fun resolveMappedWhitespaceDerivesNull() {
+        assertNull(OcSessionRouting.resolveShownOcSessionId(mapped = "   "))
     }
 
     @Test
     fun resolveMappedAbsentDerivesNull() {
-        assertNull(OcSessionRouting.resolveShownOcSessionId(mapped = null, currentOcId = "oc-a"))
-        assertNull(OcSessionRouting.resolveShownOcSessionId(mapped = null, currentOcId = null))
-    }
-
-    @Test
-    fun resolveCurrentNullWithMappedDerivesMapped() {
-        assertEquals(
-            "oc-a",
-            OcSessionRouting.resolveShownOcSessionId(mapped = "oc-a", currentOcId = null),
-        )
+        assertNull(OcSessionRouting.resolveShownOcSessionId(mapped = null))
     }
 
     // ------------------------------------------------ shouldApplyOcWrite
