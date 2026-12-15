@@ -16,7 +16,7 @@ use crate::proot_manager::lock_recover;
 use arka_core::{paths, settings};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -172,15 +172,41 @@ fn serve_log_host_path(
     }
 }
 
-/// Resolusi path host log serve untuk jalur nyata (dipakai `log_tail`).
-/// Path yang sama yang ditulis redirect guest-side saat spawn.
-fn serve_log_path() -> Option<PathBuf> {
+/// Pasangan (path mode-GPU-aktif sekarang, path mode sebaliknya) sebagai
+/// fallback silang MINOR-5: mode GPU bisa berubah di antara spawn server
+/// dan pembacaan log (atau virgl tmp terikat berbeda), sehingga log nyata
+/// bisa berada di path mode lain. Folder virgl dihitung tanpa membuat
+/// folder — keberadaan file yang menentukan pilihan.
+fn serve_log_paths() -> Option<(PathBuf, PathBuf)> {
     let rootfs = paths::rootfs().ok()?;
+    let virgl = paths::data_dir().ok()?.join("virgl").join("tmp");
+    let gpu_path = serve_log_host_path(&rootfs, &virgl, true);
+    let plain_path = serve_log_host_path(&rootfs, &virgl, false);
     if proot_manager::gpu_active() {
-        let virgl = proot_manager::virgl_tmp_dir().ok()?;
-        Some(serve_log_host_path(&rootfs, &virgl, true))
+        Some((gpu_path, plain_path))
     } else {
-        Some(serve_log_host_path(&rootfs, &rootfs, false))
+        Some((plain_path, gpu_path))
+    }
+}
+
+/// Apakah file ada DAN non-empty? (syarat kandidat log MINOR-5).
+fn log_candidate_nonempty(path: &std::path::Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Pilihan murni kandidat log (MINOR-5): primary yang non-empty menang;
+/// bila tidak, alternate yang non-empty; bila keduanya tidak, primary
+/// (read_log_tail atasnya menghasilkan "" seperti perilaku lama).
+fn pick_log_candidate<'a>(
+    primary: &'a std::path::Path,
+    primary_nonempty: bool,
+    alternate: &'a std::path::Path,
+    alternate_nonempty: bool,
+) -> &'a std::path::Path {
+    if primary_nonempty || !alternate_nonempty {
+        primary
+    } else {
+        alternate
     }
 }
 
@@ -214,8 +240,18 @@ fn read_log_tail(path: &std::path::Path, max_chars: usize) -> String {
 }
 
 fn log_tail(max_chars: usize) -> String {
-    match serve_log_path() {
-        Some(p) => read_log_tail(&p, max_chars),
+    // MINOR-5: fallback silang mode GPU — path primer mode aktif; bila
+    // hilang/kosong, path mode sebaliknya bila ada isinya.
+    match serve_log_paths() {
+        Some((primary, alternate)) => {
+            let chosen = pick_log_candidate(
+                &primary,
+                log_candidate_nonempty(&primary),
+                &alternate,
+                log_candidate_nonempty(&alternate),
+            );
+            read_log_tail(chosen, max_chars)
+        }
         None => String::new(),
     }
 }
@@ -264,27 +300,39 @@ fn classify_stored_pw(stored: Option<&str>, protected: bool) -> StoredPw {
     }
 }
 
-/// Baca password tersimpan bila ada (termasuk migrasi plaintext sekali
-/// jalan). `None` = belum ada / tidak terbaca dan pemanggil harus
-/// generate baru (di bawah PASSWORD_LOCK).
+/// Keputusan murni atas hasil `unprotect` nilai terproteksi (MINOR-2):
+/// Ok(non-kosong) → password itu; Err atau Ok(kosong) → Err PROPAGASI.
+/// Jalur Err TIDAK PERNAH menghasilkan password baru: pemanggil gagal
+/// terlihat pada percobaan ini, nilai tersimpan tidak disentuh, dan
+/// percobaan berikutnya mencoba `unprotect` lagi — hiccup Keystore
+/// sementara pulih sendiri, invalidasi permanen gagal-retryable, bukan
+/// rotasi-diam-diam yang membuat server yatim tak terjangkau.
+fn resolve_unprotected(result: Result<String, String>) -> Result<String, String> {
+    match result {
+        Ok(pw) if !pw.trim().is_empty() => Ok(pw),
+        Ok(_) => Err("Password server terproteksi terbaca kosong dari SecretStore".to_string()),
+        Err(e) => Err(format!("Gagal membuka password server dari SecretStore: {e}")),
+    }
+}
+
+/// Baca password tersimpan (termasuk migrasi plaintext sekali jalan).
+/// `Ok(None)` = belum ada sama sekali → pemanggil generate baru (di bawah
+/// PASSWORD_LOCK). `Err` = nilai terproteksi ada tapi tidak terbaca
+/// (MINOR-2: propagasi, TANPA overwrite, TANPA generate/rotate).
 ///
 /// Migrasi (B-M3): nilai plaintext lama di-`protect` dulu; HANYA bila
 /// protect berhasil DAN hasilnya berbeda dari plaintext (store sungguhan,
 /// bukan Noop host) nilai settings ditimpa ciphertext — plaintext lama
 /// hilang dari DB hanya sesudah store menerima salinannya. Bila protect
 /// gagal / store Noop, plaintext settings tetap dipakai (fallback).
-/// Nilai terproteksi yang gagal di-`unprotect` (mis. kunci Keystore
-/// hilang) dianggap tidak terbaca → generate baru ditimpa; server lama
-/// yang masih memakai password lama akan gagal probe lalu di-respawn
-/// machinery start yang ada.
-fn read_stored_password() -> Option<String> {
+fn read_stored_password() -> Result<Option<String>, String> {
     let stored = settings::get(SERVER_PASSWORD_KEY);
     let protected = stored
         .as_deref()
         .map(arka_core::secret::is_protected)
         .unwrap_or(false);
     match classify_stored_pw(stored.as_deref(), protected) {
-        StoredPw::Empty => None,
+        StoredPw::Empty => Ok(None),
         StoredPw::Plain(pw) => {
             if let Ok(enc) = arka_core::secret::protect(&pw) {
                 if enc != pw {
@@ -294,12 +342,12 @@ fn read_stored_password() -> Option<String> {
                     let _ = settings::set(SERVER_PASSWORD_KEY, &enc);
                 }
             }
-            Some(pw)
+            Ok(Some(pw))
         }
-        StoredPw::Protected(enc) => match arka_core::secret::unprotect(&enc) {
-            Ok(pw) if !pw.trim().is_empty() => Some(pw),
-            _ => None,
-        },
+        StoredPw::Protected(enc) => {
+            let pw = resolve_unprotected(arka_core::secret::unprotect(&enc))?;
+            Ok(Some(pw))
+        }
     }
 }
 
@@ -321,12 +369,15 @@ fn store_server_password(pw: &str) -> Result<(), String> {
 /// bukan kredensial jaringan. Entropi dari `generate_server_password`
 /// tidak berubah.
 fn server_password() -> Result<String, String> {
-    if let Some(p) = read_stored_password() {
+    // MINOR-2: Err unprotect terpropagasi apa adanya (tanpa generate) —
+    // `?` di sini sengaja: attempt ini gagal terlihat, attempt berikutnya
+    // mencoba unprotect lagi pada nilai tersimpan yang tidak berubah.
+    if let Some(p) = read_stored_password()? {
         return Ok(p);
     }
     let _guard = lock_recover(password_lock());
     // Double-check di bawah kunci: thread lain mungkin sudah mengisi.
-    if let Some(p) = read_stored_password() {
+    if let Some(p) = read_stored_password()? {
         return Ok(p);
     }
     let pw = generate_server_password();
@@ -398,10 +449,18 @@ fn download_url(pkg: &str, version: &str) -> String {
 /// `recv_timeout` ([`proot_manager::spawn_body_reader`]): reqwest 0.12.28
 /// blocking tidak punya `read_timeout`. Hasher sha512 diumpan di loop
 /// utama dari chunk yang diterima, persis seperti streaming semula.
+///
+/// IMPORTANT-2: `send()` (fase header) ikut berjalan di thread pembaca —
+/// stall header terikat batas stall yang sama (30 dtk tanpa item sejak
+/// thread start), bukan menggantung tanpa batas di thread utama.
+///
+/// MINOR-8: `expected` WAJIB (non-optional) — pemanggil fail-closed di
+/// `install_inner` tidak pernah sampai sini tanpa integritas, dan cek
+/// sha512 kini tanpa syarat.
 fn download_pkg(
     pkg: &str,
     url: &str,
-    pinned: Option<&str>,
+    expected: &str,
     target: &std::path::Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(i32, &str),
@@ -410,19 +469,24 @@ fn download_pkg(
         .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Gagal membuat klien unduh: {e}"))?;
-    let resp = client
-        .get(url)
-        .header("User-Agent", "arka-agent-android")
-        .send()
-        .map_err(|e| format!("Gagal mengunduh engine: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} saat mengunduh engine", resp.status()));
-    }
-    let total = resp.content_length();
+    let url = url.to_string();
     let mut file = fs::File::create(target).map_err(|e| e.to_string())?;
-    let rx = proot_manager::spawn_body_reader(resp, "Unduhan engine terputus");
+    let rx = proot_manager::spawn_body_reader("Unduhan engine terputus", move || {
+        let resp = client
+            .get(&url)
+            .header("User-Agent", "arka-agent-android")
+            .send()
+            .map_err(|e| format!("Gagal mengunduh engine: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} saat mengunduh engine", resp.status()));
+        }
+        Ok(resp)
+    });
     let mut hasher = Sha512::new();
     let mut read: u64 = 0;
+    let mut total: Option<u64> = None;
+    // last_progress dimulai saat thread di-spawn: item pertama yang
+    // diharapkan adalah HeadersOk — fase header ikut terikat stall.
     let mut last_progress = Instant::now();
     let mut stream_err: Option<String> = None;
     loop {
@@ -433,7 +497,11 @@ fn download_pkg(
             return Err("Dibatalkan".to_string());
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(Ok(chunk)) => {
+            Ok(proot_manager::BodyItem::HeadersOk(t)) => {
+                total = t;
+                last_progress = Instant::now();
+            }
+            Ok(proot_manager::BodyItem::Chunk(chunk)) => {
                 use std::io::Write;
                 file.write_all(&chunk).map_err(|e| e.to_string())?;
                 hasher.update(&chunk);
@@ -448,7 +516,7 @@ fn download_pkg(
                     }
                 }
             }
-            Ok(Err(e)) => {
+            Ok(proot_manager::BodyItem::Err(e)) => {
                 stream_err = Some(e);
                 break;
             }
@@ -473,11 +541,9 @@ fn download_pkg(
         return Err(e);
     }
     let got = format!("sha512-{}", b64_encode(&hasher.finalize()));
-    if let Some(pinned) = pinned {
-        if !got.eq_ignore_ascii_case(pinned) {
-            let _ = fs::remove_file(target);
-            return Err(format!("Checksum {pkg} tidak cocok (unduhan rusak?)"));
-        }
+    if !got.eq_ignore_ascii_case(expected) {
+        let _ = fs::remove_file(target);
+        return Err(format!("Checksum {pkg} tidak cocok (unduhan rusak?)"));
     }
     if read < 1_000_000 {
         let _ = fs::remove_file(target);
@@ -699,29 +765,39 @@ fn install_inner<F: FnMut(i32, &str)>(
             continue;
         };
         progress(0, "Mengunduh engine OpenCode…");
-        if let Err(e) = download_pkg(pkg, &url, Some(expected), &archive, cancel, &mut progress) {
+        if let Err(e) = download_pkg(pkg, &url, expected, &archive, cancel, &mut progress) {
             last_err = Some(e);
             if cancel.load(Ordering::SeqCst) {
                 return Err("Dibatalkan".to_string());
             }
             continue;
         }
-        // B-M7 (entri langsung JNI opencodeInstall): JANGAN ekstrak
-        // menimpa binary yang sedang dijalankan server kita sendiri.
-        // Probe == Ours → stop() dulu (publik, START_LOCK di dalamnya;
-        // pemanggil install/update tidak memegang kunci itu) dan gagalkan
-        // instalasi bila stop gagal. Foreign/Absent → binary file tidak
-        // dipakai kita, lanjut. Di jalur update() server sudah distop
-        // sebelum install_inner, probe akan Absent di sini.
-        if probe_port(current_port()) == PortProbe::Ours {
-            stop().map_err(|e| {
-                format!(
-                    "Server OpenCode masih berjalan dan gagal dimatikan sebelum ekstraksi engine: {e}"
-                )
-            })?;
-        }
-        progress(95, "Mengekstrak engine…");
-        let extract_result = extract_binary(&archive, &binary);
+        // B-M7 + MINOR-4: JANGAN ekstrak menimpa binary yang sedang
+        // dijalankan server kita sendiri (entri langsung JNI
+        // opencodeInstall). Segmen probe→stop→extract dipegang ATOMIK di
+        // bawah START_LOCK: tanpa itu, start lain bisa menyela antara
+        // probe dan extract dan binary tertimpa di bawah server yang
+        // baru jalan. Unduh/meta di atas SENGAJA di luar kunci (bisa
+        // bermenit-menit). Di dalam kunci: probe == Ours → stop_inner()
+        // langsung (bukan stop() publik — Mutex std tidak reentrant;
+        // stop_inner tidak mengambil START_LOCK, tidak ada deadlock;
+        // extract_binary hanya fs, tidak memanggil start engine). Gagal
+        // stop → instalasi batal dengan Err (guard lepas saat return).
+        // Foreign/Absent → binary file tidak dipakai kita, lanjut.
+        // Di jalur update() server sudah distop sebelum install_inner
+        // (dan update() tidak memegang kunci ini), probe Absent di sini.
+        let extract_result = {
+            let _guard = lock_recover(start_lock());
+            if probe_port(current_port()) == PortProbe::Ours {
+                stop_inner().map_err(|e| {
+                    format!(
+                        "Server OpenCode masih berjalan dan gagal dimatikan sebelum ekstraksi engine: {e}"
+                    )
+                })?;
+            }
+            progress(95, "Mengekstrak engine…");
+            extract_binary(&archive, &binary)
+        };
         let _ = fs::remove_file(&archive);
         if let Err(e) = extract_result {
             last_err = Some(e);
@@ -1134,7 +1210,7 @@ fn http_on_port(
 
 /// Basis slug dari nama bebas: lowercase, non-alphanumeric → `-`,
 /// berupa strip `-` di ujung; nama tanpa karakter valid → "custom".
-/// Murni tanpa dedup (lihat [`dedup_slug`]).
+/// Murni tanpa dedup (lihat [`assign_provider_slugs`]).
 fn slug_base(name: &str) -> String {
     let mut base = String::new();
     for c in name.to_lowercase().chars() {
@@ -1152,26 +1228,48 @@ fn slug_base(name: &str) -> String {
     }
 }
 
-/// Dedup slug deterministik dalam satu run sync (S3): slug pertama bebas
-/// `base`, tabrakan berikutnya `base-2`, `base-3`, … dalam urutan iterasi.
-/// `used` hanya berisi slug yang SUDAH DIBERIKAN run ini (+ builtin yang
-/// di-seed pemanggil), bukan kunci sisa config lama — supaya sync ulang
-/// stabil pada slug yang sama, bukan drift -2/-3 tiap start.
-fn dedup_slug(base: &str, used: &mut HashSet<String>) -> String {
-    let mut slug = base.to_string();
-    let mut n = 2;
-    while used.contains(&slug) {
-        slug = format!("{base}-{n}");
-        n += 1;
+/// Nama env untuk slug final (transformasi yang bisa menabrakkan slug
+/// yang berbeda hanya oleh kapitalisasi — MINOR-3).
+fn env_name_for_slug(slug: &str) -> String {
+    format!("ARKA_{}_API_KEY", slug.to_uppercase().replace('-', "_"))
+}
+
+/// Penugasan slug murni per provider (S3 + MINOR-3): input `(id, base_slug)`.
+/// Urutan dipertimbangkan terurut `(base_slug, provider_id)` sehingga
+/// penugasan per-id IDENTIK untuk urutan list apa pun. Dedup memeriksa
+/// slug final DAN nama env final (sesudah uppercase): kandidat ditolak
+/// bila slug-nya sudah dipakai (builtin yang di-seed di `builtin_slugs`,
+/// atau slug run ini) ATAU nama env-nya sudah dipakai run ini — suffix
+/// `-2`, `-3`, … sampai keduanya bebas. Dua id yang hanya berbeda tanda
+/// baca (basis sama) atau hanya berbeda kapitalisasi (slug beda, env
+/// sama) selalu mendapat pasangan slug/env berbeda.
+fn assign_provider_slugs(
+    items: &[(String, String)],
+    builtin_slugs: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut sorted: Vec<&(String, String)> = items.iter().collect();
+    sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut used_slug: HashSet<String> = builtin_slugs.clone();
+    let mut used_env: HashSet<String> = HashSet::new();
+    let mut out: HashMap<String, String> = HashMap::new();
+    for (id, base) in sorted {
+        let mut slug = base.clone();
+        let mut n = 2;
+        while used_slug.contains(&slug) || used_env.contains(&env_name_for_slug(&slug)) {
+            slug = format!("{base}-{n}");
+            n += 1;
+        }
+        used_slug.insert(slug.clone());
+        used_env.insert(env_name_for_slug(&slug));
+        out.insert(id.clone(), slug);
     }
-    used.insert(slug.clone());
-    slug
+    out
 }
 
 /// Basis slug provider dari id Arka: `arka-<alphanumeric id>` bila id punya
 /// karakter alphanumerik, selain itu slug dari nama. Dua id yang hanya
-/// berbeda tanda baca menghasilkan basis SAMA — dedup di [`dedup_slug`]
-/// yang membedakannya (S3).
+/// berbeda tanda baca menghasilkan basis SAMA — dedup di
+/// [`assign_provider_slugs`] yang membedakannya (S3).
 fn provider_slug_base(id: &str, name: &str) -> String {
     let idchars: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     if idchars.is_empty() {
@@ -1247,6 +1345,116 @@ fn serve_env_pairs(synced: &[(String, String)], pw: &str) -> Vec<(String, String
     envs
 }
 
+/// Strip komentar + trailing comma JSONC secara string-aware (IMPORTANT-1,
+/// tanpa dependensi baru): pindai char per char dengan state in-string /
+/// escape. Di LUAR string: `//…` dibuang sampai newline (newline tetap
+/// dipertahankan), `/*…*/` dibuang (termasuk lintas baris), dan koma yang
+/// hanya diikuti whitespace/komentar lalu `}`/`]` dibuang. Di DALAM string
+/// semuanya verbatim — termasuk `//`, `/*`, dan `\"` yang di-escape.
+/// Hasilnya hanya kandidat parse; pemanggil tetap memvalidasi dengan
+/// `serde_json` dan hanya menerima objek.
+fn strip_jsonc(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        // Di luar string.
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            // Komentar baris: buang sampai (tidak termasuk) newline.
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            // Komentar blok: buang sampai `*/` (atau EOF bila tak tertutup).
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if c == ',' {
+            // Trailing comma? Lihat char bermakna berikutnya, melewati
+            // whitespace dan komentar (tetap string-aware: tanda baca di
+            // dalam string tidak pernah jadi penentu di sini karena kita
+            // hanya mengintip, tidak mengonsumsi, dan string berikutnya
+            // dibaca normal pada iterasi utama).
+            let mut j = i + 1;
+            let trailing: bool = loop {
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < chars.len() && chars[j] == '/' && chars[j + 1] == '/' {
+                    j += 2;
+                    while j < chars.len() && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if j + 1 < chars.len() && chars[j] == '/' && chars[j + 1] == '*' {
+                    j += 2;
+                    while j + 1 < chars.len() && !(chars[j] == '*' && chars[j + 1] == '/') {
+                        j += 1;
+                    }
+                    j = (j + 2).min(chars.len());
+                    continue;
+                }
+                break j < chars.len() && (chars[j] == '}' || chars[j] == ']');
+            };
+            if !trailing {
+                out.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// Parse config existing: strict dulu, lalu lenient JSONC (IMPORTANT-1).
+/// `Some(obj)` = config layak-merge (strict ATAU JSONC); `None` = sungguhan
+/// korup/bukan objek → karantina di pemanggil. Merge ke nilai lenient lalu
+/// ditulis balik sebagai strict JSON menormalkan file (komentar hilang) —
+/// karantina tetap jadi jalur visibilitas untuk yang tidak ter-parse.
+fn parse_config_object(raw: &str) -> Option<serde_json::Map<String, Value>> {
+    let strict = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+    if strict.is_some() {
+        return strict;
+    }
+    let stripped = strip_jsonc(raw);
+    serde_json::from_str::<Value>(&stripped)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+}
+
 /// Path cadangan config korup: `opencode.json.corrupt`, lalu
 /// `.corrupt-1`, `-2`, … yang belum dipakai (B-M4). `exists` diinjeksi
 /// supaya pemilihan nama bisa diuji tanpa filesystem.
@@ -1292,6 +1500,23 @@ fn write_config_atomic(config: &std::path::Path, content: &str) -> Result<(), St
     })
 }
 
+/// Kunci settings jejak karantina config terakhir (IMPORTANT-1): path
+/// cadangan disimpan saat karantina terjadi agar `status_json` tetap
+/// menunjukkannya sesudah restart app; dibersihkan pada sync bersih
+/// berikutnya. Kosong = tidak ada karantina terakhir.
+const CONFIG_QUARANTINED_KEY: &str = "opencode_config_quarantined";
+
+/// Hasil satu sync provider (IMPORTANT-1): pasangan env untuk spawn,
+/// plus path cadangan bila config lama harus dikarantina run ini.
+pub struct SyncOutcome {
+    pub env_pairs: Vec<(String, String)>,
+    pub quarantined: Option<PathBuf>,
+}
+
+fn stored_quarantined() -> Option<String> {
+    settings::get(CONFIG_QUARANTINED_KEY).filter(|s| !s.trim().is_empty())
+}
+
 /// Tulis provider dari tab Provider Arka ke config OpenCode di rootfs.
 ///
 /// Hanya subtree `provider` yang disentuh (merge, bukan timpa). API key
@@ -1299,39 +1524,41 @@ fn write_config_atomic(config: &std::path::Path, content: &str) -> Result<(), St
 /// disuntik sebagai env saat serve dimulai — sama seperti Arkacode.
 /// Mengembalikan pasangan (env, key) untuk disuntikkan ke proses serve.
 ///
-/// B-M4: penulisan atomik (temp + fsync + rename). Config existing yang
-/// TIDAK valid JSON / bukan objek TIDAK lagi menggagalkan sync selamanya:
-/// file dipindahkan ke cadangan `opencode.json.corrupt[-N]` PERTAMA
-/// (tidak pernah dihapus), lalu config baru ditulis dari kosong. Error
-/// IO/serialize sesungguhnya tetap `Err` — pemanggil start kini
-/// mempropagasikannya alih-alih menelan (dulu `unwrap_or_default`).
-pub fn sync_providers() -> Result<Vec<(String, String)>, String> {
+/// B-M4: penulisan atomik (temp + fsync + rename). IMPORTANT-1: config
+/// existing yang valid JSONC (komentar `//`/`/* */`, trailing comma)
+/// diterima via parse lenient dan digabung — menulis balik sebagai
+/// strict JSON MENORMALKAN file (komentar pengguna hilang; itu harga
+/// normalisasi, karantina di bawah adalah jalur visibilitasnya). Hanya
+/// bila strict DAN lenient sama-sama gagal: file dipindahkan ke cadangan
+/// `opencode.json.corrupt[-N]` PERTAMA (tidak pernah dihapus), path
+/// cadangan dicatat di outcome + settings, lalu config baru dari kosong.
+/// Error IO/serialize sesungguhnya tetap `Err`.
+pub fn sync_providers() -> Result<SyncOutcome, String> {
     if !proot_manager::is_installed() {
         return Err("Ubuntu 24 belum dipasang".to_string());
     }
     let providers = arka_core::provider::list()?;
     let config = paths::rootfs()?.join("root/.config/opencode/opencode.json");
+    let mut quarantined: Option<PathBuf> = None;
     let mut root: serde_json::Map<String, serde_json::Value> = match fs::read_to_string(&config) {
-        Ok(raw) if !raw.trim().is_empty() => {
-            match serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-            {
-                Some(obj) => obj,
-                None => {
-                    // Karantina dulu, baru tulis baru: config pengguna
-                    // rusak tidak pernah dihapus diam-diam (B-M4).
-                    let backup = corrupt_backup_path(&config, &|p: &std::path::Path| p.exists());
-                    fs::rename(&config, &backup).map_err(|e| {
-                        format!(
-                            "opencode.json rusak dan gagal dipindahkan ke cadangan {}: {e}",
-                            backup.display()
-                        )
-                    })?;
-                    serde_json::Map::new()
-                }
+        Ok(raw) if !raw.trim().is_empty() => match parse_config_object(&raw) {
+            Some(obj) => obj,
+            None => {
+                // Karantina dulu, baru tulis baru: config pengguna yang
+                // tidak ter-parse dengan cara apa pun tidak pernah
+                // dihapus diam-diam (B-M4/IMPORTANT-1).
+                let backup = corrupt_backup_path(&config, &|p: &std::path::Path| p.exists());
+                fs::rename(&config, &backup).map_err(|e| {
+                    format!(
+                        "opencode.json rusak dan gagal dipindahkan ke cadangan {}: {e}",
+                        backup.display()
+                    )
+                })?;
+                let _ = settings::set(CONFIG_QUARANTINED_KEY, &backup.to_string_lossy());
+                quarantined = Some(backup);
+                serde_json::Map::new()
             }
-        }
+        },
         _ => serde_json::Map::new(),
     };
     let mut prov_map: serde_json::Map<String, serde_json::Value> = root
@@ -1339,28 +1566,33 @@ pub fn sync_providers() -> Result<Vec<(String, String)>, String> {
         .and_then(serde_json::Value::as_object)
         .cloned()
         .unwrap_or_default();
-    // S3: used-set HANYA builtin + slug yang diberikan run ini, dalam
-    // urutan iterasi provider. Bukan kunci prov_map lama — kalau tidak,
-    // slug sync ulang akan drift -2, -3, … setiap start. Slug & env var
-    // sama-sama memakai hasil dedup final.
-    let mut used: HashSet<String> = [
+    // S3 + MINOR-3: penugasan slug per provider id terurut (base, id)
+    // lewat assign_provider_slugs — bukan kunci prov_map lama (kalau
+    // tidak, slug sync ulang drift -2, -3, … setiap start).
+    let builtin_slugs: HashSet<String> = [
         "opencode", "openai", "anthropic", "google", "groq", "openrouter", "mistral",
         "deepseek", "xai",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    let slug_items: Vec<(String, String)> = providers
+        .iter()
+        .filter(|p| !p.base_url.trim().is_empty())
+        .map(|p| (p.id.clone(), provider_slug_base(&p.id, &p.name)))
+        .collect();
+    let slug_by_id = assign_provider_slugs(&slug_items, &builtin_slugs);
 
     let mut env_pairs: Vec<(String, String)> = Vec::new();
     for p in &providers {
         if p.base_url.trim().is_empty() {
             continue;
         }
-        // Slug deterministik dari id provider Arka (dedup S3 bila dua id
-        // hanya berbeda tanda baca): sync berulang menimpa entri yang
-        // sama, bukan menumpuk duplikat baru tiap start.
-        let slug = dedup_slug(&provider_slug_base(&p.id, &p.name), &mut used);
-        let env_name = format!("ARKA_{}_API_KEY", slug.to_uppercase().replace('-', "_"));
+        let slug = slug_by_id
+            .get(&p.id)
+            .cloned()
+            .unwrap_or_else(|| provider_slug_base(&p.id, &p.name));
+        let env_name = env_name_for_slug(&slug);
         let mut models = serde_json::Map::new();
         for m in p.models.iter().chain(std::iter::once(&p.model)) {
             let m = m.trim();
@@ -1399,7 +1631,14 @@ pub fn sync_providers() -> Result<Vec<(String, String)>, String> {
     let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| e.to_string())?;
     write_config_atomic(&config, &format!("{pretty}\n"))?;
-    Ok(env_pairs)
+    if quarantined.is_none() {
+        // Sync bersih: jejak karantina lama tidak lagi relevan.
+        let _ = settings::set(CONFIG_QUARANTINED_KEY, "");
+    }
+    Ok(SyncOutcome {
+        env_pairs,
+        quarantined,
+    })
 }
 
 /// Workspace host yang terakhir dipakai meluncurkan server ("" = global).
@@ -1464,8 +1703,20 @@ fn set_stored_env_hash(hash: &str) {
 /// tidak ada token cancel di jalur ini. Stop yang ditekan selama start
 /// berserialisasi di belakang `START_LOCK` (AND-T1): ia hanya berlaku
 /// sesudah start selesai atau gagal, tidak pernah menyela loop kandidat.
+/// Catatan hasil untuk string sukses start bila config lama dikarantina
+/// run ini (IMPORTANT-1): kosong bila tidak ada karantina.
+fn quarantine_note(q: &Option<PathBuf>) -> String {
+    match q {
+        Some(p) => format!(
+            "; config lama yang tidak terbaca dipindahkan ke {}",
+            p.display()
+        ),
+        None => String::new(),
+    }
+}
+
 fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String> {
-    let mut prefetched_pairs: Option<Vec<(String, String)>> = None;
+    let mut prefetched: Option<SyncOutcome> = None;
     // Server dari sesi app sebelumnya bisa masih hidup sebagai proses yatim
     // (spawn_daemon sengaja tanpa --kill-on-exit). Kalau sehat dengan
     // password kita DAN workspace-nya sama, adopsi saja — jangan spawn
@@ -1476,13 +1727,27 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
             // Sync config tetap dijalankan (file ditulis atomik; server
             // yang jalan membaca ulang config per kebutuhan), lalu hash
             // env yang DIINGINKAN dibandingkan dengan hash spawn terakhir.
-            let pairs = sync_providers()
-                .map_err(|e| format!("Sinkronisasi provider gagal: {e}"))?;
+            // MINOR-1: kegagalan sync di cabang adopsi TIDAK menggagalkan
+            // start — server sehat sudah berjalan; adopsi tetap dilakukan,
+            // hash tidak diperbarui (dicoba lagi pada start berikutnya),
+            // dan kegagalan dilaporkan di string hasil. Jalur spawn di
+            // bawah tetap mempropagasikan Err sync.
+            let outcome = match sync_providers() {
+                Ok(o) => o,
+                Err(e) => {
+                    return Ok(format!(
+                        "Server sudah berjalan di port {} (sinkronisasi provider gagal: \
+                         {e}; konfigurasi lama masih dipakai; dicoba lagi pada start berikut)",
+                        current_port()
+                    ));
+                }
+            };
+            let q_note = quarantine_note(&outcome.quarantined);
             let pw = server_password()?;
-            let desired_hash = env_pairs_hash(&serve_env_pairs(&pairs, &pw));
+            let desired_hash = env_pairs_hash(&serve_env_pairs(&outcome.env_pairs, &pw));
             if stored_env_hash().as_deref() == Some(desired_hash.as_str()) {
                 return Ok(format!(
-                    "Server sudah berjalan di port {}",
+                    "Server sudah berjalan di port {}{q_note}",
                     current_port()
                 ));
             }
@@ -1493,7 +1758,7 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
             if restart_blocked_by(&in_flight_snapshot(), caller) {
                 return Ok(format!(
                     "Server sudah berjalan di port {} (kunci provider berubah; \
-                     server masih memakai kunci lama sampai restart)",
+                     server masih memakai kunci lama sampai restart){q_note}",
                     current_port()
                 ));
             }
@@ -1501,7 +1766,7 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
             // dengan cabang beda-workspace (gate registry SUDAH lewat),
             // stop_inner langsung karena START_LOCK sudah dipegang.
             stop_inner()?;
-            prefetched_pairs = Some(pairs);
+            prefetched = Some(outcome);
         } else {
             // Cabang restart server sehat beda workspace (B-I2): tolak
             // bila ada turn terdaftar selain milik pemanggil, supaya
@@ -1526,10 +1791,12 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
     // server jalan dengan provider basi tanpa laporan). Config korup
     // sudah dikarantina+ditulis ulang oleh sync_providers sendiri;
     // yang tersisa hanyalah kegagalan IO/serialize sungguhan.
-    let env_pairs = match prefetched_pairs {
-        Some(p) => p,
+    let outcome = match prefetched {
+        Some(o) => o,
         None => sync_providers().map_err(|e| format!("Sinkronisasi provider gagal: {e}"))?,
     };
+    let q_note = quarantine_note(&outcome.quarantined);
+    let env_pairs = outcome.env_pairs;
     let synced = env_pairs.len();
     // B-I3: kunci + password TIDAK lagi dibangun menjadi string exports
     // di dalam perintah bash; mereka berjalan sebagai pasangan env proses
@@ -1594,7 +1861,7 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
                 // B-M4: catat hash env spawn sukses untuk deteksi adopsi basi.
                 set_stored_env_hash(&env_hash);
                 return Ok(format!(
-                    "Server berjalan di port {port} ({synced} provider disinkronkan)"
+                    "Server berjalan di port {port} ({synced} provider disinkronkan){q_note}"
                 ));
             }
             if !running() {
@@ -1632,15 +1899,21 @@ pub fn stop() -> Result<String, String> {
 /// Script fallback pembunuhan yatim via scan `/proc` guest (S1): untuk
 /// tiap pid, cmdline di-`tr` NUL→spasi dulu (cmdline kernel berformat
 /// NUL-separated, jadi pola berspasi "opencode serve --port N" hanya
-/// cocok sesudah translasi itu), cocok → `kill <pid>`. Pid shell sendiri
-/// (`$$`) DIKECUALIKAN karena cmdline-nya pasti memuat pola script ini.
-/// Diakhiri `true` agar exit code akhir selalu 0 (hasil per-pid adalah
-/// verifikasi probe di pemanggil, bukan exit code script).
+/// cocok sesudah translasi itu), cocok → `kill <pid>`. Dua pid
+/// DIKECUALIKAN (MINOR-6): shell script ini sendiri (`$$`) dan induknya
+/// (`$PPID`) — keduanya memuat pola script di cmdline-nya. `$PPID` di
+/// bash guest adalah pid proses proot host: `proot_argv_in` mengakhiri
+/// argv dengan `/bin/bash -lc <command>` dan `spawn_proot_in` men-spawn
+/// proot sebagai child langsung, jadi bash adalah tracee proot dan
+/// `$PPID`-nya pid proot di namespace pid yang sama (guest /proc adalah
+/// bind /proc host). Tanpa eksklusi PPID, scan akan membunuh proot yang
+/// menjalankan scan itu sendiri. Diakhiri `true` agar exit code akhir
+/// selalu 0 (hasil per-pid adalah verifikasi probe di pemanggil).
 fn proc_scan_kill_script(port: u16) -> String {
     format!(
         "for d in /proc/[0-9]*; do \
            pid=${{d#/proc/}}; \
-           if [ \"$pid\" != \"$$\" ] && tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null | grep -q \"opencode serve --port {port}\"; then \
+           if [ \"$pid\" != \"$$\" ] && [ \"$pid\" != \"$PPID\" ] && tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null | grep -q \"opencode serve --port {port}\"; then \
              kill \"$pid\" 2>/dev/null || true; \
            fi; \
          done; true"
@@ -1670,6 +1943,10 @@ fn stop_inner() -> Result<String, String> {
     match probe_port(port) {
         PortProbe::Ours => {
             let cancel = AtomicBool::new(false);
+            // MINOR-6: SATU deadline verifikasi dipersenjatai SEBELUM
+            // percobaan pkill — dipakai semua loop verifikasi di cabang
+            // ini (tidak ada deadline kedua sesudah scan).
+            let deadline = Instant::now() + Duration::from_secs(5);
             let pkill_result = proot_manager::run_capture(
                 &format!("pkill -f '[o]pencode serve --port {port}' 2>/dev/null"),
                 &cancel,
@@ -1695,7 +1972,7 @@ fn stop_inner() -> Result<String, String> {
             }
             // B-M1: verifikasi sesudah pembunuhan — beri waktu mati, lalu
             // laporkan gagal bila masih teridentifikasi sebagai ours.
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // (deadline sudah dipersenjatai sebelum pkill, MINOR-6.)
             loop {
                 if probe_port(port) != PortProbe::Ours {
                     return Ok("Server dimatikan".to_string());
@@ -1742,6 +2019,9 @@ pub fn status_json() -> String {
         "version": stored_version(),
         "port": current_port(),
         "workspace": launched_workspace(),
+        // Jejak karantina config terakhir (IMPORTANT-1), persisten
+        // lintas restart app sampai sync bersih berikutnya.
+        "config_quarantined": stored_quarantined(),
         "logTail": log_tail(2000),
     })
     .to_string()
@@ -1750,10 +2030,11 @@ pub fn status_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_serve_command, classify_stored_pw, corrupt_backup_path, dedup_slug,
-        env_pairs_hash, is_opencode_info_payload, parse_http_method, proc_scan_kill_script,
-        provider_slug_base, read_log_tail, restart_blocked_by, serve_env_pairs,
-        serve_log_host_path, StoredPw,
+        assign_provider_slugs, build_serve_command, classify_stored_pw, corrupt_backup_path,
+        env_name_for_slug, env_pairs_hash, is_opencode_info_payload, parse_config_object,
+        parse_http_method, pick_log_candidate, proc_scan_kill_script, provider_slug_base,
+        read_log_tail, resolve_unprotected, restart_blocked_by, serve_env_pairs,
+        serve_log_host_path, strip_jsonc, StoredPw,
     };
     use std::collections::HashSet;
 
@@ -1845,22 +2126,48 @@ mod tests {
     #[test]
     fn slug_tabrakan_tanda_baca_dibedakan() {
         // S3: dua id yang hanya berbeda tanda baca punya basis sama;
-        // dedup dalam urutan iterasi memberi slug + env name berbeda,
-        // dan urutan input yang sama selalu memberi hasil yang sama.
-        let run = || {
-            let mut used: HashSet<String> = ["openai".to_string()].into_iter().collect();
-            let a = dedup_slug(&provider_slug_base("ab-c", "Provider A"), &mut used);
-            let b = dedup_slug(&provider_slug_base("ab_c", "Provider B"), &mut used);
-            (a, b)
-        };
-        let (a, b) = run();
-        assert_eq!(a, "arka-abc");
-        assert_eq!(b, "arka-abc-2");
-        assert_eq!(run(), (a.clone(), b.clone()), "stabil untuk urutan sama");
-        let env = |slug: &str| format!("ARKA_{}_API_KEY", slug.to_uppercase().replace('-', "_"));
-        assert_ne!(env(&a), env(&b));
+        // penugasan memberi slug + env name berbeda. MINOR-3: urutan list
+        // input TIDAK berpengaruh pada penugasan per provider id.
+        let builtins: HashSet<String> = ["openai".to_string()].into_iter().collect();
+        let items = vec![
+            ("ab-c".to_string(), provider_slug_base("ab-c", "Provider A")),
+            ("ab_c".to_string(), provider_slug_base("ab_c", "Provider B")),
+        ];
+        let forward = assign_provider_slugs(&items, &builtins);
+        let mut reversed = items.clone();
+        reversed.reverse();
+        let backward = assign_provider_slugs(&reversed, &builtins);
+        assert_eq!(forward, backward, "urutan list tidak boleh mengubah penugasan");
+        assert_eq!(forward["ab-c"], "arka-abc");
+        assert_eq!(forward["ab_c"], "arka-abc-2");
+        assert_ne!(
+            env_name_for_slug(&forward["ab-c"]),
+            env_name_for_slug(&forward["ab_c"])
+        );
         // Id tanpa alphanumerik jatuh ke slug nama.
         assert_eq!(provider_slug_base("---", "My Provider!"), "my-provider");
+    }
+
+    #[test]
+    fn slug_beda_kapital_mendapat_env_berbeda() {
+        // MINOR-3: id yang hanya berbeda kapitalisasi menghasilkan slug
+        // berbeda TAPI env name sama persis sesudah uppercase — dedup
+        // memeriksa env name final sehingga keduanya tetap terpisah.
+        let builtins: HashSet<String> = HashSet::new();
+        let items = vec![
+            ("AbC".to_string(), provider_slug_base("AbC", "Satu")),
+            ("abc".to_string(), provider_slug_base("abc", "Dua")),
+        ];
+        let assigned = assign_provider_slugs(&items, &builtins);
+        assert_eq!(assigned["AbC"], "arka-AbC");
+        assert_eq!(
+            assigned["abc"], "arka-abc-2",
+            "env ARKA_ABC_API_KEY sudah dipakai arka-AbC"
+        );
+        assert_ne!(
+            env_name_for_slug(&assigned["AbC"]),
+            env_name_for_slug(&assigned["abc"])
+        );
     }
 
     #[test]
@@ -1977,10 +2284,83 @@ mod tests {
     fn script_scan_proc_mengecualikan_shell_sendiri() {
         // S1: script memindai /proc, mengecualikan $$ (cmdline shell ini
         // sendiri memuat pola), dan membunuh pid yang cocok per port.
+        // MINOR-6: $PPID (proot induk) juga dikecualikan.
         let s = proc_scan_kill_script(4097);
         assert!(s.contains("/proc/[0-9]*"), "{s}");
         assert!(s.contains("$$"), "{s}");
+        assert!(s.contains("$PPID"), "{s}");
         assert!(s.contains("opencode serve --port 4097"), "{s}");
         assert!(s.contains("kill \"$pid\""), "{s}");
+    }
+
+    #[test]
+    fn strip_jsonc_string_aware() {
+        // IMPORTANT-1: komentar + trailing comma dibuang di luar string;
+        // isi string (termasuk //, /*, kutip ter-escape) verbatim.
+        let parse = |raw: &str| {
+            serde_json::from_str::<serde_json::Value>(&strip_jsonc(raw))
+                .expect("hasil strip harus ter-parse")
+        };
+        // Komentar baris + blok + trailing comma objek & array.
+        let v = parse(
+            "{\n // komentar baris\n \"a\": 1, /* blok\n lintas baris */ \"b\": [1, 2,],\n}",
+        );
+        assert_eq!(v["a"], 1);
+        assert_eq!(v["b"], serde_json::json!([1, 2]));
+        // Penanda komentar di DALAM string tidak disentuh.
+        let v = parse(r#"{"url": "http://x // bukan komentar /* juga bukan */", "n": 1}"#);
+        assert_eq!(v["url"], "http://x // bukan komentar /* juga bukan */");
+        // Kutip ter-escape: string berlanjut, // sesudahnya tetap di dalam.
+        let v = parse(r#"{"a": "x\" // tetap string", "b": // komentar asli
+            2}"#);
+        assert_eq!(v["a"], "x\" // tetap string");
+        assert_eq!(v["b"], 2);
+        // Trailing comma diikuti komentar lalu } tetap trailing.
+        let v = parse("{\"a\": 1, /* jeda */ }");
+        assert_eq!(v["a"], 1);
+        // Koma non-trailing (diikuti nilai) dipertahankan.
+        let v = parse("{\"a\": 1, \"b\": 2}");
+        assert_eq!(v["b"], 2);
+    }
+
+    #[test]
+    fn parse_config_jsonc_tanpa_karantina() {
+        // IMPORTANT-1: JSONC valid → Some (merge, TANPA karantina);
+        // strict valid → Some; rusak sungguhan/non-objek → None
+        // (satu-satunya pemicu karantina di sync_providers).
+        let jsonc = "{\n  // provider saya\n  \"provider\": { \"x\": {}, },\n}";
+        let obj = parse_config_object(jsonc).expect("JSONC valid harus ter-parse");
+        assert!(obj.contains_key("provider"));
+        let strict = parse_config_object("{\"theme\": \"gelap\"}").expect("strict valid");
+        assert_eq!(strict["theme"], "gelap");
+        assert!(parse_config_object("bukan json {{{").is_none());
+        assert!(parse_config_object("[1, 2, // komentar\n]").is_none(), "bukan objek → None");
+        assert!(parse_config_object("").is_none());
+    }
+
+    #[test]
+    fn pilih_kandidat_log_fallback_mode() {
+        // MINOR-5: primary non-empty menang; primary kosong/hilang →
+        // alternate non-empty; keduanya kosong → primary (hasil "").
+        let p = std::path::Path::new("/primer.log");
+        let a = std::path::Path::new("/alt.log");
+        assert_eq!(pick_log_candidate(p, true, a, true), p);
+        assert_eq!(pick_log_candidate(p, false, a, true), a);
+        assert_eq!(pick_log_candidate(p, true, a, false), p);
+        assert_eq!(pick_log_candidate(p, false, a, false), p);
+    }
+
+    #[test]
+    fn unprotect_gagal_tidak_merotasi_password() {
+        // MINOR-2: keputusan murni resolve_unprotected TIDAK PERNAH
+        // menghasilkan password baru pada Err/kosong — Err terpropagasi
+        // dan jalur ini tidak menulis apa pun (nilai tersimpan utuh,
+        // retry berikutnya mencoba unprotect lagi).
+        assert_eq!(resolve_unprotected(Ok("pw-asli".to_string())), Ok("pw-asli".to_string()));
+        let err = resolve_unprotected(Err("keystore sibuk".to_string()))
+            .expect_err("unprotect Err harus propagasi");
+        assert!(err.contains("keystore sibuk"), "{err}");
+        assert!(resolve_unprotected(Ok(String::new())).is_err());
+        assert!(resolve_unprotected(Ok("   ".to_string())).is_err());
     }
 }

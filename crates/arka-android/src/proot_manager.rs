@@ -182,31 +182,60 @@ pub(crate) fn download_stalled(last_progress: Instant, now: Instant) -> bool {
     now.duration_since(last_progress) >= DOWNLOAD_STALL_TIMEOUT
 }
 
-/// Jalankan body respons blocking di thread pembaca sendiri dan kirim
-/// chunk lewat channel TERBATAS (64). Baca error dikirim sekali sebagai
-/// `Err` lalu thread selesai; EOF = channel tertutup tanpa `Err`.
+/// Item dari thread unduhan: fase header (send + status + content-length)
+/// termasuk di thread yang sama supaya stall header ikut terikat timeout
+/// stall loop utama (IMPORTANT-2) — dulu `send()` terjadi di thread utama
+/// tanpa batas baca apa pun.
+pub(crate) enum BodyItem {
+    /// Header diterima OK; isinya content-length bila server mengirimnya.
+    HeadersOk(Option<u64>),
+    /// Satu chunk body.
+    Chunk(Vec<u8>),
+    /// Gagal send/status (dari closure) atau gagal baca di tengah body.
+    Err(String),
+}
+
+/// Jalankan send() HTTP + streaming body di thread sendiri dan kirim item
+/// lewat channel TERBATAS (64). `send` melakukan request apa adanya dan
+/// mengembalikan `Err` berformat-pengguna untuk kegagalan send maupun
+/// status non-2xx. Baca error di tengah body dikirim sekali sebagai
+/// `BodyItem::Err` lalu thread selesai; EOF = channel tertutup.
 /// Bila pemanggil menyerah (cancel/stall), receiver di-drop: thread yang
-/// sedang macet di `read()` socket tertinggal sampai TCP menyerah, tapi
-/// tidak pernah memblokir pemanggil (semantik abandon seperti reader
+/// sedang macet di `send()`/`read()` socket tertinggal sampai TCP menyerah,
+/// tapi tidak pernah memblokir pemanggil (semantik abandon seperti reader
 /// `run_capture`); kiriman berikutnya gagal di channel tertutup.
-pub(crate) fn spawn_body_reader(
-    mut resp: reqwest::blocking::Response,
+pub(crate) fn spawn_body_reader<F>(
     err_label: &str,
-) -> std::sync::mpsc::Receiver<Result<Vec<u8>, String>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(64);
+    send: F,
+) -> std::sync::mpsc::Receiver<BodyItem>
+where
+    F: FnOnce() -> Result<reqwest::blocking::Response, String> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BodyItem>(64);
     let label = err_label.to_string();
     std::thread::spawn(move || {
+        let mut resp = match send() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(BodyItem::Err(e));
+                return;
+            }
+        };
+        let total = resp.content_length();
+        if tx.send(BodyItem::HeadersOk(total)).is_err() {
+            return;
+        }
         let mut buf = [0u8; 64 * 1024];
         loop {
             match resp.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                    if tx.send(BodyItem::Chunk(buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(format!("{label}: {e}")));
+                    let _ = tx.send(BodyItem::Err(format!("{label}: {e}")));
                     break;
                 }
             }
@@ -221,24 +250,27 @@ fn download(ev: &dyn Events, cancel: &AtomicBool, dest: &Path) -> Result<(), Str
         .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(ROOTFS_URL)
-        .send()
-        .map_err(|e| format!("Gagal mengunduh rootfs: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "Server rootfs mengembalikan HTTP {}",
-            resp.status().as_u16()
-        ));
-    }
-    let total = resp.content_length().unwrap_or(0);
     let part = dest.with_extension("part");
     let mut out = fs::File::create(&part).map_err(|e| e.to_string())?;
-    // B-M5: body dibaca thread pembaca; loop utama menunggu chunk dengan
-    // recv_timeout supaya cancel tetap responsif dan stall terdeteksi
-    // (blocking read() langsung tidak punya batas baca). Hasher sha256
-    // diumpan dari chunk yang diterima di loop utama, streaming.
-    let rx = spawn_body_reader(resp, "Unduhan terputus");
+    // B-M5 + IMPORTANT-2: send() (header) DAN body berjalan di thread
+    // pembaca; loop utama menunggu item dengan recv_timeout dari thread
+    // start supaya cancel tetap responsif dan stall header/body sama-sama
+    // terdeteksi dalam batas yang sama. Hasher sha256 diumpan dari chunk
+    // yang diterima di loop utama, streaming.
+    let rx = spawn_body_reader("Unduhan terputus", move || {
+        let resp = client
+            .get(ROOTFS_URL)
+            .send()
+            .map_err(|e| format!("Gagal mengunduh rootfs: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Server rootfs mengembalikan HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
+        Ok(resp)
+    });
+    let mut total: u64 = 0;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut last_pct = -1i32;
@@ -252,7 +284,11 @@ fn download(ev: &dyn Events, cancel: &AtomicBool, dest: &Path) -> Result<(), Str
             return Err("Dibatalkan".into());
         }
         match rx.recv_timeout(DOWNLOAD_POLL) {
-            Ok(Ok(chunk)) => {
+            Ok(BodyItem::HeadersOk(t)) => {
+                total = t.unwrap_or(0);
+                last_progress = Instant::now();
+            }
+            Ok(BodyItem::Chunk(chunk)) => {
                 out.write_all(&chunk).map_err(|e| e.to_string())?;
                 hasher.update(&chunk);
                 written += chunk.len() as u64;
@@ -273,7 +309,7 @@ fn download(ev: &dyn Events, cancel: &AtomicBool, dest: &Path) -> Result<(), Str
                     }
                 }
             }
-            Ok(Err(e)) => {
+            Ok(BodyItem::Err(e)) => {
                 stream_err = Some(e);
                 break;
             }
@@ -1463,7 +1499,15 @@ pub fn start_desktop() -> Result<String, String> {
     } else {
         "export DISPLAY=:1; exec /usr/bin/startxfce4 > /tmp/arka-wm.log 2>&1"
     };
-    let wm = spawn_daemon(prefix)?;
+    // MINOR-7: WM spawn gagal → drain tracking (VNC tercatat sejak spawn)
+    // sebelum Err naik, supaya tidak ada VNC yatim penahan port 5901.
+    let wm = match spawn_daemon(prefix) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = stop_desktop();
+            return Err(e);
+        }
+    };
     // VNC sudah tercatat sejak spawn (B-M11); WM menyusul di sini.
     lock_recover(desktop_children()).push(wm);
     Ok(json!({
