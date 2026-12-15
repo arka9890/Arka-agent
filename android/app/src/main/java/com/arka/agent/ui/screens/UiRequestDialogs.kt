@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -57,6 +59,8 @@ import com.arka.agent.ui.components.ClayPill
 import com.arka.agent.ui.theme.Space
 import com.arka.agent.ui.theme.clay
 import com.arka.agent.ui.tr
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Kartu persetujuan: model menunggu sampai pengguna menekan Izinkan/Tolak.
@@ -296,12 +300,27 @@ private fun FilePreviewBlock(preview: FilePreview, autoplay: Boolean = false) {
         Spacer(Modifier.height(Space.xs))
         when (preview.kind) {
             "image" -> {
-                val bitmap = remember(preview.hostPath) {
-                    runCatching { BitmapFactory.decodeFile(preview.hostPath) }.getOrNull()
+                // Decode tersampling di IO (AND-T7 / I-14), meniru pola
+                // ImageThumbnail MessageBubble: bounds dulu, sample
+                // pangkat dua sampai sisi terpanjang <= ~512px. State
+                // menyimpan ImageBitmap; teks gagal lama tampil hanya
+                // sesudah decode selesai dan gagal, bukan selama loading.
+                var imageBitmap by remember(preview.hostPath) {
+                    mutableStateOf<ImageBitmap?>(null)
                 }
+                var failed by remember(preview.hostPath) { mutableStateOf(false) }
+                LaunchedEffect(preview.hostPath) {
+                    failed = false
+                    val decoded = withContext(Dispatchers.IO) {
+                        runCatching { decodeSampledImage(preview.hostPath) }.getOrNull()
+                    }
+                    imageBitmap = decoded?.asImageBitmap()
+                    failed = decoded == null
+                }
+                val bitmap = imageBitmap
                 if (bitmap != null) {
                     Image(
-                        bitmap = bitmap.asImageBitmap(),
+                        bitmap = bitmap,
                         contentDescription = preview.name,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -309,11 +328,17 @@ private fun FilePreviewBlock(preview: FilePreview, autoplay: Boolean = false) {
                             .clip(RoundedCornerShape(10.dp)),
                         contentScale = ContentScale.Fit,
                     )
-                } else {
+                } else if (failed) {
                     Text(
                         tr("Pratinjau gambar tidak tersedia", "Image preview unavailable", "画像を表示できません"),
                         style = MaterialTheme.typography.labelSmall,
                         color = clay.danger,
+                    )
+                } else {
+                    Text(
+                        tr("Memuat pratinjau…", "Loading preview…", "プレビューを読み込み中…"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = clay.muted,
                     )
                 }
             }
@@ -359,17 +384,24 @@ private fun VideoPreview(preview: FilePreview, autoplay: Boolean) {
                 .clip(RoundedCornerShape(10.dp)),
         )
     } else {
-        val thumbnail: android.graphics.Bitmap? = remember(preview.hostPath) {
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(preview.hostPath)
-                // Panggil nama method Java eksplisit: Kotlin menganggap
-                // `frameAtTime` (tanpa argumen) sebagai property Bitmap?.
-                retriever.getFrameAtTime(1_000_000L) // ~1 detik, bukan frame hitam
-            } catch (_: Exception) {
-                null
-            } finally {
-                retriever.release()
+        // Ambil frame pertama di IO (AND-T7 / I-14): retriever dibuka,
+        // dibaca, dan selalu di-release di dispatcher yang sama.
+        var thumbnail: android.graphics.Bitmap? by remember(preview.hostPath) {
+            mutableStateOf(null)
+        }
+        LaunchedEffect(preview.hostPath) {
+            thumbnail = withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(preview.hostPath)
+                    // Panggil nama method Java eksplisit: Kotlin menganggap
+                    // `frameAtTime` (tanpa argumen) sebagai property Bitmap?.
+                    retriever.getFrameAtTime(1_000_000L) // ~1 detik, bukan frame hitam
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    retriever.release()
+                }
             }
         }
         Box(
@@ -381,9 +413,9 @@ private fun VideoPreview(preview: FilePreview, autoplay: Boolean) {
                 .clickable { playing = true },
             contentAlignment = Alignment.Center,
         ) {
-            if (thumbnail != null) {
+            thumbnail?.let { frame ->
                 Image(
-                    bitmap = thumbnail.asImageBitmap(),
+                    bitmap = frame.asImageBitmap(),
                     contentDescription = preview.name,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
@@ -397,6 +429,26 @@ private fun VideoPreview(preview: FilePreview, autoplay: Boolean) {
             )
         }
     }
+}
+
+/**
+ * Decode gambar tersampling (AND-T7 / I-14): pola sama dengan
+ * `ImageThumbnail` di MessageBubble — pass bounds, lalu
+ * `inSampleSize` pangkat dua sampai tiap sisi <= 512px — hanya boleh
+ * dipanggil dari dispatcher IO.
+ */
+private fun decodeSampledImage(path: String): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) {
+        sample *= 2
+    }
+    return BitmapFactory.decodeFile(
+        path,
+        BitmapFactory.Options().apply { inSampleSize = sample },
+    )
 }
 
 @Composable

@@ -11,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.arka.agent.core.ApprovalRequest
 import com.arka.agent.core.ArkaRepo
+import com.arka.agent.core.AttachmentCaps
 import com.arka.agent.core.AttachmentRef
 import com.arka.agent.core.DesktopSession
 import com.arka.agent.core.DesktopStatus
@@ -534,7 +535,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             .put("providerID", parts[0]),
                     )
                     .toString()
-                repo.opencodeHttp("POST", "/api/session/$sid/model", body, 30)
+                repo.opencodeHttp("POST", "/api/session/${ArkaRepo.encodePathSegment(sid.orEmpty())}/model", body, 30)
             }.onFailure { e ->
                 notify(e.message ?: "Gagal menerapkan model OpenCode")
                 // Kembalikan hanya bila sesi asal masih tampil DAN model
@@ -1428,7 +1429,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val refs = uris.mapNotNull { uri ->
             runCatching {
                 val info = repo.statUri(uri.toString())
-                AttachmentRef(uri = info.path, name = info.name, kind = info.kind)
+                // Ukuran dibawa di AttachmentRef untuk gerbang agregat
+                // (AND-T7 / I-12); -1 = provider tidak memberi SIZE.
+                val size = repo.uriSizeBytes(uri.toString())
+                AttachmentRef(uri = info.path, name = info.name, kind = info.kind, size = size)
             }.getOrNull()
         }
         onDone(refs)
@@ -1656,7 +1660,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     parseOpenCodeMessages(
                         repo.opencodeHttp(
                             "GET",
-                            "/api/session/$sid/message?limit=50&order=desc",
+                            "/api/session/${ArkaRepo.encodePathSegment(sid)}/message?limit=50&order=desc",
                             "",
                             30,
                         ),
@@ -1665,11 +1669,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     .filter { it.kind == "assistant" }
                     .associate { it.id to it.text }
                 val body = org.json.JSONObject().put("text", text).toString()
-                repo.opencodeHttp("POST", "/api/session/$sid/prompt", body, 30)
-                repo.opencodeHttp("POST", "/api/experimental/session/$sid/wait", "", 900)
+                repo.opencodeHttp("POST", "/api/session/${ArkaRepo.encodePathSegment(sid.orEmpty())}/prompt", body, 30)
+                repo.opencodeHttp("POST", "/api/experimental/session/${ArkaRepo.encodePathSegment(sid)}/wait", "", 900)
                 val raw = repo.opencodeHttp(
                     "GET",
-                    "/api/session/$sid/message?limit=50&order=desc",
+                    "/api/session/${ArkaRepo.encodePathSegment(sid)}/message?limit=50&order=desc",
                     "",
                     30,
                 )
@@ -1827,6 +1831,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             notify("Tulis pesan atau lampirkan file dulu.")
             return false
         }
+        // Gerbang agregat sinkron (AND-T7 / I-12): ukuran yang sudah
+        // dibawa AttachmentRef dievaluasi sebelum busy/turn apa pun
+        // dimulai, supaya penolakan mempertahankan composer. Ukuran
+        // tak dikenal (-1) hanya dihitung jumlahnya di sini; lapisan
+        // kedua di dalam launch meng-query ulang sebelum membaca byte.
+        when (AttachmentCaps.rejectReason(attachments.map { it.size })) {
+            AttachmentCaps.RejectReason.COUNT -> {
+                notify("Lampiran ditolak: maksimal ${AttachmentCaps.MAX_COUNT} berkas.")
+                return false
+            }
+            AttachmentCaps.RejectReason.AGGREGATE_SIZE -> {
+                notify("Lampiran ditolak: total ukuran melebihi 32 MB.")
+                return false
+            }
+            null -> Unit
+        }
         // Satu turn OpenCode dalam satu waktu (global), terserialisasi
         // penuh terhadap lifecycle turn sebelumnya: selama turn lain
         // masih in-flight (termasuk sampai `opencodeTurnEnd`-nya selesai
@@ -1853,6 +1873,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var mappedSid: String? = null
             var ensureResult: OcEnsureResult? = null
             try {
+                // Lapis kedua gerbang agregat (AND-T7 / I-12): ukuran yang
+                // belum diketahui AttachmentRef di-query dari provider
+                // SEKARANG, sebelum satu byte pun dibaca/di-Base64 di
+                // bawah. Penolakan di sini abort sebelum ensure/prompt.
+                if (attachments.any { it.size < 0 }) {
+                    val effectiveSizes = attachments.map { ref ->
+                        if (ref.size >= 0) ref.size
+                        else runCatching { repo.uriSizeBytes(ref.uri) }.getOrDefault(-1L)
+                    }
+                    val reason = AttachmentCaps.rejectReason(effectiveSizes)
+                    if (reason != null) {
+                        if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
+                            notify(
+                                when (reason) {
+                                    AttachmentCaps.RejectReason.COUNT ->
+                                        "Lampiran ditolak: maksimal ${AttachmentCaps.MAX_COUNT} berkas."
+                                    AttachmentCaps.RejectReason.AGGREGATE_SIZE ->
+                                        "Lampiran ditolak: total ukuran melebihi 32 MB."
+                                },
+                            )
+                        }
+                        return@launch
+                    }
+                }
                 // Petakan sesi Arka -> sesi OpenCode supaya satu sesi chat
                 // Arka selalu membuka percakapan OpenCode yang sama.
                 // Sid dihitung lokal dulu (mapping sesi asal > slot);
@@ -1911,7 +1955,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                     .put("providerID", parts[0]),
                             )
                             .toString()
-                        repo.opencodeHttp("POST", "/api/session/$sid/model", body, 30)
+                        repo.opencodeHttp("POST", "/api/session/${ArkaRepo.encodePathSegment(sid.orEmpty())}/model", body, 30)
                     }
                 }
                 val quoted = replyText?.let { r ->
@@ -1956,7 +2000,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { repo.opencodeTurnBegin(capturedArkaId) }
                         .onFailure { Log.e("MainViewModel", "opencodeTurnBegin gagal", it) }
                 }
-                repo.opencodeHttp("POST", "/api/session/$sid/prompt", bodyObj.toString(), 30)
+                repo.opencodeHttp("POST", "/api/session/${ArkaRepo.encodePathSegment(sid.orEmpty())}/prompt", bodyObj.toString(), 30)
                 val deadline = System.currentTimeMillis() + 900_000
                 // Loop terus berjalan di server setelah pengguna pindah
                 // sesi (tidak dibatalkan), tetapi tulis UI hanya berlaku
@@ -1986,7 +2030,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // Minta server menghentikan turn; best-effort (server
                     // mungkin justru penyebab Err terminal).
                     runCatching {
-                        repo.opencodeHttp("POST", "/api/session/$sid/interrupt", "", 15)
+                        repo.opencodeHttp("POST", "/api/session/${ArkaRepo.encodePathSegment(sid.orEmpty())}/interrupt", "", 15)
                     }
                 }
                 var terminal: OcPollDecision.Decision = OcPollDecision.Decision.Cancelled
@@ -2216,7 +2260,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val body = org.json.JSONObject().put("reply", reply).toString()
             repo.opencodeHttp(
                 "POST",
-                "/api/session/${p.sessionId}/permission/${p.id}/reply",
+                "/api/session/${ArkaRepo.encodePathSegment(p.sessionId)}/permission/${ArkaRepo.encodePathSegment(p.id)}/reply",
                 body,
                 30,
             )
@@ -2281,7 +2325,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     ) = viewModelScope.launch {
         _ocOAuthStatus.value = "Memulai login browser…"
         runCatching {
-            val enc = java.net.URLEncoder.encode(integrationId, "UTF-8")
+            val enc = ArkaRepo.encodePathSegment(integrationId)
             val body = org.json.JSONObject()
                 .put("methodID", methodId)
                 .put("answer", org.json.JSONObject())
@@ -2316,11 +2360,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun completeOpenCodeOAuth(code: String) = viewModelScope.launch {
         val att = _ocOAuthAttempt.value ?: return@launch
         runCatching {
-            val enc = java.net.URLEncoder.encode(att.integrationId, "UTF-8")
+            val enc = ArkaRepo.encodePathSegment(att.integrationId)
             val body = org.json.JSONObject().put("code", code.trim()).toString()
             repo.opencodeHttp(
                 "POST",
-                "/api/integration/$enc/connect/oauth/${att.attemptID}/complete",
+                "/api/integration/$enc/connect/oauth/${ArkaRepo.encodePathSegment(att.attemptID)}/complete",
                 body,
                 30,
             )
@@ -2332,10 +2376,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val att = _ocOAuthAttempt.value
         if (att != null) {
             runCatching {
-                val enc = java.net.URLEncoder.encode(att.integrationId, "UTF-8")
+                val enc = ArkaRepo.encodePathSegment(att.integrationId)
                 repo.opencodeHttp(
                     "DELETE",
-                    "/api/integration/$enc/connect/oauth/${att.attemptID}",
+                    "/api/integration/$enc/connect/oauth/${ArkaRepo.encodePathSegment(att.attemptID)}",
                     "",
                     15,
                 )
@@ -2346,13 +2390,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun pollOpenCodeOAuth(att: OpenCodeOAuthAttemptUi) = viewModelScope.launch {
-        val enc = java.net.URLEncoder.encode(att.integrationId, "UTF-8")
+        val enc = ArkaRepo.encodePathSegment(att.integrationId)
         repeat(120) {
             delay(2_500)
             val st = runCatching {
                 val raw = repo.opencodeHttp(
                     "GET",
-                    "/api/integration/$enc/connect/oauth/${att.attemptID}",
+                    "/api/integration/$enc/connect/oauth/${ArkaRepo.encodePathSegment(att.attemptID)}",
                     "",
                     15,
                 )
@@ -2406,7 +2450,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun fetchOpenCodeForm(sessionId: String): OpenCodeFormUi? {
-        val raw = repo.opencodeHttp("GET", "/api/session/$sessionId/form", "", 10)
+        val raw = repo.opencodeHttp("GET", "/api/session/${ArkaRepo.encodePathSegment(sessionId)}/form", "", 10)
         // Null sah HANYA data:null / array kosong (tidak ada form).
         // Bentuk elemen rusak (fix round 2 / Minor-B) = throw supaya
         // poll mempertahankan kartu + ketikan form sebelumnya.
@@ -2492,7 +2536,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val body = org.json.JSONObject().put("answer", answer).toString()
                 repo.opencodeHttp(
                     "POST",
-                    "/api/session/${form.sessionId}/form/${form.id}/reply",
+                    "/api/session/${ArkaRepo.encodePathSegment(form.sessionId)}/form/${ArkaRepo.encodePathSegment(form.id)}/reply",
                     body,
                     30,
                 )
@@ -2552,7 +2596,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun fetchOpenCodeMessages(sessionId: String): List<OpenCodeChatItem> {
         val raw = repo.opencodeHttp(
             "GET",
-            "/api/session/$sessionId/message?limit=200&order=desc",
+            "/api/session/${ArkaRepo.encodePathSegment(sessionId)}/message?limit=200&order=desc",
             "",
             30,
         )
@@ -2776,7 +2820,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun fetchOpenCodePermission(sessionId: String): OpenCodePermissionUi? {
-        val raw = repo.opencodeHttp("GET", "/api/session/$sessionId/permission", "", 10)
+        val raw = repo.opencodeHttp("GET", "/api/session/${ArkaRepo.encodePathSegment(sessionId)}/permission", "", 10)
         // Null sah HANYA data:null / array kosong (tidak ada izin).
         // Bentuk elemen rusak (fix round 2 / Minor-B) = throw.
         val arr = pendingDataArrayOf(raw) ?: return null

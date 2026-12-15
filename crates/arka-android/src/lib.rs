@@ -706,6 +706,25 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_filesJson<'local>(
     })
 }
 
+/// Batas prefiks pratinjau teks native (AND-T7 / S-4): semua pemanggil
+/// Kotlin `readText` bersifat tampil/konteks model (pratinjau file,
+/// konteks lampiran teks yang dipotong lagi 20.000 karakter), jadi JNI
+/// mengembalikan maksimal 1 MiB pertama. `read_text_at` di core tetap
+/// menolak file > 2 MiB sebelum membaca; pemotongan di sini mengubah
+/// rentang 1–2 MiB dari utuh menjadi prefiks terpotong di batas char.
+const READ_TEXT_PREVIEW_MAX_BYTES: usize = 1024 * 1024;
+
+fn truncate_to_max_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_arka_agent_core_Arka_readText<'local>(
     mut env: JNIEnv<'local>,
@@ -718,6 +737,7 @@ pub extern "system" fn Java_com_arka_agent_core_Arka_readText<'local>(
     json_result(&mut env, || {
         let root = ctx::workspace_root(&workspace)?;
         file::read_text_at(&root, &path)
+            .map(|text| truncate_to_max_bytes(&text, READ_TEXT_PREVIEW_MAX_BYTES))
     })
 }
 
@@ -1763,6 +1783,28 @@ mod tests {
             super::catch_jni(|| -> i32 { std::panic::panic_any("boom-string".to_string()) });
         let e = r.expect_err("panic String harus jadi Err");
         assert!(e.contains("boom-string"), "payload panic hilang: {e}");
+    }
+
+    #[test]
+    fn truncate_teks_pendek_tidak_berubah() {
+        assert_eq!(super::truncate_to_max_bytes("halo", 1024), "halo");
+        assert_eq!(super::truncate_to_max_bytes("", 0), "");
+    }
+
+    #[test]
+    fn truncate_teks_panjang_jadi_prefiks_batas_byte() {
+        let panjang = "a".repeat(2048);
+        let hasil = super::truncate_to_max_bytes(&panjang, 1024);
+        assert_eq!(hasil.len(), 1024);
+        assert!(panjang.starts_with(&hasil));
+    }
+
+    #[test]
+    fn truncate_tidak_memotong_tengah_karakter_unicode() {
+        // 'é' = 2 byte; batas 3 byte harus mundur ke 2 byte (satu char utuh).
+        let teks = "éééé";
+        assert_eq!(super::truncate_to_max_bytes(teks, 3), "é");
+        assert_eq!(super::truncate_to_max_bytes(teks, 4), "éé");
     }
 
     #[test]

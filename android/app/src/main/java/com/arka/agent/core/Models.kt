@@ -93,13 +93,121 @@ data class AttachmentRef(
     val uri: String,
     val name: String,
     val kind: String,
+    /**
+     * Ukuran berkas dari `OpenableColumns.SIZE` saat dipilih (-1 = tidak
+     * diketahui provider). Dipakai gerbang agregat [AttachmentCaps];
+     * sengaja TIDAK ikut [toJson] supaya bentuk JSON tersimpan tidak berubah.
+     */
+    val size: Long = -1,
 ) {
     /** JSON yang disimpan di kolom `attachments` pesan. */
     fun toJson(): String =
-        """{"path":${jsonStr(uri)},"kind":${jsonStr(kind)},"name":${jsonStr(name)}}"""
+        """{"path":${escapeJsonString(uri)},"kind":${escapeJsonString(kind)},"name":${escapeJsonString(name)}}"""
 
-    private fun jsonStr(s: String) =
-        "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+/**
+ * Escape string menjadi literal JSON ber-quote yang benar (AND-T7 / M-11).
+ *
+ * Hanya `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, dan kontrol lain < 0x20
+ * sebagai `\uXXXX` yang di-escape; DEL (0x7F) dan non-ASCII lolos apa
+ * adanya. Menggantikan escape tangan lama yang hanya menangani backslash
+ * dan quote — nama berkas berisi newline/tab dulu menghasilkan JSON
+ * rusak sehingga parser bubble mengosongkan lampiran.
+ */
+fun escapeJsonString(s: String): String {
+    val out = StringBuilder(s.length + 2)
+    out.append('"')
+    for (c in s) {
+        when (c) {
+            '"' -> out.append("\\\"")
+            '\\' -> out.append("\\\\")
+            '\n' -> out.append("\\n")
+            '\r' -> out.append("\\r")
+            '\t' -> out.append("\\t")
+            '\b' -> out.append("\\b")
+            '\u000C' -> out.append("\\f")
+            else -> if (c.code < 0x20) {
+                out.append("\\u")
+                out.append(c.code.toString(16).padStart(4, '0'))
+            } else {
+                out.append(c)
+            }
+        }
+    }
+    out.append('"')
+    return out.toString()
+}
+
+/**
+ * Batas agregat lampiran chat (AND-T7 / I-12), murni supaya bisa diuji JVM.
+ *
+ * Batas lama hanya 6 MiB per berkas di jalur kirim OpenCode: 20 berkas
+ * berarti ±120 MiB mentah + ±160 MiB string Base64 hidup bersamaan (OOM).
+ * Batas di sini: maksimal [MAX_COUNT] berkas dan [MAX_AGGREGATE_BYTES]
+ * total yang diketahui — 32 MiB ≈ 5x batas per-berkas, cukup untuk foto/
+ * dokumen biasa tetapi cukup kecil untuk menghentikan agregat tak terbatas.
+ * Ukuran tidak diketahui (-1) hanya menghitung jumlah berkas, bukan byte:
+ * provider SAF tidak selalu mengisi `SIZE`.
+ */
+object AttachmentCaps {
+    const val MAX_COUNT = 10
+    const val MAX_AGGREGATE_BYTES: Long = 32L * 1024 * 1024
+
+    enum class RejectReason { COUNT, AGGREGATE_SIZE }
+
+    /** Hasil seleksi subset: indeks masuk yang diterima + jumlah penolakan per alasan. */
+    data class Selection(
+        val acceptedIndices: List<Int>,
+        val rejectedForCount: Int,
+        val rejectedForSize: Int,
+    )
+
+    fun knownBytes(size: Long): Long = if (size >= 0) size else 0L
+
+    /** Alasan penolakan untuk keseluruhan daftar, atau `null` kalau diterima. */
+    fun rejectReason(sizes: List<Long>): RejectReason? {
+        if (sizes.size > MAX_COUNT) return RejectReason.COUNT
+        var total = 0L
+        for (size in sizes) {
+            val known = knownBytes(size)
+            if (known > MAX_AGGREGATE_BYTES - total) return RejectReason.AGGREGATE_SIZE
+            total += known
+        }
+        return null
+    }
+
+    /**
+     * Pilih subset berurutan dari [incomingSizes] yang masih muat bersama
+     * [existingSizes] di bawah kedua batas. Berkas yang tidak muat ditolak
+     * (dihitung per alasan) tanpa menghentikan berkas berikutnya yang
+     * mungkin lebih kecil dan masih muat.
+     */
+    fun selectWithinCaps(existingSizes: List<Long>, incomingSizes: List<Long>): Selection {
+        var count = existingSizes.size
+        var total = 0L
+        for (size in existingSizes) {
+            val known = knownBytes(size)
+            // Saturasi: total lama di atas batas membuat semua masuk ditolak.
+            total = if (known > Long.MAX_VALUE - total) Long.MAX_VALUE else total + known
+        }
+        val accepted = mutableListOf<Int>()
+        var rejectedCount = 0
+        var rejectedSize = 0
+        for ((index, size) in incomingSizes.withIndex()) {
+            val known = knownBytes(size)
+            when {
+                count >= MAX_COUNT -> rejectedCount++
+                known > MAX_AGGREGATE_BYTES - total -> rejectedSize++
+                else -> {
+                    accepted += index
+                    count++
+                    total += known
+                }
+            }
+        }
+        return Selection(accepted, rejectedCount, rejectedSize)
+    }
 }
 
 /** Permintaan persetujuan aksi skill dari model ke pengguna. */

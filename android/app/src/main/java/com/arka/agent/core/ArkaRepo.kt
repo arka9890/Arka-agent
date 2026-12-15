@@ -31,6 +31,59 @@ class ArkaRepo(private val context: Context) {
 
         /** Ukuran maksimum file yang boleh diimpor ke workspace (50 MB). */
         private const val MAX_IMPORT_BYTES = 50L * 1024 * 1024
+
+        /**
+         * Bersihkan nama tampil dari provider (AND-T7 / S-9) menjadi satu
+         * nama berkas aman untuk dipakai sebagai komponen path tunggal.
+         *
+         * Semantik: ambil komponen terakhir setelah `/` maupun `\`, buang
+         * karakter kontrol, trim spasi ujung dan titik ujung, lalu buang
+         * SEMUA titik di depan. Hasil kosong (input null/kosong/blank,
+         * hanya kontrol, atau hanya titik seperti `.`/`..`) jatuh ke
+         * `"file"`. Jadi: `../evil.txt` -> `evil.txt`, `/abs/path.txt`
+         * -> `path.txt`, `..\win.txt` -> `win.txt`, `.hidden` -> `hidden`,
+         * `normal name.pdf` tetap. Nama fallback lama `berkas-<millis>`
+         * untuk query tanpa nama tidak terpengaruh (lolos apa adanya).
+         */
+        fun sanitizeDisplayName(raw: String?): String {
+            val lastComponent = raw
+                ?.substringAfterLast('/')
+                ?.substringAfterLast('\\')
+                .orEmpty()
+            val cleaned = lastComponent
+                .filter { it.code >= 0x20 && it.code != 0x7F }
+                .trim()
+                .trimEnd('.', ' ')
+                .trimStart('.')
+                .trim()
+            return cleaned.ifEmpty { "file" }
+        }
+
+        /**
+         * Percent-encode satu segmen path URL (AND-T7 / B-M13): hanya
+         * unreserved RFC 3986 (`A-Z a-z 0-9 - . _ ~`) yang lolos; sisanya
+         * `%XX` dari byte UTF-8. BUKAN form encoding — spasi menjadi
+         * `%20` (bukan `+` seperti `URLEncoder`), `/` menjadi `%2F`
+         * supaya id tidak bisa menyusup sebagai segmen tambahan.
+         */
+        fun encodePathSegment(segment: String): String {
+            val hex = "0123456789ABCDEF"
+            val out = StringBuilder(segment.length)
+            for (byte in segment.toByteArray(Charsets.UTF_8)) {
+                val b = byte.toInt() and 0xFF
+                val c = b.toChar()
+                val unreserved = c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' ||
+                    c == '-' || c == '.' || c == '_' || c == '~'
+                if (unreserved) {
+                    out.append(c)
+                } else {
+                    out.append('%')
+                    out.append(hex[b shr 4])
+                    out.append(hex[b and 0x0F])
+                }
+            }
+            return out.toString()
+        }
     }
 
     private val appContext = context.applicationContext
@@ -243,6 +296,12 @@ class ArkaRepo(private val context: Context) {
      * [path] bisa berupa path relatif workspace ATAU URI SAF `content://`
      * (lampiran chat tidak disalin ke workspace, jadi dibaca langsung dari
      * penyedia dokumen perangkat).
+     *
+     * Kedua cabang terbatas karena semua pemanggil bersifat pratinjau/
+     * konteks model, bukan konsumsi penuh: cabang SAF membaca maksimal
+     * 64 KB lalu memotong 20.000 karakter; cabang native dibatasi di
+     * lapisan JNI Rust — `read_text_at` menolak file > 2 MiB dan JNI
+     * memotong hasilnya ke prefiks 1 MiB (AND-T7 / S-4).
      */
     suspend fun readText(workspace: String, path: String): String = io {
         if (path.startsWith("content://")) readUriText(path) else Arka.readText(workspace, path)
@@ -272,6 +331,20 @@ class ArkaRepo(private val context: Context) {
      * pratinjau — path `content://` tidak bisa distat lewat native workspace.
      */
     suspend fun statUri(uri: String): FileInfo = io { statUriSync(uri) }
+
+    /**
+     * Ukuran berkas SAF apa adanya dari `OpenableColumns.SIZE`
+     * (-1 = tidak diketahui provider). Berbeda dari [statUriSync] yang
+     * memaksa ukuran tak dikenal menjadi 0 untuk tampilan; gerbang
+     * agregat lampiran butuh membedakan "0 byte" dari "tidak tahu".
+     */
+    suspend fun uriSizeBytes(uri: String): Long = io {
+        appContext.contentResolver.query(
+            Uri.parse(uri), arrayOf(OpenableColumns.SIZE), null, null, null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+        } ?: -1L
+    }
 
     /** Versi sinkron dari [statUri]; hanya dipanggil dari dalam [io]. */
     private fun statUriSync(uri: String): FileInfo {
@@ -308,7 +381,7 @@ class ArkaRepo(private val context: Context) {
     suspend fun exportUriToDownloads(uri: String): String = io {
         val src = appContext.contentResolver.openInputStream(Uri.parse(uri))
             ?: throw IllegalStateException("File tidak bisa dibaca")
-        val name = statUriSync(uri).name
+        val name = sanitizeDisplayName(statUriSync(uri).name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = android.content.ContentValues().apply {
                 put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -374,17 +447,26 @@ class ArkaRepo(private val context: Context) {
     /**
      * Salin file yang dipilih user (SAF) ke workspace.
      *
-     * Ukuran dibaca dari `OpenableColumns` lebih dulu supaya file raksasa
-     * ditolak sebelum dibaca ke memori — `readBytes()` pada file 1 GB akan
-     * menghabiskan RAM perangkat.
+     * Ukuran dibaca dari `OpenableColumns` lebih dulu sebagai penolakan
+     * cepat; bila provider tidak mengisi `SIZE` (-1), isi tetap dibatasi
+     * saat streaming: salinan manual per 8 KB menghitung byte dan abort
+     * begitu melewati [MAX_IMPORT_BYTES] yang sama — batas lama lolos
+     * untuk ukuran tak dikenal, lalu `readBytes()` menelan seluruh file
+     * ke RAM (AND-T7 / I-13). Abort menghapus berkas tujuan parsial dan
+     * melempar [IllegalArgumentException] yang sama dengan pra-cek,
+     * sehingga notify pemanggil tidak berubah. Nama tujuan selalu
+     * [sanitizeDisplayName] (S-9) dan hasil kanoniknya wajib di dalam
+     * root workspace (pengganti validasi `resolve_at` native yang dulu
+     * menjaga jalur `writeBytes`).
      */
     suspend fun importFromUri(uri: Uri, workspace: String, dir: String = ""): FileInfo = io {
         val resolver = appContext.contentResolver
-        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        val rawName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             }
             ?: "berkas-${System.currentTimeMillis()}"
+        val name = sanitizeDisplayName(rawName)
 
         val size = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
             ?.use { cursor ->
@@ -396,10 +478,49 @@ class ArkaRepo(private val context: Context) {
             )
         }
 
-        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+        val input = resolver.openInputStream(uri)
             ?: throw IllegalStateException("File tidak bisa dibaca")
         val rel = if (dir.isBlank()) name else "$dir/$name"
-        json.decodeFromString(Arka.writeBytes(workspace, rel, bytes))
+        val root = workspaceRoot(workspace)
+        val dest = File(root, rel)
+        val rootCanonical = root.canonicalFile
+        if (dest.canonicalFile.path != rootCanonical.path &&
+            !dest.canonicalFile.path.startsWith(rootCanonical.path + File.separator)
+        ) {
+            input.close()
+            throw IllegalArgumentException("Path tidak boleh keluar dari workspace")
+        }
+        dest.parentFile?.mkdirs()
+        var total = 0L
+        try {
+            input.use { ins ->
+                FileOutputStream(dest).use { out ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_IMPORT_BYTES) {
+                            throw IllegalArgumentException(
+                                "File terlalu besar (${total / 1024 / 1024} MB). Maksimum 50 MB.",
+                            )
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
+        FileInfo(
+            path = rel,
+            name = name,
+            isDir = false,
+            size = dest.length(),
+            modified = dest.lastModified(),
+            kind = kindOf(resolver.getType(uri).orEmpty(), name),
+        )
     }
 
     /**
@@ -409,7 +530,7 @@ class ArkaRepo(private val context: Context) {
     suspend fun exportToDownloads(workspace: String, path: String): String = io {
         val source = File(workspaceRoot(workspace), path)
         if (!source.isFile) throw IllegalStateException("File tidak ditemukan")
-        val name = source.name
+        val name = sanitizeDisplayName(source.name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = android.content.ContentValues().apply {
                 put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)

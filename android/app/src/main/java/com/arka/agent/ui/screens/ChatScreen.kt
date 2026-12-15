@@ -3,6 +3,8 @@ package com.arka.agent.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -82,6 +84,7 @@ import com.arka.agent.OcListScroll
 import com.arka.agent.ui.LocalLanguage
 import com.arka.agent.ui.tr
 import com.arka.agent.ui.trFor
+import com.arka.agent.core.AttachmentCaps
 import com.arka.agent.core.AttachmentRef
 import com.arka.agent.core.FileInfo
 import com.arka.agent.core.OPENCODE_LOCAL_PROVIDER_ID
@@ -183,7 +186,57 @@ fun ChatScreen(vm: MainViewModel) {
     ) { uris ->
         if (uris.isNotEmpty()) {
             vm.describeUris(uris) { refs ->
-                attachments = (attachments + refs).distinctBy { it.uri }
+                // Gerbang agregat picker (AND-T7 / I-12): jumlah + total
+                // ukuran yang diketahui diterapkan SEBELUM masuk state;
+                // subset yang diterima tetap ditambahkan, sisanya
+                // diberitahu lewat notify. Duplikat URI yang sudah
+                // terlampir dibuang dulu supaya tidak memakan jatah.
+                val fresh = refs.filter { ref -> attachments.none { it.uri == ref.uri } }
+                val selection = AttachmentCaps.selectWithinCaps(
+                    attachments.map { it.size },
+                    fresh.map { it.size },
+                )
+                val accepted = selection.acceptedIndices.map { fresh[it] }
+                // Izin persistable hanya untuk yang diterima (M-10):
+                // tanpa ini grant SAF mati saat reboot dan lampiran lama
+                // tidak terbaca. Provider yang menolak persistable
+                // (banyak SAF tidak meng-grant) hanya gagal sesi ini —
+                // binding dibungkus runCatching per URI, lampiran tetap
+                // berfungsi selama proses hidup.
+                accepted.forEach { ref ->
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(
+                            Uri.parse(ref.uri),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
+                }
+                attachments = attachments + accepted
+                val reasons = mutableListOf<String>()
+                if (selection.rejectedForCount > 0) {
+                    reasons += trFor(
+                        lang,
+                        "maksimal ${AttachmentCaps.MAX_COUNT} lampiran",
+                        "at most ${AttachmentCaps.MAX_COUNT} attachments",
+                        "添付は最大${AttachmentCaps.MAX_COUNT}件まで",
+                    )
+                }
+                if (selection.rejectedForSize > 0) {
+                    reasons += trFor(
+                        lang,
+                        "total ukuran lampiran melebihi 32 MB",
+                        "total attachment size exceeds 32 MB",
+                        "添付の合計サイズが32 MBを超えています",
+                    )
+                }
+                if (reasons.isNotEmpty()) {
+                    vm.notify(trFor(
+                        lang,
+                        "Sebagian lampiran ditolak: ${reasons.joinToString(", ")}.",
+                        "Some attachments were rejected: ${reasons.joinToString(", ")}.",
+                        "一部の添付が拒否されました: ${reasons.joinToString(", ")}。",
+                    ))
+                }
             }
         }
     }

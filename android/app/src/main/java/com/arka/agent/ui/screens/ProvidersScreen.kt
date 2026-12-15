@@ -61,6 +61,7 @@ import com.arka.agent.ui.components.ClayCard
 import com.arka.agent.ui.components.ClayPill
 import com.arka.agent.ui.theme.Space
 import com.arka.agent.ui.theme.clay
+import java.util.Locale
 
 /**
  * Tab Provider: daftar provider + form tambah/ubah.
@@ -70,8 +71,8 @@ import com.arka.agent.ui.theme.clay
  */
 /** Ringkas angka besar: 1234567 -> "1.2M". */
 private fun formatTokens(n: Long): String = when {
-    n >= 1_000_000 -> String.format("%.1fM", n / 1_000_000.0)
-    n >= 1_000 -> String.format("%.1fK", n / 1_000.0)
+    n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1_000_000.0)
+    n >= 1_000 -> String.format(Locale.US, "%.1fK", n / 1_000.0)
     else -> n.toString()
 }
 
