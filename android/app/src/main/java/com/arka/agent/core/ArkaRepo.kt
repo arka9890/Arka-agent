@@ -600,6 +600,16 @@ class ArkaRepo(private val context: Context) {
     ): String = io { Arka.opencodeHttp(method, path, body, timeoutSecs) }
 
     /**
+     * Daftarkan turn sesi lokal [sessionId] (id sesi Arka) sedang berjalan
+     * (registry restart-gate Rust, B-I2). Panggil sebelum prompt POST dan
+     * pasangannya [opencodeTurnEnd] di semua jalur keluar turn.
+     */
+    suspend fun opencodeTurnBegin(sessionId: String) = io { Arka.opencodeTurnBegin(sessionId) }
+
+    /** Cabut registrasi turn [sessionId] dari [opencodeTurnBegin]. */
+    suspend fun opencodeTurnEnd(sessionId: String) = io { Arka.opencodeTurnEnd(sessionId) }
+
+    /**
      * Jalankan perintah di Ubuntu. Output mengalir ke [onOutput]; nilai
      * kembalian adalah exit code (-1 kalau gagal/dihentikan).
      */

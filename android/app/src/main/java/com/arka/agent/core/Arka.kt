@@ -148,6 +148,17 @@ object Arka {
     external fun opencodeStart(workspace: String): String
     external fun opencodeStop(): String
     external fun opencodeHttp(method: String, path: String, body: String, timeoutSecs: Int): String
+
+    /**
+     * Daftarkan turn sesi lokal [sessionId] (id sesi Arka) sedang berjalan
+     * supaya restart server beda-workspace ditolak Rust selagi turn itu
+     * aktif. Pasangannya [opencodeTurnEnd] wajib dipanggil di semua jalur
+     * keluar turn. Id kosong diabaikan native.
+     */
+    external fun opencodeTurnBegin(sessionId: String)
+
+    /** Cabut registrasi turn [sessionId] dari [opencodeTurnBegin]. */
+    external fun opencodeTurnEnd(sessionId: String)
     external fun opencodeLatestJson(): String
     external fun opencodeUpdate(cb: InstallCallback)
 
