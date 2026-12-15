@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -212,18 +213,24 @@ fun FilePreviewDialog(vm: MainViewModel, file: FileInfo, onDismiss: () -> Unit) 
                             modifier = Modifier.align(Alignment.Center).padding(16.dp),
                         )
                         else -> when (file.kind) {
-                            "text" -> Column(
-                                Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .background(Color(0x40000000), RoundedCornerShape(10.dp))
-                                    .padding(12.dp),
-                            ) {
-                                Text(
-                                    text.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall
-                                        .copy(fontFamily = FontFamily.Monospace),
-                                )
+                            // SelectionContainer: isi file teks bisa di-long-press,
+                            // diblok, dan disalin lewat menu salin sistem, sama
+                            // seperti output terminal dan bubble chat. Tanpa ini
+                            // `Text` biasa tidak bisa dipilih sama sekali.
+                            "text" -> SelectionContainer {
+                                Column(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                        .background(Color(0x40000000), RoundedCornerShape(10.dp))
+                                        .padding(12.dp),
+                                ) {
+                                    Text(
+                                        text.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall
+                                            .copy(fontFamily = FontFamily.Monospace),
+                                    )
+                                }
                             }
                             "image", "pdf" -> bitmap?.let {
                                 Image(
