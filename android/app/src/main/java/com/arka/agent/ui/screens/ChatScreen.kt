@@ -1090,11 +1090,22 @@ private fun MessageList(
     // `activity.size` ikut jadi kunci: tool baru menambah tinggi bubble
     // live. Lompatan kutipan (highlightedId) tetap menekan follow sesaat.
     var landedFor by remember { mutableStateOf<String?>(null) }
-    val atBottom by remember(listState) {
-        derivedStateOf {
+    // "Terpaku di bawah" diperbarui HANYA saat POSISI gulir berubah —
+    // bukan dievaluasi sesudah konten tumbuh. Sesudah token/pesan baru
+    // tiba, layout baru selalu membuat predikat bawah bernilai false
+    // (item terakhir terpotong / item baru di bawah fold), jadi follow
+    // yang membacanya sesudah layout konten baru tidak pernah
+    // men-scroll. Pertumbuhan konten tanpa perubahan posisi tidak
+    // menyentuh penanda ini; gulir pengguna (termasuk saat menunggu
+    // layout di efek bawah) yang mengubahnya.
+    var pinnedToBottom by remember(listState) { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }.collect {
             val info = listState.layoutInfo
             val lastVisible = info.visibleItemsInfo.lastOrNull()
-            OcListScroll.isAtBottom(
+            pinnedToBottom = OcListScroll.isAtBottom(
                 totalItems = info.totalItemsCount,
                 lastVisibleIndex = lastVisible?.index ?: -1,
                 lastVisibleItemEnd = lastVisible?.let { it.offset + it.size } ?: 0,
@@ -1123,14 +1134,15 @@ private fun MessageList(
         if (!autoScroll && !landing) return@LaunchedEffect
         // Tunggu layout memuat item target lalu clamp ke total terukur
         // (kelas S-1); lompatan INSTAN untuk landing maupun follow.
-        // atBottom dibaca SESUDAH tunggu layout (fix round 1 /
-        // Minor-7b): gulir naik selama menunggu tidak lagi ditarik
-        // balik oleh keputusan follow yang diambil sebelum tunggu.
+        // Keputusan follow membaca pinnedToBottom SESUDAH tunggu layout
+        // (fix round 1 / Minor-7b): gulir naik selama menunggu mengubah
+        // penanda itu lewat posisi, jadi tidak ditarik balik — sedangkan
+        // pertumbuhan konten sendiri tidak mengubah penanda.
         snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > target }
         val clamped = OcListScroll.clampTarget(target, listState.layoutInfo.totalItemsCount)
         if (clamped < 0) return@LaunchedEffect
         if (landing) landedFor = sessionId
-        if (landing || atBottom) {
+        if (landing || pinnedToBottom) {
             // Int.MAX_VALUE: ujung bawah item target menempel ke ujung
             // bawah viewport (paritas daftar OpenCode). Tanpa offset
             // ini scrollToItem hanya menaruh puncak pesan terakhir di

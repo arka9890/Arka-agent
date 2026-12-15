@@ -28,7 +28,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,11 +76,20 @@ fun OpenCodeMessageList(
     // Baris "Berpikir…" (AND-T6 / M-12): string sama dengan bubble inti.
     val showThinking = busy && (messages.isEmpty() || messages.lastOrNull()?.kind == "user")
     val lastItem = messages.lastOrNull()
-    val atBottom by remember(listState) {
-        derivedStateOf {
+    // "Terpaku di bawah" diperbarui HANYA saat POSISI gulir berubah —
+    // bukan dievaluasi sesudah konten tumbuh. Sesudah pesan/poll baru
+    // tiba, layout baru selalu membuat predikat bawah bernilai false
+    // (item terakhir terpotong / item baru di bawah fold), jadi follow
+    // yang membacanya sesudah layout konten baru tidak pernah
+    // men-scroll ke pesan terbaru.
+    var pinnedToBottom by remember(listState) { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }.collect {
             val info = listState.layoutInfo
             val lastVisible = info.visibleItemsInfo.lastOrNull()
-            OcListScroll.isAtBottom(
+            pinnedToBottom = OcListScroll.isAtBottom(
                 totalItems = info.totalItemsCount,
                 lastVisibleIndex = lastVisible?.index ?: -1,
                 lastVisibleItemEnd = lastVisible?.let { it.offset + it.size } ?: 0,
@@ -102,7 +110,7 @@ fun OpenCodeMessageList(
             landedFor = sessionKey
             landedOnce = true
         }
-        if (landing || atBottom) {
+        if (landing || pinnedToBottom) {
             listState.scrollToItem(target, Int.MAX_VALUE)
         }
     }
