@@ -25,9 +25,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -62,6 +62,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -76,6 +78,7 @@ import androidx.compose.ui.unit.sp
 import com.arka.agent.ChatEngine
 import com.arka.agent.ComposerSend
 import com.arka.agent.MainViewModel
+import com.arka.agent.OcListScroll
 import com.arka.agent.ui.LocalLanguage
 import com.arka.agent.ui.tr
 import com.arka.agent.ui.trFor
@@ -304,6 +307,8 @@ fun ChatScreen(vm: MainViewModel) {
                         OpenCodeMessageList(
                             messages = ocMessages,
                             modifier = Modifier.fillMaxSize(),
+                            busy = ocBusy,
+                            sessionKey = "$currentId|$ocSessionId",
                             onReplyClick = { item ->
                                 ocReplyingTo = item
                                 ocReplyPreview = "Balas ke: " + item.text.take(100)
@@ -946,7 +951,11 @@ private fun MessageList(
     onJumpConsumed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val listState = rememberLazyListState()
+    // State ter-key sesi (AND-T6 / M-1): ganti sesi me-reset posisi scroll
+    // alih-alih mewarisi posisi sesi sebelumnya. rememberLazyListState di
+    // BOM ini hanya menerima index/offset, jadi keying lewat remember{}
+    // yang menghasilkan LazyListState baru per sesi.
+    val listState = remember(sessionId) { LazyListState() }
     // Indeks pesan yang sedang dibalas, dipakai untuk highlight sesaat setelah
     // kutipan diketuk. `derivedStateOf` menjaga recompose tetap ringan.
     var highlightedId by remember(sessionId) { mutableStateOf<String?>(null) }
@@ -957,7 +966,7 @@ private fun MessageList(
     LaunchedEffect(jumpRequest) {
         val id = jumpRequest ?: return@LaunchedEffect
         val idx = messages.indexOfFirst { it.id == id }
-        if (idx < 0) {
+        if (idx < 0 || idx > messages.lastIndex) {
             onJumpConsumed()
             return@LaunchedEffect
         }
@@ -972,20 +981,41 @@ private fun MessageList(
     // scroll memakai nilai ini supaya ikut turun saat panel aktivitas tumbuh.
     val liveIndex = if (turnActive || streaming.isNotEmpty()) messages.size else -1
 
-    // Lompatan INSTAN, bukan animasi: saat sesi dibuka / diganti, riwayat
-    // langsung berada di pesan terakhir. Tidak perlu menunggu scroll berjalan.
-    LaunchedEffect(sessionId) {
-        if (!autoScroll) return@LaunchedEffect
-        val target = if (liveIndex >= 0) liveIndex else messages.lastIndex.coerceAtLeast(0)
-        if (target >= 0) listState.scrollToItem(target)
+    // SATU pendorong scroll bawah (AND-T6 / M-1+M-2): landing instan saat
+    // pesan sesi ini tiba (async load — efek sesi lama membaca daftar basi
+    // sesi sebelumnya), lalu follow streaming HANYA bila pengguna sudah di
+    // bawah — membaca ke atas tidak lagi ditarik balik per batch token.
+    // `activity.size` ikut jadi kunci: tool baru menambah tinggi bubble
+    // live. Lompatan kutipan (highlightedId) tetap menekan follow sesaat.
+    var landedFor by remember { mutableStateOf<String?>(null) }
+    val atBottom by remember(listState) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            OcListScroll.isAtBottom(
+                totalItems = info.totalItemsCount,
+                lastVisibleIndex = lastVisible?.index ?: -1,
+                lastVisibleItemEnd = lastVisible?.let { it.offset + it.size } ?: 0,
+                viewportEnd = info.viewportEndOffset - info.afterContentPadding,
+            )
+        }
     }
-
-    // `activity.size` ikut jadi pemicu: satu tool baru menambah tinggi bubble
-    // live, dan tanpa ini bagian bawahnya tertutup kolom input.
-    LaunchedEffect(messages.size, lastContent.length, activity.size, liveIndex, autoScroll, highlightedId) {
+    LaunchedEffect(
+        sessionId, messages.size, messages.lastOrNull()?.id, lastContent.length,
+        activity.size, liveIndex, autoScroll, highlightedId,
+    ) {
         if (!autoScroll || highlightedId != null) return@LaunchedEffect
-        val target = if (liveIndex >= 0) liveIndex else messages.lastIndex.coerceAtLeast(0)
-        if (target >= 0) listState.scrollToItem(target)
+        val target = if (liveIndex >= 0) liveIndex else messages.lastIndex
+        if (target < 0) return@LaunchedEffect
+        val landing = messages.isNotEmpty() && landedFor != sessionId
+        if (!landing && !atBottom) return@LaunchedEffect
+        // Tunggu layout memuat item target lalu clamp ke total terukur
+        // (kelas S-1); lompatan INSTAN untuk landing maupun follow.
+        snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > target }
+        val clamped = OcListScroll.clampTarget(target, listState.layoutInfo.totalItemsCount)
+        if (clamped < 0) return@LaunchedEffect
+        if (landing) landedFor = sessionId
+        listState.scrollToItem(clamped)
     }
 
     // SelectionContainer: teks bisa dipilih/dicopy dengan long-press sistem,

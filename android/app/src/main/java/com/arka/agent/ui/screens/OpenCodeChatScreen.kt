@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
@@ -27,15 +28,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.arka.agent.MainViewModel
+import com.arka.agent.OcFormAnswers
+import com.arka.agent.OcListScroll
 import com.arka.agent.core.OpenCodeChatItem
 import com.arka.agent.core.OpenCodeFormUi
 import com.arka.agent.ui.components.ClayCard
@@ -216,19 +222,63 @@ fun OpenCodeChatScreen(vm: MainViewModel, onClose: () -> Unit) {
     }
 }
 
-/** Daftar pesan OpenCode untuk disematkan di tab Chat utama Arka. */
+/**
+ * Daftar pesan OpenCode untuk disematkan di tab Chat utama Arka.
+ *
+ * Scroll (AND-T6 / I-11): state ter-key oleh [sessionKey] supaya ganti
+ * sesi me-reset posisi; landing instan ke bawah saat pesan sesi itu tiba
+ * (async load), lalu follow hanya bila pengguna sudah di bawah
+ * ([OcListScroll.isAtBottom] dari layoutInfo) — daftar yang ditarik naik
+ * untuk membaca tidak ditarik balik oleh poll berikutnya.
+ */
 @Composable
 fun OpenCodeMessageList(
     messages: List<OpenCodeChatItem>,
     modifier: Modifier = Modifier,
     onReplyClick: ((OpenCodeChatItem) -> Unit)? = null,
+    busy: Boolean = false,
+    sessionKey: String? = null,
 ) {
+    // rememberLazyListState di BOM ini hanya menerima index/offset;
+    // keying sesi via remember{} penghasil LazyListState baru.
+    val listState = remember(sessionKey) { LazyListState() }
+    var landedFor by remember(sessionKey) { mutableStateOf<String?>(null) }
+    // Baris "Berpikir…" (AND-T6 / M-12): string sama dengan bubble inti.
+    val showThinking = busy && (messages.isEmpty() || messages.lastOrNull()?.kind == "user")
+    val lastItem = messages.lastOrNull()
+    val atBottom by remember(listState) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            OcListScroll.isAtBottom(
+                totalItems = info.totalItemsCount,
+                lastVisibleIndex = lastVisible?.index ?: -1,
+                lastVisibleItemEnd = lastVisible?.let { it.offset + it.size } ?: 0,
+                viewportEnd = info.viewportEndOffset - info.afterContentPadding,
+            )
+        }
+    }
+    LaunchedEffect(sessionKey, messages.size, lastItem?.id, lastItem?.text?.length, showThinking) {
+        if (messages.isEmpty()) return@LaunchedEffect
+        val target0 = if (showThinking) messages.size else messages.lastIndex
+        // Tunggu layout memuat item target, lalu clamp ke total terukur
+        // (kelas S-1: indeks di luar rentang tidak pernah di-scroll).
+        snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > target0 }
+        val target = OcListScroll.clampTarget(target0, listState.layoutInfo.totalItemsCount)
+        if (target < 0) return@LaunchedEffect
+        val landing = landedFor != sessionKey
+        if (landing) landedFor = sessionKey
+        if (landing || atBottom) {
+            listState.scrollToItem(target, Int.MAX_VALUE)
+        }
+    }
     LazyColumn(
         modifier = modifier,
+        state = listState,
         contentPadding = PaddingValues(Space.md),
         verticalArrangement = Arrangement.spacedBy(Space.sm),
     ) {
-        if (messages.isEmpty()) {
+        if (messages.isEmpty() && !showThinking) {
             item {
                 Text(
                     tr(
@@ -246,6 +296,15 @@ fun OpenCodeMessageList(
                 item,
                 onReply = if (onReplyClick != null) ({ onReplyClick(item) }) else null,
             )
+        }
+        if (showThinking) {
+            item(key = "oc-thinking") {
+                Text(
+                    tr("Berpikir…", "Thinking…", "考えています…"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = clay.muted,
+                )
+            }
         }
     }
 }
@@ -307,11 +366,20 @@ fun OpenCodeFormCard(
             }
         }
         Spacer(Modifier.height(Space.xs))
-        Button(onClick = {
-            val answers = selections + texts.mapValues { listOf(it.value) }
-            onSubmit(answers)
-        }) {
-            Text(tr("Jawab", "Answer", "回答"))
+        val answers = selections + texts.mapValues { listOf(it.value) }
+        Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+            // Jawab mati selagi field wajib belum terjawab (AND-T6 / M-5);
+            // Lewati mengirim {} lewat jalur reply yang sama (kartu hanya
+            // bersih bila server menerima, sisi VM).
+            Button(
+                onClick = { onSubmit(answers) },
+                enabled = !OcFormAnswers.hasMissingRequired(form.fields, answers),
+            ) {
+                Text(tr("Jawab", "Answer", "回答"))
+            }
+            OutlinedButton(onClick = { onSubmit(emptyMap()) }) {
+                Text(tr("Lewati", "Skip", "スキップ"))
+            }
         }
     }
 }

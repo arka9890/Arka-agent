@@ -316,6 +316,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val pendingOcMappingMirrors = mutableMapOf<String, String>()
 
+    /**
+     * Kartu izin/form OpenCode yang sudah berhasil dijawab ("sid:id"),
+     * supaya fetch poll yang tertinggal (server belum konsisten) tidak
+     * menghidupkan lagi kartu yang sudah dijawab (AND-T6 / M-4). Entri
+     * dipangkas poll saat fetch sukses mengembalikan null/id lain untuk
+     * sesi itu. Akses hanya thread utama (aksi UI + viewModelScope).
+     */
+    private val answeredOcPerms = mutableSetOf<String>()
+    private val answeredOcForms = mutableSetOf<String>()
+
+    /**
+     * Workspace terakhir yang diluncurkan ke `opencodeStart` oleh VM ini;
+     * fallback [OcWorkspaceDefer] bila status server tidak mengisi field
+     * workspace. Di-set sesudah start sukses di jalur ensure/start.
+     */
+    @Volatile
+    private var lastLaunchedOcWorkspace: String? = null
+
+    /** Workspace host sesi Arka [arkaId]; kosong = global/tak dikenal. */
+    private fun workspaceOf(arkaId: String?): String =
+        _sessions.value.firstOrNull { it.id == arkaId }?.workspace.orEmpty()
+
+    /** Hasil [ensureOpenCodeServerForWorkspace] (AND-T6 / I-10). */
+    private enum class OcEnsureResult { READY, DEFERRED, SKIPPED, START_FAILED }
+
     // OpenCode lokal bukan mode terpisah lagi: ia satu provider
     // (OPENCODE_LOCAL_PROVIDER_ID) yang dipilih per sesi lewat dropdown
     // model yang sama seperti provider lain. Sesi yang provider_id-nya itu
@@ -383,9 +408,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Segarkan daftar model dari server OpenCode (`GET /api/model`). */
     fun refreshOpenCodeModels() = viewModelScope.launch {
+        // Gagal: daftar lama dipertahankan, kegagalan diberitahukan
+        // (AND-T6 / M-6) — sebelumnya runCatching telan tanpa handler.
         runCatching {
             val raw = repo.opencodeHttp("GET", "/api/model", "", 30)
-            val arr = dataArrayOf(raw) ?: return@runCatching
+            val arr = dataArrayOf(raw)
+                ?: throw IllegalStateException("Respons model OpenCode tidak valid")
             val out = mutableListOf<OpenCodeModelUi>()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
@@ -409,11 +437,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .sortedWith(
                     compareBy({ it.providerID.lowercase() }, { it.name.lowercase() })
                 )
-        }
+        }.onFailure { notify(it.message ?: "Gagal memuat model OpenCode") }
     }
 
     /** Ganti model sesi OpenCode yang sedang aktif (server-side switch). */
     fun setOpenCodeSessionModel(entry: String) {
+        // Nilai sebelumnya ditangkap sebelum set optimistis supaya POST
+        // yang gagal bisa mengembalikan model lokal (AND-T6 / M-6).
+        val prevEntry = _sessions.value
+            .firstOrNull { it.id == _currentSessionId.value }?.model.orEmpty()
         setSessionModel(OPENCODE_LOCAL_PROVIDER_ID, entry)
         val sid = _ocSessionId.value ?: return
         val parts = entry.split("/", limit = 2)
@@ -429,6 +461,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                     .toString()
                 repo.opencodeHttp("POST", "/api/session/$sid/model", body, 30)
+            }.onFailure { e ->
+                notify(e.message ?: "Gagal menerapkan model OpenCode")
+                // Kembalikan hanya bila model lokal masih entri yang gagal
+                // ini (pengguna belum memilih lain selagi POST berjalan).
+                val cur = _sessions.value
+                    .firstOrNull { it.id == _currentSessionId.value }?.model.orEmpty()
+                if (cur == entry) {
+                    setSessionModel(OPENCODE_LOCAL_PROVIDER_ID, prevEntry)
+                }
             }
         }
     }
@@ -1416,18 +1457,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * panggilan start di Rust yang me-restart server dengan bind baru.
      */
     fun ensureOpenCodeServer() = viewModelScope.launch {
-        if (_opencodeBusy.value) return@launch
-        val st = runCatching { repo.opencodeStatus() }.getOrNull() ?: return@launch
-        if (!st.installed) return@launch
-        val desired = currentWorkspace()
-        if (st.healthy && st.workspace == desired) return@launch
-        _opencodeBusy.value = true
+        // desired dibaca di sini (perilaku lama: workspace sesi tampil saat
+        // coroutine berjalan). Turn lain in-flight dihitung apa adanya:
+        // pemanggil ini bukan turn.
+        when (ensureOpenCodeServerForWorkspace(currentWorkspace(), excludeOwnerArkaId = null)) {
+            OcEnsureResult.DEFERRED -> notify(
+                "Memindahkan server OpenCode ditunda: turn OpenCode lain masih berjalan.",
+            )
+            OcEnsureResult.START_FAILED -> {
+                // Pesan kegagalan sudah diberitahukan helper.
+            }
+            else -> Unit
+        }
+    }
+
+    /**
+     * Pastikan server OpenCode sehat di [desired] (AND-T6 / I-10). Bila
+     * workspace harus berganti selagi turn OpenCode lain in-flight —
+     * dihitung [OcWorkspaceDefer.shouldDefer] dengan turn milik
+     * [excludeOwnerArkaId] dikecualikan (jalur kirim mengecualikan
+     * turn-nya sendiri; gerbang masuk kirim sudah menolak bila turn LAIN
+     * berjalan) — restart DITUNDA: `opencodeStart` tidak dipanggil sama
+     * sekali dan hasilnya [OcEnsureResult.DEFERRED]. Pemanggil jalur
+     * buka-sesi tetap melanjutkan muat pesan (tulis UI tergerbang sesi
+     * AND-T4); pemanggil jalur kirim membatalkan SEBELUM prompt POST.
+     * Workspace server dari status JNI, fallback [lastLaunchedOcWorkspace].
+     */
+    private suspend fun ensureOpenCodeServerForWorkspace(
+        desired: String,
+        excludeOwnerArkaId: String?,
+    ): OcEnsureResult {
+        var startedBusy = false
         try {
-            runCatching { repo.opencodeStart(desired) }
-                .onFailure { notify(it.message ?: "Gagal menyalakan server OpenCode") }
+            if (_opencodeBusy.value) return OcEnsureResult.SKIPPED
+            val st = runCatching { repo.opencodeStatus() }.getOrNull()
+                ?: return OcEnsureResult.SKIPPED
+            if (!st.installed) return OcEnsureResult.SKIPPED
+            if (st.healthy && st.workspace == desired) return OcEnsureResult.READY
+            val turnInFlight = (ocSendInFlight || ocTurnOwnerArkaId != null) &&
+                ocTurnOwnerArkaId != excludeOwnerArkaId
+            val serverWs = OcWorkspaceDefer.effectiveServerWorkspace(
+                st.workspace, lastLaunchedOcWorkspace,
+            )
+            if (OcWorkspaceDefer.shouldDefer(turnInFlight, serverWs, desired)) {
+                return OcEnsureResult.DEFERRED
+            }
+            _opencodeBusy.value = true
+            startedBusy = true
+            return runCatching { repo.opencodeStart(desired) }
+                .onSuccess { lastLaunchedOcWorkspace = desired }
+                .fold(
+                    { OcEnsureResult.READY },
+                    { e ->
+                        notify(e.message ?: "Gagal menyalakan server OpenCode")
+                        OcEnsureResult.START_FAILED
+                    },
+                )
         } finally {
-            _opencodeBusy.value = false
-            refreshOpenCode()
+            if (startedBusy) {
+                _opencodeBusy.value = false
+                refreshOpenCode()
+            }
         }
     }
 
@@ -1435,8 +1525,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_opencodeBusy.value) return
         _opencodeBusy.value = true
         viewModelScope.launch {
-            runCatching { repo.opencodeStart(currentWorkspace()) }
-                .onSuccess { notify(it) }
+            val desired = currentWorkspace()
+            runCatching { repo.opencodeStart(desired) }
+                .onSuccess {
+                    lastLaunchedOcWorkspace = desired
+                    notify(it)
+                }
                 .onFailure { notify(it.message ?: "Gagal menyalakan server OpenCode") }
             _opencodeBusy.value = false
             refreshOpenCode()
@@ -1475,6 +1569,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (id.isBlank()) throw IllegalStateException("Server tidak mengembalikan id sesi")
                     id.also { opencodeSessionId = it }
                 }
+                // Baseline pra-prompt (AND-T6 Lane-B M-4): sesi dipakai ulang
+                // antar uji, jadi balasan sukses hanya boleh teks assistant
+                // BARU (id belum ada di baseline atau teksnya berubah) —
+                // teks basi sesi yang sama tidak lagi lolos sebagai balasan.
+                // Fetch baseline gagal ditoleransi sebagai baseline kosong
+                // (prompt berikutnya hampir pasti gagal juga dan errornya
+                // yang tampil).
+                val baseline = runCatching {
+                    parseOpenCodeMessages(
+                        repo.opencodeHttp(
+                            "GET",
+                            "/api/session/$sid/message?limit=50&order=desc",
+                            "",
+                            30,
+                        ),
+                    )
+                }.getOrDefault(emptyList())
+                    .filter { it.kind == "assistant" }
+                    .associate { it.id to it.text }
                 val body = org.json.JSONObject().put("text", text).toString()
                 repo.opencodeHttp("POST", "/api/session/$sid/prompt", body, 30)
                 repo.opencodeHttp("POST", "/api/experimental/session/$sid/wait", "", 900)
@@ -1484,48 +1597,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     "",
                     30,
                 )
-                latestAssistantText(raw)
+                OcTurnBaseline.newAssistantText(baseline, parseOpenCodeMessages(raw))
                     ?: throw IllegalStateException("Balasan OpenCode kosong")
             }
             _opencodeBusy.value = false
             refreshOpenCode()
             onDone(result)
         }
-    }
-
-    /** Teks assistant terakhir dari respons daftar pesan OpenCode (toleran bentuk). */
-    private fun latestAssistantText(raw: String): String? {
-        val arr = try {
-            org.json.JSONArray(raw)
-        } catch (e: Exception) {
-            org.json.JSONObject(raw).optJSONArray("data")
-        } ?: return null
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val info = item.optJSONObject("info") ?: item
-            val kind = info.optString("type").ifBlank { info.optString("role") }
-            if (kind != "assistant") continue
-            val parts = when {
-                item.has("parts") -> item.optJSONArray("parts")
-                item.has("content") -> item.optJSONArray("content")
-                info.has("parts") -> info.optJSONArray("parts")
-                else -> info.optJSONArray("content")
-            }
-            val texts = mutableListOf<String>()
-            if (parts != null) {
-                for (j in 0 until parts.length()) {
-                    val p = parts.optJSONObject(j) ?: continue
-                    if (p.optString("type") == "text") {
-                        p.optString("text").takeIf { it.isNotBlank() }?.let { texts.add(it) }
-                    }
-                }
-            }
-            if (texts.isNotEmpty()) return texts.joinToString("\n")
-            val err = info.optJSONObject("error")?.optString("message").orEmpty()
-                .ifBlank { item.optJSONObject("error")?.optString("message").orEmpty() }
-            if (err.isNotBlank()) return "Error OpenCode: $err"
-        }
-        return null
     }
 
     // ------------------------------------------------- panel chat OpenCode
@@ -1626,6 +1704,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _ocMessages.value = msgs
                 }
             }
+            .onFailure { e ->
+                // AND-T6 (G): 404 definitif dari server (kontrak Rust
+                // "HTTP 404 ...") berarti sesi terpetakan sudah tidak ada
+                // di server — mapping dibersihkan supaya kirim berikutnya
+                // membuat sesi baru, bukan wedge selamanya. Kegagalan
+                // transient lain mempertahankan mapping+slot. Keduanya
+                // hanya bila sesi asal masih tampil (gerbang AND-T4).
+                if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value) &&
+                    _ocSessionId.value == sid
+                ) {
+                    if (OcHttpError.isNotFound(e.message)) {
+                        capturedArkaId?.let { arkaId ->
+                            persistOcSessionMapping(arkaId, "")
+                        }
+                        _ocSessionId.value = null
+                        _ocMessages.value = emptyList()
+                        _ocPendingPermission.value = null
+                        _ocPendingQuestion.value = null
+                        notify("Sesi server tidak ditemukan; sesi baru dibuat saat kirim berikutnya.")
+                    } else {
+                        notify(e.message ?: "Gagal memuat pesan OpenCode")
+                    }
+                }
+            }
     }
 
     /**
@@ -1668,6 +1770,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ocTurnOwnerArkaId = capturedArkaId
         viewModelScope.launch {
             var sid: String? = null
+            var mappedSid: String? = null
             try {
                 // Petakan sesi Arka -> sesi OpenCode supaya satu sesi chat
                 // Arka selalu membuka percakapan OpenCode yang sama.
@@ -1676,12 +1779,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // masih tampil, supaya prep kirim turn latar tidak
                 // menanamkan percakapannya ke sesi yang sedang dibuka.
                 val arkaId = capturedArkaId
-                val mappedSid = arkaId?.let {
+                mappedSid = arkaId?.let {
                     _settings.value["oc_session_for_$it"]?.takeIf { v -> v.isNotBlank() }
                 }
                 sid = mappedSid ?: _ocSessionId.value ?: createOpenCodeSessionInternal(capturedArkaId)
                 if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
                     _ocSessionId.value = sid
+                }
+                // Pastikan server di workspace sesi asal SEBELUM prompt
+                // (AND-T6 / I-10). Turn sendiri dikecualikan dari predikat
+                // defer — gerbang masuk di atas sudah menolak kirim bila
+                // turn LAIN masih in-flight — jadi di sini ensure hanya
+                // me-restart server bila perlu, dan abort bila hasil
+                // akhirnya tetap bukan server di workspace yang benar:
+                // prompt tidak pernah diposting ke server workspace lain.
+                // SKIPPED (engine tak terpasang/status gagal/start sibuk)
+                // mempertahankan perilaku lama: prompt POST yang gagal
+                // memberitakan lewat catch.
+                when (
+                    ensureOpenCodeServerForWorkspace(
+                        workspaceOf(capturedArkaId),
+                        excludeOwnerArkaId = capturedArkaId,
+                    )
+                ) {
+                    OcEnsureResult.DEFERRED -> {
+                        if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
+                            notify("Kirim ditunda: server OpenCode masih dipakai turn lain di workspace berbeda.")
+                        }
+                        return@launch
+                    }
+                    OcEnsureResult.START_FAILED -> return@launch
+                    else -> Unit
                 }
                 // Terapkan model sesi (bentuk providerID/modelID) di server.
                 val entry = _sessions.value.firstOrNull { it.id == arkaId }
@@ -1751,31 +1879,192 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 fun appliesNow() = OcSessionRouting.shouldApplyOcWrite(
                     capturedArkaId, _currentSessionId.value,
                 ) && _ocSessionId.value == sid
-                while (!ocInterrupt && System.currentTimeMillis() < deadline) {
-                    runCatching { fetchOpenCodeMessages(sid) }
-                        .onSuccess { if (appliesNow()) _ocMessages.value = it }
-                    val perm = runCatching { fetchOpenCodePermission(sid) }.getOrNull()
-                    if (appliesNow()) _ocPendingPermission.value = perm
-                    val form = runCatching { fetchOpenCodeForm(sid) }.getOrNull()
-                    if (appliesNow()) _ocPendingQuestion.value = form
-                    if (perm == null && form == null) {
-                        val active = runCatching { fetchOpenCodeActive() }
-                            .getOrDefault(emptySet())
-                        if (sid !in active) break
-                    }
-                    delay(1_500)
-                }
-                if (ocInterrupt) {
+                // Semantik terminal loop (AND-T6 / I-9, M-4, M-17; mirror
+                // desktop poll_decision): kegagalan fetch dihitung beruntun
+                // (batas 4), turn tak pernah aktif dihukum grace 10 poll,
+                // idle 2x sesudah pernah aktif = Complete. Cancel dicek di
+                // puncak iterasi DAN di antara tiap fetch.
+                var activeFails = 0
+                var messagesFails = 0
+                var sawActive = false
+                var idleStreak = 0
+                var pollsSincePrompt = 0
+                var baselineIds: Set<String>? = null
+                var turnHasNewAssistant = false
+                // Kartu pending terakhir yang fetch-nya SUKSES: fetch gagal
+                // mempertahankan nilai sebelumnya (kartu + ketikan form
+                // tidak lagi hilang satu siklus, M-4).
+                var lastPerm: OpenCodePermissionUi? = null
+                var lastForm: OpenCodeFormUi? = null
+                suspend fun interruptTurn() {
+                    // Minta server menghentikan turn; best-effort (server
+                    // mungkin justru penyebab Err terminal).
                     runCatching {
                         repo.opencodeHttp("POST", "/api/session/$sid/interrupt", "", 15)
                     }
                 }
-                runCatching { fetchOpenCodeMessages(sid) }
-                    .onSuccess { msgs -> if (appliesNow()) _ocMessages.value = msgs }
+                var terminal: OcPollDecision.Decision = OcPollDecision.Decision.Cancelled
+                loop@ while (true) {
+                    if (ocInterrupt) {
+                        terminal = OcPollDecision.Decision.Cancelled
+                        break@loop
+                    }
+                    runCatching { fetchOpenCodeMessages(sid) }
+                        .onSuccess { msgs ->
+                            messagesFails = 0
+                            if (appliesNow()) _ocMessages.value = msgs
+                            val base = baselineIds
+                            if (base == null) {
+                                // Fetch sukses pertama: definisikan baseline
+                                // saja (mirror desktop; teks turn lalu /
+                                // race turn-cepat tidak ikut terhitung).
+                                baselineIds = OcTurnBaseline.baselineIds(msgs)
+                            } else if (OcTurnBaseline.hasNewAssistantText(base, msgs)) {
+                                turnHasNewAssistant = true
+                            }
+                        }
+                        .onFailure { messagesFails++ }
+                    if (ocInterrupt) {
+                        terminal = OcPollDecision.Decision.Cancelled
+                        break@loop
+                    }
+                    runCatching { fetchOpenCodePermission(sid) }
+                        .onSuccess { perm ->
+                            // Pangkas entri answered sesi ini selain id yang
+                            // dikembalikan; id yang sudah dijawab tidak
+                            // ditulis ulang (fetch tertinggal, M-4).
+                            answeredOcPerms.removeAll { it.startsWith("$sid:") && it != "$sid:${perm?.id}" }
+                            if (perm != null && "$sid:${perm.id}" in answeredOcPerms) {
+                                lastPerm = null
+                            } else {
+                                lastPerm = perm
+                                if (appliesNow()) _ocPendingPermission.value = perm
+                            }
+                        }
+                    if (ocInterrupt) {
+                        terminal = OcPollDecision.Decision.Cancelled
+                        break@loop
+                    }
+                    runCatching { fetchOpenCodeForm(sid) }
+                        .onSuccess { form ->
+                            answeredOcForms.removeAll { it.startsWith("$sid:") && it != "$sid:${form?.id}" }
+                            if (form != null && "$sid:${form.id}" in answeredOcForms) {
+                                lastForm = null
+                            } else {
+                                lastForm = form
+                                if (appliesNow()) _ocPendingQuestion.value = form
+                            }
+                        }
+                    if (ocInterrupt) {
+                        terminal = OcPollDecision.Decision.Cancelled
+                        break@loop
+                    }
+                    val hasPending = lastPerm != null || lastForm != null
+                    if (!hasPending) {
+                        runCatching { fetchOpenCodeActive() }
+                            .onSuccess { active ->
+                                activeFails = 0
+                                if (sid in active) {
+                                    sawActive = true
+                                    idleStreak = 0
+                                } else {
+                                    idleStreak++
+                                    if (!sawActive) pollsSincePrompt++
+                                }
+                            }
+                            .onFailure { activeFails++ }
+                    } else {
+                        // Menunggu kartu dijawab: bukan idle, bukan belum
+                        // mulai — kedua counter dibiarkan (mirror desktop);
+                        // hanya deadline yang membatasinya.
+                        idleStreak = 0
+                    }
+                    val decision = OcPollDecision.decide(
+                        OcPollDecision.Inputs(
+                            cancelled = ocInterrupt,
+                            deadlineExceeded = System.currentTimeMillis() >= deadline,
+                            activeFails = activeFails,
+                            messagesFails = messagesFails,
+                            sawActive = sawActive,
+                            idleStreak = idleStreak,
+                            pollsSincePrompt = pollsSincePrompt,
+                            hasPending = hasPending,
+                        ),
+                    )
+                    if (decision != OcPollDecision.Decision.Continue) {
+                        terminal = decision
+                        break@loop
+                    }
+                    delay(1_500)
+                }
+                when (terminal) {
+                    OcPollDecision.Decision.Cancelled -> {
+                        // Batal oleh user: interrupt + fetch akhir best-effort
+                        // (perilaku lama dipertahankan), tanpa notify error.
+                        interruptTurn()
+                        runCatching { fetchOpenCodeMessages(sid) }
+                            .onSuccess { msgs -> if (appliesNow()) _ocMessages.value = msgs }
+                    }
+                    is OcPollDecision.Decision.Err -> {
+                        // Kegagalan terminal: interrupt server turn, coba
+                        // snapshot terakhir apa adanya, lalu notify SEKALI
+                        // dan hanya bila sesi asal masih tampil (gerbang
+                        // yang sama dengan catch turn); turn latar yang
+                        // berakhir di tempat lain tidak berteriak di depan.
+                        interruptTurn()
+                        runCatching { fetchOpenCodeMessages(sid) }
+                            .onSuccess { msgs -> if (appliesNow()) _ocMessages.value = msgs }
+                        if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
+                            notify(terminal.message)
+                        }
+                    }
+                    OcPollDecision.Decision.Complete -> {
+                        // Hanya jalur ini yang nasibnya ditentukan fetch
+                        // akhir: gagal + belum ada teks assistant BARU turn
+                        // ini (baseline fetch pertama) -> Err terlihat;
+                        // gagal tapi teks baru sudah tampil -> diam.
+                        runCatching { fetchOpenCodeMessages(sid) }
+                            .onSuccess { msgs -> if (appliesNow()) _ocMessages.value = msgs }
+                            .onFailure { e ->
+                                if (!turnHasNewAssistant &&
+                                    OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)
+                                ) {
+                                    notify(
+                                        "Turn OpenCode selesai, tetapi balasan akhirnya gagal " +
+                                            "diambil dari server: ${e.message}",
+                                    )
+                                }
+                            }
+                    }
+                    OcPollDecision.Decision.Continue -> {
+                        // Tak tercapai (loop hanya keluar via keputusan
+                        // terminal); jaga invarian desktop Minor-3: jangan
+                        // pernah jatuh ke sukses diam.
+                        interruptTurn()
+                        if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
+                            notify("Keputusan polling tidak terminal (bug internal).")
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 // Error turn latar tidak muncul di sesi depan.
                 if (OcSessionRouting.shouldApplyOcWrite(capturedArkaId, _currentSessionId.value)) {
-                    notify(e.message ?: "Gagal mengirim ke OpenCode")
+                    // 404 definitif pada sesi terpetakan (AND-T6 / G): server
+                    // sudah tidak punya sesi itu — mapping dibersihkan di
+                    // sini (tanpa auto-resend), kirim berikutnya membuat
+                    // sesi baru. Hanya untuk sid yang memang dari mapping.
+                    if (mappedSid != null && sid == mappedSid &&
+                        OcHttpError.isNotFound(e.message)
+                    ) {
+                        capturedArkaId?.let { arkaId ->
+                            persistOcSessionMapping(arkaId, "")
+                        }
+                        _ocSessionId.value = null
+                        _ocMessages.value = emptyList()
+                        notify("Sesi server tidak ditemukan; sesi baru dibuat saat kirim berikutnya.")
+                    } else {
+                        notify(e.message ?: "Gagal mengirim ke OpenCode")
+                    }
                 }
             } finally {
                 // Urutan serialisasi Begin/End: tulis UI digerbang sesi,
@@ -1825,7 +2114,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 body,
                 30,
             )
-        }.onSuccess { _ocPendingPermission.value = null }
+        }.onSuccess {
+            // Catat jawaban sukses supaya poll yang tertinggal tidak
+            // menghidupkan lagi kartu ini (AND-T6 / M-4); kartu dibersihkan
+            // hanya di jalur sukses (perilaku lama dipertahankan).
+            answeredOcPerms.add("${p.sessionId}:${p.id}")
+            _ocPendingPermission.value = null
+        }
             .onFailure { notify(it.message ?: "Gagal menjawab izin") }
     }
 
@@ -2048,27 +2343,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val form = _ocPendingQuestion.value ?: return@launch
             runCatching {
+                // Nilai final dari [OcFormAnswers.buildValues] (AND-T6 /
+                // M-5): field opsional tak terjawab diomit, tidak lagi
+                // memfabricasi false/0/0.0. Skip dari UI mengirim map
+                // kosong -> {"answer":{}} lewat jalur reply yang sama.
                 val answer = org.json.JSONObject()
-                for (field in form.fields) {
-                    val labels = answers[field.key].orEmpty().filter { it.isNotBlank() }
-                    val values = labels.map { lbl ->
-                        field.options.firstOrNull { it.label == lbl }?.value ?: lbl
-                    }
-                    when (field.type) {
-                        "multiselect" ->
-                            if (values.isNotEmpty()) {
-                                answer.put(field.key, org.json.JSONArray(values))
-                            }
-                        "boolean" ->
-                            answer.put(
-                                field.key,
-                                values.firstOrNull()?.toBooleanStrictOrNull() ?: false,
-                            )
-                        "number" ->
-                            answer.put(field.key, values.firstOrNull()?.toDoubleOrNull() ?: 0.0)
-                        "integer" ->
-                            answer.put(field.key, values.firstOrNull()?.toLongOrNull() ?: 0L)
-                        else -> values.firstOrNull()?.let { answer.put(field.key, it) }
+                for ((key, value) in OcFormAnswers.buildValues(form.fields, answers)) {
+                    when (value) {
+                        is List<*> -> answer.put(
+                            key,
+                            org.json.JSONArray(value.filterIsInstance<String>()),
+                        )
+                        is Boolean -> answer.put(key, value)
+                        is Double -> answer.put(key, value)
+                        is Long -> answer.put(key, value)
+                        else -> answer.put(key, value.toString())
                     }
                 }
                 val body = org.json.JSONObject().put("answer", answer).toString()
@@ -2078,7 +2367,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     body,
                     30,
                 )
-            }.onSuccess { _ocPendingQuestion.value = null }
+            }.onSuccess {
+                // Sukses saja yang membersihkan (non-optimistic, lama);
+                // catat di set answered supaya poll tertinggal tidak
+                // menghidupkan lagi kartu ini (AND-T6 / M-4).
+                answeredOcForms.add("${form.sessionId}:${form.id}")
+                _ocPendingQuestion.value = null
+            }
                 .onFailure { notify(it.message ?: "Gagal menjawab pertanyaan") }
         }
 
@@ -2223,7 +2518,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val text = info.optString("text")
                     .ifBlank { item.optString("text") }
                     .ifBlank { partTexts("text").joinToString("\n") }
-                if (text.isBlank()) null else OpenCodeChatItem(id, "user", text)
+                // Pesan file-saja: teks kosong tetapi ada part file — ikut
+                // tampil (lampiran tanpa teks, AND-T6 / M-12) alih-alih
+                // terbuang ke null. Nama file masuk daftar tools supaya
+                // bubble menampilkannya.
+                val fileLabels = mutableListOf<String>()
+                var hasFilePart = false
+                if (parts != null) {
+                    for (j in 0 until parts.length()) {
+                        val p = parts.optJSONObject(j) ?: continue
+                        if (p.optString("type") == "file") {
+                            hasFilePart = true
+                            val name = p.optString("name")
+                                .ifBlank { p.optString("filename") }
+                                .ifBlank { p.optString("mime") }
+                            if (name.isNotBlank()) fileLabels.add(name)
+                        }
+                    }
+                }
+                when {
+                    text.isBlank() && !hasFilePart -> null
+                    else -> OpenCodeChatItem(
+                        id,
+                        "user",
+                        text,
+                        if (hasFilePart && fileLabels.isEmpty()) listOf("lampiran") else fileLabels,
+                    )
+                }
             }
             "assistant" -> {
                 val texts = partTexts("text")
@@ -2631,4 +2952,230 @@ object ComposerSend {
 
     fun shouldAcceptSend(body: String, attachmentCount: Int): Boolean =
         body.isNotBlank() || attachmentCount > 0
+}
+
+/**
+ * Keputusan terminal loop poll OpenCode yang murni (AND-T6 / I-9), dicerminkan
+ * dari semantik desktop `poll_decision` (crates/arka-desktop ocengine.rs T6b)
+ * — bukan kode desktopnya. Presedensi: cancel > deadline > fetch beruntun
+ * (pesan lalu aktif, ambang [FETCH_FAIL_LIMIT]) > pending (Continue) >
+ * never-active grace > idle-complete. Counter dirawat pemanggil: tiap fetch
+ * sukses mereset counternya sendiri; poll berpending tidak menghitung
+ * grace/idle (idle direset pemanggil selagi pending).
+ */
+object OcPollDecision {
+
+    /** Kegagalan fetch beruntun sebelum turn dinyatakan gagal (desktop: 4). */
+    const val FETCH_FAIL_LIMIT = 4
+
+    /** Poll sukses tanpa sesi sebelum pernah aktif yang ditoleransi (desktop: 10). */
+    const val NEVER_ACTIVE_GRACE_POLLS = 10
+
+    /** Idle sukses beruntun sesudah pernah aktif untuk Complete (desktop: 2). */
+    const val IDLE_COMPLETE_STREAK = 2
+
+    const val DEADLINE_ERROR = "Turn OpenCode melewati batas waktu tanpa selesai dari server."
+    const val MESSAGES_ERROR = "Gagal mengambil pesan OpenCode dari server secara beruntun."
+    const val ACTIVE_ERROR = "Server OpenCode tidak terjangkau secara beruntun."
+    const val NEVER_ACTIVE_ERROR = "Prompt OpenCode terkirim, tetapi turn tidak pernah mulai di server."
+
+    enum class ErrKind { DEADLINE, MESSAGES_FETCH, ACTIVE_FETCH, NEVER_ACTIVE }
+
+    sealed interface Decision {
+        data object Continue : Decision
+        data object Complete : Decision
+        data object Cancelled : Decision
+        data class Err(val kind: ErrKind, val message: String) : Decision
+    }
+
+    data class Inputs(
+        val cancelled: Boolean,
+        val deadlineExceeded: Boolean,
+        val activeFails: Int,
+        val messagesFails: Int,
+        val sawActive: Boolean,
+        val idleStreak: Int,
+        val pollsSincePrompt: Int,
+        val hasPending: Boolean,
+    )
+
+    fun decide(i: Inputs): Decision {
+        if (i.cancelled) return Decision.Cancelled
+        if (i.deadlineExceeded) {
+            return Decision.Err(ErrKind.DEADLINE, DEADLINE_ERROR)
+        }
+        if (i.messagesFails >= FETCH_FAIL_LIMIT) {
+            return Decision.Err(ErrKind.MESSAGES_FETCH, MESSAGES_ERROR)
+        }
+        if (i.activeFails >= FETCH_FAIL_LIMIT) {
+            return Decision.Err(ErrKind.ACTIVE_FETCH, ACTIVE_ERROR)
+        }
+        if (i.hasPending) return Decision.Continue
+        if (!i.sawActive) {
+            return if (i.pollsSincePrompt >= NEVER_ACTIVE_GRACE_POLLS) {
+                Decision.Err(ErrKind.NEVER_ACTIVE, NEVER_ACTIVE_ERROR)
+            } else {
+                Decision.Continue
+            }
+        }
+        if (i.idleStreak >= IDLE_COMPLETE_STREAK) return Decision.Complete
+        return Decision.Continue
+    }
+}
+
+/**
+ * Deteksi teks assistant baru satu turn terhadap baseline (AND-T6).
+ * Poll loop memakai varian id (mirror desktop T3a-R1): baseline = semua id
+ * dari fetch sukses pertama turn; fetch pertama hanya mendefinisikan
+ * baseline. `askOpenCode` memakai varian peta id->teks: id baru ATAU teks
+ * berubah dihitung baru.
+ */
+object OcTurnBaseline {
+
+    /** Id semua pesan pada snapshot pertama yang sukses. */
+    fun baselineIds(messages: List<OpenCodeChatItem>): Set<String> =
+        messages.map { it.id }.toSet()
+
+    fun hasNewAssistantText(baselineIds: Set<String>, messages: List<OpenCodeChatItem>): Boolean =
+        messages.any { it.kind == "assistant" && it.text.isNotBlank() && it.id !in baselineIds }
+
+    /** Teks assistant terbaru yang id-nya baru atau teksnya berubah vs [baseline]. */
+    fun newAssistantText(
+        baseline: Map<String, String>,
+        messages: List<OpenCodeChatItem>,
+    ): String? =
+        messages.lastOrNull { m ->
+            m.kind == "assistant" && m.text.isNotBlank() &&
+                (m.id !in baseline || baseline[m.id] != m.text)
+        }?.text
+}
+
+/**
+ * Klasifikasi error HTTP OpenCode dari kontrak string Rust
+ * `http_status_error` ("HTTP {status}: {snippet}", status tampilan reqwest
+ * — arka-android opencode_engine.rs). Hanya 404 yang definitif; error
+ * transport/kegagalan lain bukan 404.
+ */
+object OcHttpError {
+
+    fun isNotFound(message: String?): Boolean =
+        message != null && (message.contains("HTTP 404") || message.startsWith("404"))
+}
+
+/**
+ * Penundaan restart server beda-workspace selagi turn OpenCode lain
+ * in-flight (AND-T6 / I-10), lapisan UX Kotlin di depan gerbang registry
+ * Rust (AND-T1). [turnInFlight] harus sudah dibersihkan pemanggil dari
+ * turn-nya sendiri (kirim mengecualikan pemiliknya sendiri).
+ */
+object OcWorkspaceDefer {
+
+    /**
+     * Workspace server efektif: status otoritatif bila terisi; fallback
+     * workspace terakhir yang diluncurkan VM-side (status kosong bisa
+     * berarti global "" maupun tak terlacak).
+     */
+    fun effectiveServerWorkspace(statusWorkspace: String, lastLaunched: String?): String? =
+        statusWorkspace.takeIf { it.isNotBlank() } ?: lastLaunched
+
+    fun shouldDefer(turnInFlight: Boolean, serverWorkspace: String?, desiredWorkspace: String): Boolean =
+        turnInFlight && serverWorkspace != null && serverWorkspace != desiredWorkspace
+}
+
+/**
+ * Predikat murni daftar scroll (AND-T6 / I-11, M-1, M-2) dari angka
+ * layoutInfo LazyList: total item, indeks item terlihat terakhir, ujung
+ * bawah item itu, dan ujung viewport (sesudah padding akhir dikurangi
+ * pemanggil).
+ */
+object OcListScroll {
+
+    fun isAtBottom(
+        totalItems: Int,
+        lastVisibleIndex: Int,
+        lastVisibleItemEnd: Int,
+        viewportEnd: Int,
+    ): Boolean =
+        totalItems > 0 && lastVisibleIndex == totalItems - 1 && lastVisibleItemEnd <= viewportEnd
+
+    /** Indeks target scroll yang aman: -1 bila daftar kosong. */
+    fun clampTarget(index: Int, totalItems: Int): Int =
+        if (totalItems <= 0) -1 else index.coerceIn(0, totalItems - 1)
+}
+
+/**
+ * Jawaban form OpenCode (AND-T6 / M-5): predikat terpenuhi untuk field
+ * wajib dan pembangunan nilai final dengan omisi field opsional yang tak
+ * terjawab (tidak memfabricasi false/0/0.0). Nilai [Any] hanya Boolean,
+ * Double, Long, String, atau List<String>; pemanggil mengubahnya ke JSON.
+ *
+ * "Terjawab" per tipe ([isAnswered], untuk gerbang wajib):
+ * - opsi (field ber-options, termasuk select/multiselect): ada label non-blank;
+ * - boolean/number/integer tanpa opsi: label ter-parse sebagai tipenya;
+ * - teks: label pertama non-blank.
+ * Opsi bertipe boolean/number/integer memakai nilai opsi hasil mapping
+ * label->value untuk parse.
+ *
+ * Omisi ([buildValues]): boolean/number/integer yang tak ter-parse dan
+ * multiselect kosong dibuang; teks dimasukkan apa adanya bila kunci hadir
+ * (string kosong hasil ketikan--lalu-dihapus adalah jawaban teks yang
+ * dimasukkan), opsi tunggal dimasukkan bila ada pilihan.
+ */
+object OcFormAnswers {
+
+    private fun mappedValues(
+        field: OpenCodeFormFieldUi,
+        labels: List<String>?,
+    ): List<String> =
+        labels.orEmpty().map { lbl ->
+            field.options.firstOrNull { it.label == lbl }?.value ?: lbl
+        }
+
+    fun isAnswered(field: OpenCodeFormFieldUi, labels: List<String>?): Boolean {
+        val values = mappedValues(field, labels)
+        return when (field.type) {
+            "boolean" -> values.firstOrNull()?.toBooleanStrictOrNull() != null
+            "number" -> values.firstOrNull()?.toDoubleOrNull() != null
+            "integer" -> values.firstOrNull()?.toLongOrNull() != null
+            else -> values.any { it.isNotBlank() }
+        }
+    }
+
+    fun hasMissingRequired(
+        fields: List<OpenCodeFormFieldUi>,
+        answers: Map<String, List<String>>,
+    ): Boolean =
+        fields.any { it.required && !isAnswered(it, answers[it.key]) }
+
+    fun buildValues(
+        fields: List<OpenCodeFormFieldUi>,
+        answers: Map<String, List<String>>,
+    ): Map<String, Any> {
+        val out = linkedMapOf<String, Any>()
+        for (field in fields) {
+            val labels = answers[field.key]
+            val values = mappedValues(field, labels)
+            when (field.type) {
+                "multiselect" -> {
+                    val picked = values.filter { it.isNotBlank() }
+                    if (picked.isNotEmpty()) out[field.key] = picked
+                }
+                "boolean" ->
+                    values.firstOrNull()?.toBooleanStrictOrNull()?.let { out[field.key] = it }
+                "number" ->
+                    values.firstOrNull()?.toDoubleOrNull()?.let { out[field.key] = it }
+                "integer" ->
+                    values.firstOrNull()?.toLongOrNull()?.let { out[field.key] = it }
+                else -> {
+                    // Kunci hadir = pengguna berinteraksi (teks diketik opsi
+                    // dipilih); teks kosong tetap jawaban teks. Tanpa kunci
+                    // = tak terjawab -> omisi.
+                    if (labels != null) {
+                        values.firstOrNull()?.let { out[field.key] = it }
+                    }
+                }
+            }
+        }
+        return out
+    }
 }
