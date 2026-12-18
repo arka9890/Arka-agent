@@ -36,11 +36,6 @@ impl NumSpec {
         max: core::MAX_TOOL_ROUNDS_LIMIT as u64,
         default: core::DEFAULT_MAX_TOOL_ROUNDS as u64,
     };
-    pub const CONTEXT: NumSpec = NumSpec {
-        min: core::CONTEXT_BUDGET_MIN as u64,
-        max: core::CONTEXT_BUDGET_MAX as u64,
-        default: core::DEFAULT_CONTEXT_BUDGET as u64,
-    };
     pub const OUTPUT: NumSpec = NumSpec {
         min: core::TOOL_OUTPUT_CHARS_MIN as u64,
         max: core::TOOL_OUTPUT_CHARS_MAX as u64,
@@ -131,7 +126,6 @@ pub struct Prefs {
     pub background_run: bool,
     pub auto_summary: bool,
     pub max_tool_rounds: String,
-    pub context_budget: String,
     pub tool_output_chars: String,
     pub chat_timeout_secs: String,
     pub tool_timeout_secs: String,
@@ -151,7 +145,6 @@ impl Default for Prefs {
             background_run: flag("background_run"),
             auto_summary: flag("auto_summary"),
             max_tool_rounds: get_or("max_tool_rounds"),
-            context_budget: get_or("context_budget"),
             tool_output_chars: get_or("tool_output_chars"),
             chat_timeout_secs: get_or("chat_timeout_secs"),
             tool_timeout_secs: get_or("tool_timeout_secs"),
@@ -198,7 +191,6 @@ impl Prefs {
 
         for (key, spec, raw) in [
             ("max_tool_rounds", NumSpec::ROUNDS, &self.max_tool_rounds),
-            ("context_budget", NumSpec::CONTEXT, &self.context_budget),
             (
                 "tool_output_chars",
                 NumSpec::OUTPUT,
@@ -232,7 +224,6 @@ impl Prefs {
             background_run: false,
             auto_summary: true,
             max_tool_rounds: NumSpec::ROUNDS.default.to_string(),
-            context_budget: NumSpec::CONTEXT.default.to_string(),
             tool_output_chars: NumSpec::OUTPUT.default.to_string(),
             chat_timeout_secs: NumSpec::TIMEOUT.default.to_string(),
             tool_timeout_secs: NumSpec::TOOL_TIMEOUT.default.to_string(),
@@ -287,8 +278,6 @@ mod tests {
         assert_eq!(NumSpec::ROUNDS.parse("3000"), Err(NumError::TooLarge));
         assert_eq!(NumSpec::ROUNDS.parse(" 40 "), Ok(40));
 
-        assert_eq!(NumSpec::CONTEXT.parse("3999"), Err(NumError::TooSmall));
-        assert_eq!(NumSpec::CONTEXT.parse("128001"), Err(NumError::TooLarge));
         assert_eq!(NumSpec::OUTPUT.parse("999"), Err(NumError::TooSmall));
         assert_eq!(NumSpec::OUTPUT.parse("20001"), Err(NumError::TooLarge));
         assert_eq!(NumSpec::TIMEOUT.parse("59"), Err(NumError::TooSmall));
@@ -303,7 +292,10 @@ mod tests {
         // Bawaan harus selalu lolos validasi rentang UI — kalau tidak,
         // tab Setelan akan menampilkan "Terlalu kecil" tepat setelah dibuka.
         assert_eq!(NumSpec::ROUNDS.parse(&p.max_tool_rounds), Ok(40));
-        assert_eq!(NumSpec::CONTEXT.parse(&p.context_budget), Ok(24_000));
+        assert!(
+            !core::defaults().contains_key("context_budget"),
+            "anggaran konteks tidak lagi diatur manual; core yang menentukan"
+        );
         assert_eq!(NumSpec::OUTPUT.parse(&p.tool_output_chars), Ok(4_000));
         assert_eq!(NumSpec::TIMEOUT.parse(&p.chat_timeout_secs), Ok(900));
         assert_eq!(NumSpec::TOOL_TIMEOUT.parse(&p.tool_timeout_secs), Ok(120));

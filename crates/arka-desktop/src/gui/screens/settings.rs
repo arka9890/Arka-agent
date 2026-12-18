@@ -787,17 +787,6 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             ui,
             lang,
             colors,
-            "Batas konteks (token)",
-            "Context budget (tokens)",
-            "コンテキスト上限 (トークン)",
-            &mut state.prefs.context_budget,
-            NumSpec::CONTEXT,
-            "",
-        );
-        num(
-            ui,
-            lang,
-            colors,
             "Batas output tool (karakter)",
             "Tool output limit (characters)",
             "ツール出力上限 (文字)",
