@@ -1063,8 +1063,8 @@ fn window_from_name(model: &str) -> Option<usize> {
 /// Tabel keluarga model yang beredar umum di gateway.
 ///
 /// Ini tebakan terakhir, jadi nilainya dibatasi anggaran aman oleh pemanggil
-/// (≈60% dari sini, maksimum 128k). Kalau meleset, mekanisme retry konteks
-/// yang sudah ada akan memangkas anggaran sendiri.
+/// (60% dari sini, tanpa cap atas; retry konteks menanganinya bila tebakan
+/// meleset).
 fn window_from_family(model: &str) -> Option<usize> {
     // Nama gateway sering berupa `vendor/model`.
     let m = model.rsplit('/').next().unwrap_or(model).to_lowercase();

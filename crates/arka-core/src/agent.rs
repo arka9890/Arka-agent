@@ -1685,20 +1685,15 @@ Kalau tugas di luar kemampuanmu, katakan terus terang.",
 
 /// Anggaran konteks untuk satu chat.
 ///
-/// Kalau pengguna mematikan otomatis atau sudah mengubah "Batas konteks"
-/// secara manual, angka itulah yang dipakai. Selain itu ikuti jendela konteks
-/// model yang terdeteksi (60% ruangnya, menyisakan tempat untuk jawaban baru
-/// dan system prompt) supaya konteks tidak dipangkas sia-sia pada model besar.
+/// Selalu mengikuti jendela konteks model yang terdeteksi (60% ruangnya,
+/// menyisakan tempat untuk jawaban baru dan system prompt), dengan lantai
+/// [`settings::CONTEXT_BUDGET_MIN`] dan tanpa cap atas. Setelan manual lama
+/// (`context_budget`/`context_auto` di DB) diabaikan. Kalau jendela model
+/// tidak terdeteksi, dipakai [`settings::CONTEXT_BUDGET_FALLBACK`].
 fn effective_context_budget(p: &AiProvider, model: &str) -> usize {
-    let manual = settings::context_budget();
-    if !settings::context_auto() || manual != settings::DEFAULT_CONTEXT_BUDGET {
-        return manual;
-    }
     match ai::context_window(p, model) {
-        Some(window) => {
-            (window * 6 / 10).clamp(settings::CONTEXT_BUDGET_MIN, settings::CONTEXT_BUDGET_MAX)
-        }
-        None => manual,
+        Some(window) => (window * 6 / 10).max(settings::CONTEXT_BUDGET_MIN),
+        None => settings::CONTEXT_BUDGET_FALLBACK,
     }
 }
 
@@ -2839,5 +2834,40 @@ mod tests {
         );
         assert_eq!(outcome, PersistOutcome::Saved(String::new()));
         assert!(log.borrow().is_empty(), "persist=false tidak menulis apa pun");
+    }
+
+    /// Provider uji ber-`api_key` kosong supaya deteksi jendela murni lokal
+    /// (tanpa jaringan). `base_url` unik per test karena cache deteksi
+    /// di `ai::context_window` bersifat per proses (kunci `base_url|model`).
+    fn test_provider(base_url: &str) -> AiProvider {
+        AiProvider {
+            id: String::new(),
+            name: "Uji".into(),
+            kind: "openai".into(),
+            base_url: base_url.into(),
+            api_key: String::new(),
+            model: String::new(),
+            models: Vec::new(),
+            is_default: false,
+            created_at: 0,
+            key_unreadable: false,
+        }
+    }
+
+    #[test]
+    fn budget_follows_detected_window_without_cap() {
+        let p = test_provider("https://test.invalid/gemini");
+        // Keluarga gemini-2 → jendela 1.000.000; 60% = 600.000, bukan 128.000.
+        assert_eq!(effective_context_budget(&p, "gemini-2.0-flash"), 600_000);
+    }
+
+    #[test]
+    fn budget_unknown_model_falls_back_to_128k() {
+        let p = test_provider("https://test.invalid/unknown");
+        assert_eq!(
+            effective_context_budget(&p, "model-asing-tanpa-ket"),
+            settings::CONTEXT_BUDGET_FALLBACK
+        );
+        assert_eq!(settings::CONTEXT_BUDGET_FALLBACK, 128_000);
     }
 }

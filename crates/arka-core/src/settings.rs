@@ -22,12 +22,14 @@ pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 40;
 /// menjadi pengendali durasi sebenarnya, jadi angka besar di sini aman.
 pub const MAX_TOOL_ROUNDS_LIMIT: usize = 2000;
 
-/// Anggaran token konteks bawaan. Riwayat di atas angka ini diringkas lebih
-/// dulu sebelum dikirim, supaya model kecil (mis. anggota combo OmniRoute
-/// 8k/32k) tidak memotong awal percakapan.
-pub const DEFAULT_CONTEXT_BUDGET: usize = 24_000;
+/// Anggaran token konteks minimum. Dipakai sebagai lantai hasil 60%
+/// jendela model, dan oleh jalur retry pemotongan konteks di agent loop.
 pub const CONTEXT_BUDGET_MIN: usize = 4_000;
-pub const CONTEXT_BUDGET_MAX: usize = 128_000;
+
+/// Anggaran token konteks cadangan saat jendela model tidak terdeteksi.
+/// Bukan cap: model yang jendelanya terdeteksi boleh memakai anggaran
+/// lebih besar dari angka ini.
+pub const CONTEXT_BUDGET_FALLBACK: usize = 128_000;
 
 /// Batas karakter output tool per perintah. Output besar mempercepat
 /// konteks penuh dan membuat model kehilangan instruksi awal.
@@ -94,10 +96,8 @@ pub fn defaults() -> HashMap<&'static str, String> {
         // Ringkas otomatis riwayat lama supaya konteks tidak hilang saat
         // model/router punya context window kecil.
         ("auto_summary", "true".to_string()),
-        ("context_budget", "24000".to_string()),
         ("tool_output_chars", "4000".to_string()),
         ("chat_timeout_secs", "900".to_string()),
-        ("context_auto", "true".to_string()),
         ("tool_timeout_secs", "120".to_string()),
     ])
 }
@@ -152,23 +152,6 @@ pub fn system_prompt() -> String {
 /// Ringkas otomatis riwayat lama (default aktif).
 pub fn auto_summary() -> bool {
     get("auto_summary")
-        .map(|v| v.trim() != "false")
-        .unwrap_or(true)
-}
-
-/// Anggaran token konteks, sudah dijepit ke rentang aman.
-pub fn context_budget() -> usize {
-    get("context_budget")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(CONTEXT_BUDGET_MIN, CONTEXT_BUDGET_MAX))
-        .unwrap_or(DEFAULT_CONTEXT_BUDGET)
-}
-
-/// Anggaran konteks otomatis mengikuti jendela konteks model (default aktif).
-///
-/// Matikan kalau mau memakai angka "Batas konteks" berapa pun modelnya.
-pub fn context_auto() -> bool {
-    get("context_auto")
         .map(|v| v.trim() != "false")
         .unwrap_or(true)
 }
@@ -285,10 +268,12 @@ mod tests {
         assert_eq!(d.get("max_tool_rounds").map(String::as_str), Some("40"));
         assert_eq!(d.get("system_prompt").map(String::as_str), Some(""));
         assert_eq!(d.get("auto_summary").map(String::as_str), Some("true"));
-        assert_eq!(d.get("context_budget").map(String::as_str), Some("24000"));
+        // Anggaran konteks selalu otomatis dari jendela model; kunci manual
+        // lama tidak lagi punya default (nilai lama di DB diabaikan).
+        assert!(!d.contains_key("context_budget"));
+        assert!(!d.contains_key("context_auto"));
         assert_eq!(d.get("tool_output_chars").map(String::as_str), Some("4000"));
         assert_eq!(d.get("chat_timeout_secs").map(String::as_str), Some("900"));
-        assert_eq!(d.get("context_auto").map(String::as_str), Some("true"));
         assert_eq!(d.get("tool_timeout_secs").map(String::as_str), Some("120"));
         assert!(!d.get("workspace_path").unwrap().is_empty());
     }
@@ -308,10 +293,8 @@ mod tests {
     #[test]
     fn context_settings_fall_back_to_defaults() {
         assert!(auto_summary());
-        assert_eq!(context_budget(), DEFAULT_CONTEXT_BUDGET);
         assert_eq!(tool_output_chars(), DEFAULT_TOOL_OUTPUT_CHARS);
         assert_eq!(chat_timeout_secs(), DEFAULT_CHAT_TIMEOUT_SECS);
-        assert!(context_auto());
         assert_eq!(tool_timeout_secs(), DEFAULT_TOOL_TIMEOUT_SECS);
     }
 }
