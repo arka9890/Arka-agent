@@ -102,8 +102,6 @@ fun SettingsScreen(vm: MainViewModel) {
     var roundsDraft by remember { mutableStateOf("40") }
     var showPromptDialog by remember { mutableStateOf(false) }
     var promptDraft by remember { mutableStateOf("") }
-    var showBudgetDialog by remember { mutableStateOf(false) }
-    var budgetDraft by remember { mutableStateOf("24000") }
     var showToolOutputDialog by remember { mutableStateOf(false) }
     var toolOutputDraft by remember { mutableStateOf("4000") }
     var showTimeoutDialog by remember { mutableStateOf(false) }
@@ -256,53 +254,6 @@ fun SettingsScreen(vm: MainViewModel) {
                     style = MaterialTheme.typography.labelSmall,
                     color = clay.muted,
                 )
-                Spacer(Modifier.height(Space.sm))
-                ToggleRow(
-                    label = tr(
-                        "Sesuaikan konteks otomatis",
-                        "Match context to model",
-                        "モデルに合わせてコンテキストを自動調整",
-                    ),
-                    checked = settings["context_auto"] != "false",
-                    onChange = { vm.updateSetting("context_auto", it.toString()) },
-                )
-                Text(
-                    tr(
-                        "Anggaran konteks mengikuti jendela konteks model yang terdeteksi (endpoint /models, nama model, atau keluarga model), jadi model besar tidak dipaksa meringkas riwayat dan model kecil tidak kena error konteks. Matikan untuk memakai 'Batas konteks' berapa pun modelnya.",
-                        "The context budget follows the model's detected context window (via /models, model name, or model family), so big models aren't forced to compact early and small ones don't hit context errors. Turn off to use 'Context budget' regardless of model.",
-                        "コンテキスト上限は検出されたモデルのコンテキストウィンドウ（/models・モデル名・モデルファミリー）に追従します。大きいモデルは早期要約を強いられず、小さいモデルはコンテキストエラーになりません。オフにすると「コンテキスト上限」が常に適用されます。",
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = clay.muted,
-                )
-                Spacer(Modifier.height(Space.sm))
-                val budgetValue = settings["context_budget"]?.toIntOrNull() ?: 24000
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.DataUsage, contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(Space.sm))
-                        Text(tr("Batas konteks", "Context budget", "コンテキスト上限"), style = MaterialTheme.typography.bodyMedium)
-                        }
-                        Text(
-                            tr(
-                                "Perkiraan token yang dikirim per request (4.000–128.000). Dipakai saat otomatis mati atau angka ini diubah.",
-                                "Approximate tokens sent per request (4,000–128,000). Used when auto-match is off or this value is changed.",
-                                "1リクエストあたりの推定トークン数（4,000〜128,000）。自動調整がオフか、この値を変更した場合に適用されます。",
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = clay.muted,
-                        )
-                    }
-                    Spacer(Modifier.width(Space.sm))
-                    TextButton(onClick = { budgetDraft = budgetValue.toString(); showBudgetDialog = true }) {
-                        Text("$budgetValue")
-                    }
-                }
                 Spacer(Modifier.height(Space.sm))
                 val toolCharsValue = settings["tool_output_chars"]?.toIntOrNull() ?: 4000
                 Row(
@@ -862,49 +813,6 @@ fun SettingsScreen(vm: MainViewModel) {
             },
             dismissButton = {
                 TextButton(onClick = { showRoundsDialog = false }) { Text(tr("Batal", "Cancel", "キャンセル")) }
-            },
-        )
-    }
-
-    if (showBudgetDialog) {
-        val parsed = budgetDraft.trim().toIntOrNull()
-        val valid = parsed != null && parsed in 4_000..128_000
-        AlertDialog(
-            onDismissRequest = { showBudgetDialog = false },
-            title = { Text(tr("Batas konteks", "Context budget", "コンテキスト上限")) },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = budgetDraft,
-                        onValueChange = { budgetDraft = it.filter(Char::isDigit).take(6) },
-                        singleLine = true,
-                        label = { Text(tr("Token", "Tokens", "トークン")) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(Space.xs))
-                    Text(
-                        tr(
-                            "4.000–128.000. Default 24.000. Turunkan kalau combo/router sering memakai model berkonteks kecil.",
-                            "4,000–128,000. Default 24,000. Lower it if your combo/router often uses small-context models.",
-                            "4,000〜128,000。既定値は24,000。小さいコンテキストのモデルを使う場合は下げてください。",
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = clay.muted,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = valid,
-                    onClick = {
-                        vm.updateSetting("context_budget", parsed.toString())
-                        showBudgetDialog = false
-                    },
-                ) { Text(tr("Simpan", "Save", "保存")) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showBudgetDialog = false }) { Text(tr("Batal", "Cancel", "キャンセル")) }
             },
         )
     }
