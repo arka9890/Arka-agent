@@ -122,6 +122,23 @@ fn restart_blocked_by(in_flight: &HashSet<String>, caller: Option<&str>) -> bool
     in_flight.iter().any(|id| caller != Some(id.as_str()))
 }
 
+/// Predikat murni: apakah child serve yang masih hidup TIDAK boleh
+/// dibunuh loop kandidat start karena sedang melayani turn lain?
+/// Probe identitas (`healthy_on`) bisa gagal sesaat — timeout di bawah
+/// beban task — sehingga cabang adopsi/restart terlewati dan loop
+/// kandidat membunuh child tanpa syarat: server mati di tengah task
+/// setiap kali start dipanggil jalur lain (kirim sesi lain, muat
+/// riwayat). Turn hanya milik pemanggil sendiri tidak dilindungi:
+/// turn-nya sendiri belum prompt (Begin sesudah ensure), jadi respawn
+/// di workspace yang sama aman.
+fn live_child_protected_by_turns(
+    in_flight: &HashSet<String>,
+    caller: Option<&str>,
+    child_running: bool,
+) -> bool {
+    child_running && restart_blocked_by(in_flight, caller)
+}
+
 /// Pesan penolakan restart beda workspace (bahasa pengguna, sama seperti
 /// desktop).
 fn restart_refusal_error() -> String {
@@ -890,6 +907,14 @@ pub fn update<F: FnMut(i32, &str)>(
     let current = stored_version().or_else(version);
     if !is_newer(&release.version, current.as_deref()) {
         return Ok(current.unwrap_or_else(|| release.version.clone()));
+    }
+    // Update mematikan server: jangan lakukan di tengah turn yang
+    // sedang berjalan — turn itu akan terputus tanpa peringatan.
+    if !in_flight_snapshot().is_empty() {
+        return Err(
+            "Turn OpenCode sedang berjalan. Tunggu selesai atau hentikan turn itu dulu, baru perbarui engine."
+                .to_string(),
+        );
     }
     // was_running memakai healthy_on (= probe == Ours, B-C1): server asing
     // yang kebetulan menjawab 200 di port kita tidak lagi membuat update
@@ -1800,6 +1825,15 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
             stop_inner()?;
         }
     }
+    // Probe identitas di atas bisa gagal sesaat (timeout di bawah beban
+    // task) padahal child kita masih hidup melayani turn terdaftar.
+    // Tanpa penjaga ini loop kandidat di bawah membunuh child tanpa
+    // syarat (`stop_child_silent` per kandidat) — server mati di tengah
+    // task setiap kali start dipanggil jalur lain (kirim sesi lain).
+    // Tolak restart-nya; server yang hidup tidak disentuh.
+    if live_child_protected_by_turns(&in_flight_snapshot(), caller, running()) {
+        return Err(restart_refusal_error());
+    }
     if !is_installed() {
         return Err("Engine belum terpasang. Pasang dulu lewat Setelan → OpenCode.".to_string());
     }
@@ -2054,7 +2088,8 @@ mod tests {
         assign_provider_slugs, build_serve_command, classify_stored_pw, corrupt_backup_path,
         env_name_for_slug, env_pairs_hash, is_opencode_info_payload, parse_config_object,
         parse_http_method, pick_log_candidate, proc_scan_kill_script, provider_slug_base,
-        read_log_tail, resolve_unprotected, restart_blocked_by, serve_env_pairs,
+        live_child_protected_by_turns, read_log_tail, resolve_unprotected, restart_blocked_by,
+        serve_env_pairs,
         serve_log_host_path, strip_jsonc, StoredPw,
     };
     use std::collections::HashSet;
@@ -2120,6 +2155,35 @@ mod tests {
         // Caller None (JNI opencodeStart): turn apa pun menghalangi.
         assert!(restart_blocked_by(&set(&["sesi-a"]), None));
         assert!(restart_blocked_by(&set(&["sesi-a", "sesi-b"]), None));
+    }
+
+    #[test]
+    fn child_hidup_dilindungi_turn_lain_saat_probe_gagal() {
+        // Regresi: probe identitas yang gagal sesaat membuat start_inner
+        // melewati cabang adopsi lalu loop kandidat membunuh child yang
+        // sedang melayani task. Child hidup + turn lain terdaftar harus
+        // dilindungi (start ditolak, server tidak disentuh).
+        let set = |ids: &[&str]| -> HashSet<String> {
+            ids.iter().map(|i| i.to_string()).collect()
+        };
+        // Child hidup, turn sesi lain jalan, pemanggil JNI tanpa turn:
+        // dilindungi.
+        assert!(live_child_protected_by_turns(&set(&["sesi-a"]), None, true));
+        // Child hidup, turn hanya milik pemanggil (Begin sesudah ensure,
+        // belum prompt): respawn aman, tidak dilindungi.
+        assert!(!live_child_protected_by_turns(
+            &set(&["sesi-a"]),
+            Some("sesi-a"),
+            true
+        ));
+        // Child mati: tidak ada yang dilindungi (spawn baru jalan terus).
+        assert!(!live_child_protected_by_turns(
+            &set(&["sesi-a"]),
+            None,
+            false
+        ));
+        // Registry kosong: tidak dilindungi.
+        assert!(!live_child_protected_by_turns(&set(&[]), None, true));
     }
 
     #[test]
