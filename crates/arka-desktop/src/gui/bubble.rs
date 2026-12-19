@@ -1,7 +1,7 @@
 //! Bubble pesan chat: padanan `MessageBubble.kt`.
 //!
 //! Perbedaan warna: pesan pengguna memakai `user_bubble` (accent) dengan teks
-//! putih, jawaban AI memakai `ai_bubble` dengan teks `on_surface`. Keduanya
+//! `on_user_bubble`, jawaban AI memakai `ai_bubble` dengan teks `on_surface`. Keduanya
 //! berbagi sudut & bayangan clay yang sama supaya tidak terlihat seperti dua
 //! aplikasi berbeda.
 
@@ -182,7 +182,7 @@ fn footer(
 ) {
     ui.add_space(theme::SP_XS);
     let dim = if on_accent {
-        Color32::WHITE.gamma_multiply(0.75)
+        colors.on_user_bubble.gamma_multiply(0.75)
     } else {
         colors.muted
     };
@@ -221,7 +221,7 @@ fn footer(
 /// Kutipan reply, ditampilkan di atas isi bubble.
 fn quote(ui: &mut Ui, colors: &ClayColors, text: &str, on_accent: bool) {
     let color = if on_accent {
-        Color32::WHITE.gamma_multiply(0.85)
+        colors.on_user_bubble.gamma_multiply(0.85)
     } else {
         colors.muted
     };
@@ -277,7 +277,7 @@ pub fn show(
                         egui::Label::new(
                             RichText::new(&m.content)
                                 .size(fs(ui, 15.0))
-                                .color(Color32::WHITE),
+                                .color(colors.on_user_bubble),
                         )
                         .wrap(),
                     );

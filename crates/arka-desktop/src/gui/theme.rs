@@ -79,38 +79,42 @@ pub struct ClayColors {
     pub success: Color32,
     pub danger: Color32,
     pub user_bubble: Color32,
+    /// Teks di atas `user_bubble`: putih di terang, navy gelap di gelap (aksen pastel terang).
+    pub on_user_bubble: Color32,
     pub ai_bubble: Color32,
 }
 
 pub const DARK: ClayColors = ClayColors {
-    background: rgb(0x0E1015),
-    surface: rgb(0x171A22),
-    surface_raised: rgb(0x1E222C),
-    accent: rgb(0x8B7CF6),
-    accent_soft: rgb(0x2A2547),
-    on_surface: rgb(0xEDEFF5),
-    muted: rgb(0x8E94A6),
-    shadow_dark: rgb(0x05060A),
-    shadow_light: rgb(0x262B37),
+    background: rgb(0x0B1826),
+    surface: rgb(0x122A3F),
+    surface_raised: rgb(0x1B3A56),
+    accent: rgb(0x79B4E8),
+    accent_soft: rgb(0x1E4066),
+    on_surface: rgb(0xE8F3FC),
+    muted: rgb(0x93AFCC),
+    shadow_dark: rgb(0x050B12),
+    shadow_light: rgb(0x24435F),
     success: rgb(0x4ADE80),
     danger: rgb(0xF87171),
-    user_bubble: rgb(0x8B7CF6),
-    ai_bubble: rgb(0x1E222C),
+    user_bubble: rgb(0x79B4E8),
+    on_user_bubble: rgb(0x0B1826),
+    ai_bubble: rgb(0x1B3A56),
 };
 
 pub const LIGHT: ClayColors = ClayColors {
-    background: rgb(0xF2F3F8),
-    surface: rgb(0xFBFBFE),
+    background: rgb(0xEAF3FC),
+    surface: rgb(0xF8FCFF),
     surface_raised: rgb(0xFFFFFF),
-    accent: rgb(0x6C5CE7),
-    accent_soft: rgb(0xE4E0FF),
-    on_surface: rgb(0x171A22),
-    muted: rgb(0x6B7280),
-    shadow_dark: rgb(0xC7CAD8),
+    accent: rgb(0x2273B8),
+    accent_soft: rgb(0xD9ECFA),
+    on_surface: rgb(0x173750),
+    muted: rgb(0x55748F),
+    shadow_dark: rgb(0xBDD6EE),
     shadow_light: rgb(0xFFFFFF),
     success: rgb(0x16A34A),
     danger: rgb(0xDC2626),
-    user_bubble: rgb(0x6C5CE7),
+    user_bubble: rgb(0x2273B8),
+    on_user_bubble: rgb(0xFFFFFF),
     ai_bubble: rgb(0xFFFFFF),
 };
 
@@ -331,7 +335,10 @@ fn visuals(c: &ClayColors, dark: bool) -> Visuals {
 
     v.widgets.active.bg_fill = c.accent;
     v.widgets.active.weak_bg_fill = c.accent;
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.fg_stroke = Stroke::new(
+        1.0_f32,
+        if dark { c.on_user_bubble } else { Color32::WHITE },
+    );
     v.widgets.active.corner_radius = CornerRadius::same(14);
 
     v.widgets.open = v.widgets.active;
@@ -412,7 +419,7 @@ mod tests {
     }
 
     fn assert_palet(block: &str, c: &ClayColors) {
-        let pairs: [(&str, Color32); 13] = [
+        let pairs: [(&str, Color32); 14] = [
             ("background", c.background),
             ("surface", c.surface),
             ("surfaceRaised", c.surface_raised),
@@ -425,6 +432,7 @@ mod tests {
             ("success", c.success),
             ("danger", c.danger),
             ("userBubble", c.user_bubble),
+            ("onUserBubble", c.on_user_bubble),
             ("aiBubble", c.ai_bubble),
         ];
         for (field, actual) in pairs {

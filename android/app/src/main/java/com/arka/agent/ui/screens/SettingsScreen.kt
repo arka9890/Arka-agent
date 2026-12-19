@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -138,7 +139,7 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("Tampilan", "Appearance", "外観")) {
+            SettingCard(tr("Tampilan", "Appearance", "外観"), icon = Icons.Filled.Palette) {
                 ChoiceRow(
                     label = tr("Tema", "Theme", "テーマ"),
                     options = listOf("system" to tr("Sistem", "System", "システム"), "dark" to tr("Gelap", "Dark", "ダーク"), "light" to tr("Terang", "Light", "ライト")),
@@ -172,10 +173,11 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("Chat", "Chat", "チャット")) {
+            SettingCard(tr("Chat", "Chat", "チャット"), icon = Icons.Filled.ChatBubble) {
                 ToggleRow(
                     label = tr("Gulir otomatis ke pesan terbaru", "Auto-scroll to latest message", "最新メッセージへ自動スクロール"),
                     checked = settings["auto_scroll"] != "false",
+                    icon = Icons.Filled.SwapVert,
                     onChange = { vm.updateSetting("auto_scroll", it.toString()) },
                 )
                 // Notifikasi hanya muncul kalau jawaban datang saat tab Chat
@@ -183,13 +185,14 @@ fun SettingsScreen(vm: MainViewModel) {
                 ToggleRow(
                     label = tr("Notifikasi pesan baru", "New message notifications", "新着メッセージ通知"),
                     checked = settings["notifications"] != "false",
+                    icon = Icons.Filled.Notifications,
                     onChange = { vm.updateSetting("notifications", it.toString()) },
                 )
             }
         }
 
         item {
-            SettingCard(tr("Agent", "Agent", "エージェント")) {
+            SettingCard(tr("Agent", "Agent", "エージェント"), icon = Icons.Filled.SmartToy) {
                 // Batas putaran tool: nilai ini dipakai agent loop di Rust
                 // (`settings::max_tool_rounds`). Terlalu kecil membuat tugas
                 // panjang (clone/build) berhenti di tengah jalan.
@@ -226,6 +229,7 @@ fun SettingsScreen(vm: MainViewModel) {
                 ToggleRow(
                     label = tr("Ringkas otomatis konteks lama", "Auto-compact old context", "古いコンテキストを自動要約"),
                     checked = settings["auto_summary"] != "false",
+                    icon = Icons.Filled.Compress,
                     onChange = { vm.updateSetting("auto_summary", it.toString()) },
                 )
                 Text(
@@ -243,6 +247,7 @@ fun SettingsScreen(vm: MainViewModel) {
                 ToggleRow(
                     label = tr("Jalan di latar belakang", "Run in background", "バックグラウンドで実行"),
                     checked = settings["background_run"] != "false",
+                    icon = Icons.Filled.BatteryChargingFull,
                     onChange = { vm.updateSetting("background_run", it.toString()) },
                 )
                 Text(
@@ -362,7 +367,7 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("MCP", "MCP", "MCP")) {
+            SettingCard(tr("MCP", "MCP", "MCP"), icon = Icons.Filled.Hub) {
                 // Server MCP disimpan sebagai JSON array di tabel settings yang
                 // sama dengan versi Windows (`mcp_servers`), jadi formatnya
                 // persis sama: name, command, args, env, enabled.
@@ -430,7 +435,7 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("OpenCode (engine)", "OpenCode (engine)", "OpenCode（エンジン）")) {
+            SettingCard(tr("OpenCode (engine)", "OpenCode (engine)", "OpenCode（エンジン）"), icon = Icons.Filled.Terminal) {
                 // Engine OpenCode = binary `opencode serve` resmi yang berjalan
                 // di proot (port 4096). Chat Arka Biasa tidak lewat sini;
                 // kartu ini untuk memasang/menyalakan server dan tes prompt.
@@ -618,7 +623,7 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("Baterai & latar belakang", "Battery & background", "バッテリーとバックグラウンド")) {
+            SettingCard(tr("Baterai & latar belakang", "Battery & background", "バッテリーとバックグラウンド"), icon = Icons.Filled.BatteryChargingFull) {
                 // Status di-refresh tiap kali tab dibuka kembali dari dialog
                 // sistem, supaya tombol tidak menampilkan status lama.
                 val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -683,7 +688,7 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("Workspace", "Workspace", "ワークスペース")) {
+            SettingCard(tr("Workspace", "Workspace", "ワークスペース"), icon = Icons.Filled.Folder) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(Space.sm))
@@ -733,7 +738,7 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("Sistem", "System", "システム")) {
+            SettingCard(tr("Sistem", "System", "システム"), icon = Icons.Filled.Memory) {
                 stats?.let { s ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.Memory, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -752,7 +757,7 @@ fun SettingsScreen(vm: MainViewModel) {
         }
 
         item {
-            SettingCard(tr("Tentang", "About", "アプリについて")) {
+            SettingCard(tr("Tentang", "About", "アプリについて"), icon = Icons.Filled.Info) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Arka Agent", style = MaterialTheme.typography.titleSmall)
                     Spacer(Modifier.width(Space.sm))
@@ -991,9 +996,19 @@ private fun validateMcpServers(text: String): String? {
 }
 
 @Composable
-private fun SettingCard(title: String, content: @Composable () -> Unit) {
+private fun SettingCard(
+    title: String,
+    icon: ImageVector? = null,
+    content: @Composable () -> Unit,
+) {
     ClayCard(Modifier.fillMaxWidth()) {
-        Text(title, style = MaterialTheme.typography.titleSmall, color = clay.accent)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = clay.accent)
+                Spacer(Modifier.width(Space.sm))
+            }
+            Text(title, style = MaterialTheme.typography.titleSmall, color = clay.accent)
+        }
         Spacer(Modifier.height(Space.sm))
         content()
     }
@@ -1026,6 +1041,7 @@ private fun ToggleRow(
     label: String,
     checked: Boolean,
     enabled: Boolean = true,
+    icon: ImageVector? = null,
     onChange: (Boolean) -> Unit,
 ) {
     Row(
@@ -1033,11 +1049,25 @@ private fun ToggleRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (enabled) clay.onSurface else clay.muted,
-        )
+        Row(
+            Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    tint = if (enabled) clay.accent else clay.muted,
+                )
+                Spacer(Modifier.width(Space.sm))
+            }
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (enabled) clay.onSurface else clay.muted,
+            )
+        }
         Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
     }
 }

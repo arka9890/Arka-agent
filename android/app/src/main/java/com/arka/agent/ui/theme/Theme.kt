@@ -15,9 +15,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Palet "Claymorphism": ungu lembut sebagai aksen, permukaan bertingkat
- * dengan sudut membulat besar, dan bayangan dua arah (gelap di bawah, terang
- * di atas) supaya kartu terlihat seperti tanah liat yang ditekan.
+ * Palet "Claymorphism biru pastel": biru pastel sebagai aksen mode terang,
+ * biru malam pastel untuk mode gelap; permukaan bertingkat dengan sudut
+ * membulat besar, dan bayangan dua arah (gelap di bawah, terang di atas)
+ * supaya kartu terlihat seperti tanah liat yang ditekan.
  */
 data class ClayColors(
     val background: Color,
@@ -32,38 +33,42 @@ data class ClayColors(
     val success: Color,
     val danger: Color,
     val userBubble: Color,
+    /** Teks di atas [userBubble]: putih di terang, navy gelap di gelap (aksen pastel terang). */
+    val onUserBubble: Color,
     val aiBubble: Color,
 )
 
 private val DarkClay = ClayColors(
-    background = Color(0xFF0E1015),
-    surface = Color(0xFF171A22),
-    surfaceRaised = Color(0xFF1E222C),
-    accent = Color(0xFF8B7CF6),
-    accentSoft = Color(0xFF2A2547),
-    onSurface = Color(0xFFEDEFF5),
-    muted = Color(0xFF8E94A6),
-    shadowDark = Color(0xFF05060A),
-    shadowLight = Color(0xFF262B37),
+    background = Color(0xFF0B1826),
+    surface = Color(0xFF122A3F),
+    surfaceRaised = Color(0xFF1B3A56),
+    accent = Color(0xFF79B4E8),
+    accentSoft = Color(0xFF1E4066),
+    onSurface = Color(0xFFE8F3FC),
+    muted = Color(0xFF93AFCC),
+    shadowDark = Color(0xFF050B12),
+    shadowLight = Color(0xFF24435F),
     success = Color(0xFF4ADE80),
     danger = Color(0xFFF87171),
-    userBubble = Color(0xFF8B7CF6),
-    aiBubble = Color(0xFF1E222C),
+    userBubble = Color(0xFF79B4E8),
+    onUserBubble = Color(0xFF0B1826),
+    aiBubble = Color(0xFF1B3A56),
 )
 
 private val LightClay = ClayColors(
-    background = Color(0xFFF2F3F8),
-    surface = Color(0xFFFBFBFE),
+    background = Color(0xFFEAF3FC),
+    surface = Color(0xFFF8FCFF),
     surfaceRaised = Color(0xFFFFFFFF),
-    accent = Color(0xFF6C5CE7),
-    accentSoft = Color(0xFFE4E0FF),
-    onSurface = Color(0xFF171A22),
-    muted = Color(0xFF6B7280),
-    shadowDark = Color(0xFFC7CAD8),
+    accent = Color(0xFF2273B8),
+    accentSoft = Color(0xFFD9ECFA),
+    onSurface = Color(0xFF173750),
+    muted = Color(0xFF55748F),
+    shadowDark = Color(0xFFBDD6EE),
     shadowLight = Color(0xFFFFFFFF),
     success = Color(0xFF16A34A),
     danger = Color(0xFFDC2626),
-    userBubble = Color(0xFF6C5CE7),
+    userBubble = Color(0xFF2273B8),
+    onUserBubble = Color(0xFFFFFFFF),
     aiBubble = Color(0xFFFFFFFF),
 )
 
@@ -111,7 +116,7 @@ fun ArkaTheme(
     val scheme = if (darkTheme) {
         darkColorScheme(
             primary = clay.accent,
-            onPrimary = Color.White,
+            onPrimary = clay.onUserBubble,
             background = clay.background,
             onBackground = clay.onSurface,
             surface = clay.surface,
@@ -122,7 +127,7 @@ fun ArkaTheme(
     } else {
         lightColorScheme(
             primary = clay.accent,
-            onPrimary = Color.White,
+            onPrimary = clay.onUserBubble,
             background = clay.background,
             onBackground = clay.onSurface,
             surface = clay.surface,

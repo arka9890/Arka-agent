@@ -258,7 +258,7 @@ fun OpenCodeBubble(
                 Text(
                     item.text,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.onSurface,
+                    color = if (isUser) clay.onUserBubble else clay.onSurface,
                 )
             }
             item.tools.forEach { tool ->
@@ -266,7 +266,7 @@ fun OpenCodeBubble(
                 Text(
                     tool,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                    color = if (isUser) clay.onUserBubble else clay.muted,
                 )
             }
             // Aksi pesan: Balas + Salin, sejajar bubble Arka/desktop. Label
@@ -280,7 +280,7 @@ fun OpenCodeBubble(
                             Text(
                                 "↩ " + tr("Balas", "Reply", "返信"),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                                color = if (isUser) clay.onUserBubble else clay.muted,
                             )
                         }
                     }
@@ -290,13 +290,13 @@ fun OpenCodeBubble(
                                 Icons.Outlined.ContentCopy,
                                 tr("Salin pesan", "Copy message", "メッセージをコピー"),
                                 modifier = Modifier.size(14.dp),
-                                tint = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                                tint = if (isUser) clay.onUserBubble else clay.muted,
                             )
                             Spacer(Modifier.width(Space.xs))
                             Text(
                                 tr("Salin", "Copy", "コピー"),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isUser) androidx.compose.ui.graphics.Color.White else clay.muted,
+                                color = if (isUser) clay.onUserBubble else clay.muted,
                             )
                         }
                     }

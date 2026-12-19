@@ -536,9 +536,9 @@ fn opencode_engine(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayC
 // ── Tampilan ──────────────────────────────────────────────────────────────
 
 fn tampilan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
-    ui.label(egui::RichText::new("Tampilan").size(fs(ui, 18.0)).strong());
+    ui.label(egui::RichText::new("◐  Tampilan").size(fs(ui, 18.0)).strong());
     widgets::clay_card(ui, colors, None, |ui| {
-        label(ui, lang, "Tema", "Theme", "テーマ");
+        label_icon(ui, lang, "Tema", "Theme", "テーマ", "◐");
         choice_row(
             ui,
             lang,
@@ -557,7 +557,7 @@ fn tampilan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) 
         );
 
         ui.add_space(theme::SP_MD);
-        label(ui, lang, "Ukuran teks", "Text size", "文字サイズ");
+        label_icon(ui, lang, "Ukuran teks", "Text size", "文字サイズ", "✎");
         choice_row(
             ui,
             lang,
@@ -579,7 +579,7 @@ fn tampilan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) 
         );
 
         ui.add_space(theme::SP_MD);
-        label(ui, lang, "Bahasa", "Language", "言語");
+        label_icon(ui, lang, "Bahasa", "Language", "言語", "Aa");
         choice_row(
             ui,
             lang,
@@ -615,14 +615,16 @@ fn label(ui: &mut Ui, lang: Lang, id: &str, en: &str, ja: &str) {
 }
 
 fn label_icon(ui: &mut Ui, lang: Lang, id: &str, en: &str, ja: &str, icon: &str) {
-    if !icon.is_empty() {
-        ui.label(RichText::new(icon).size(fs(ui, 14.0)));
-    }
-    ui.label(
-        RichText::new(tr(lang, id, en, ja))
-            .size(fs(ui, 14.0))
-            .strong(),
-    );
+    ui.horizontal(|ui| {
+        if !icon.is_empty() {
+            ui.label(RichText::new(icon).size(fs(ui, 14.0)));
+        }
+        ui.label(
+            RichText::new(tr(lang, id, en, ja))
+                .size(fs(ui, 14.0))
+                .strong(),
+        );
+    });
     ui.add_space(theme::SP_XS);
 }
 
@@ -694,7 +696,7 @@ fn pemberitahuan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayCol
             "Muncul hanya bila jendela tidak sedang fokus.",
             "Only shown when the window is not focused.",
             "ウィンドウにフォーカスがない時のみ表示します。",
-            "",
+            "✓",
         );
         toggle(
             ui,
@@ -707,7 +709,7 @@ fn pemberitahuan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayCol
             "Tombol X menyembunyikan jendela ke tray, aplikasi tetap hidup.",
             "The X button hides the window to the tray; the app keeps running.",
             "× ボタンでトレイに隠し、アプリは実行を続けます。",
-            "",
+            "◐",
         );
         toggle(
             ui,
@@ -720,7 +722,7 @@ fn pemberitahuan(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayCol
             "",
             "",
             "",
-            "",
+            "→",
         );
     });
 }
@@ -739,16 +741,22 @@ fn toggle(
     hint_ja: &str,
     icon: &str,
 ) {
-    if !icon.is_empty() {
-        ui.label(RichText::new(icon).size(fs(ui, 14.0)));
-    }
     let label = tr(lang, id, en, ja);
-    ui.checkbox(
-        value,
-        RichText::new(label)
-            .size(fs(ui, 14.0))
-            .color(colors.on_surface),
-    );
+    ui.horizontal(|ui| {
+        if !icon.is_empty() {
+            ui.label(
+                RichText::new(icon)
+                    .size(fs(ui, 14.0))
+                    .color(colors.accent),
+            );
+        }
+        ui.checkbox(
+            value,
+            RichText::new(label)
+                .size(fs(ui, 14.0))
+                .color(colors.on_surface),
+        );
+    });
     if !hint_id.is_empty() {
         ui.add_space(theme::SP_XS);
         ui.label(
@@ -764,7 +772,7 @@ fn toggle(
 
 fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
     ui.add_space(theme::SP_MD);
-    ui.label(egui::RichText::new("Agent").size(fs(ui, 18.0)).strong());
+    ui.label(egui::RichText::new("⚙  Agent").size(fs(ui, 18.0)).strong());
     // Bandingkan terhadap snapshot **saat terakhir disimpan** (`prefs_saved`),
     // bukan clone yang diambil di frame yang sama — clone lalu dibandingkan
     // dengan dirinya sendiri selalu sama, jadi label "belum simpan" tidak
@@ -781,7 +789,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "ツール実行回数の上限",
             &mut state.prefs.max_tool_rounds,
             NumSpec::ROUNDS,
-            "",
+            "⚙",
         );
         num(
             ui,
@@ -792,7 +800,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "ツール出力上限 (文字)",
             &mut state.prefs.tool_output_chars,
             NumSpec::OUTPUT,
-            "",
+            "≡",
         );
         num(
             ui,
@@ -803,7 +811,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "応答タイムアウト (秒)",
             &mut state.prefs.chat_timeout_secs,
             NumSpec::TIMEOUT,
-            "",
+            "●",
         );
         num(
             ui,
@@ -814,7 +822,7 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "コマンドのタイムアウト (秒)",
             &mut state.prefs.tool_timeout_secs,
             NumSpec::TOOL_TIMEOUT,
-            "",
+            "■",
         );
 
         ui.add_space(theme::SP_MD);
@@ -829,16 +837,17 @@ fn agent(ui: &mut Ui, state: &mut AppState, lang: Lang, colors: &ClayColors) {
             "",
             "",
             "",
-            "",
+            "✎",
         );
 
         ui.add_space(theme::SP_SM);
-        label(
+        label_icon(
             ui,
             lang,
             "System prompt",
             "System prompt",
             "システムプロンプト",
+            "→",
         );
         ui.label(
             RichText::new(tr(
@@ -914,11 +923,15 @@ fn num(
     spec: NumSpec,
     icon: &str,
 ) {
-    if !icon.is_empty() {
-        ui.label(RichText::new(icon).size(fs(ui, 14.0)));
-    }
     let parsed = spec.parse(raw);
     ui.horizontal(|ui| {
+        if !icon.is_empty() {
+            ui.label(
+                RichText::new(icon)
+                    .size(fs(ui, 14.0))
+                    .color(colors.accent),
+            );
+        }
         ui.label(
             RichText::new(tr(lang, id, en, ja))
                 .size(fs(ui, 13.5))

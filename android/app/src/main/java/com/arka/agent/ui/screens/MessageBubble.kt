@@ -189,7 +189,7 @@ fun MessageBubble(
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { onJumpToReply(message.replyTo.orEmpty()) }
                         .background(
-                            if (isUser) Color.White.copy(alpha = 0.18f)
+                            if (isUser) clay.onUserBubble.copy(alpha = 0.18f)
                             else clay.accentSoft
                         )
                         .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -203,7 +203,7 @@ fun MessageBubble(
                             }) + " ▾"
                         } ?: tr("Balasan", "Reply", "返信"),
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = if (isUser) Color.White.copy(alpha = 0.9f) else clay.accent,
+                        color = if (isUser) clay.onUserBubble.copy(alpha = 0.9f) else clay.accent,
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
@@ -211,7 +211,7 @@ fun MessageBubble(
                             ?: repliedText?.take(80)
                             ?: tr("Membalas pesan", "Replying to a message", "メッセージに返信"),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isUser) Color.White.copy(alpha = 0.85f) else clay.onSurface,
+                        color = if (isUser) clay.onUserBubble.copy(alpha = 0.85f) else clay.onSurface,
                         maxLines = 2,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
@@ -230,7 +230,7 @@ fun MessageBubble(
             } else {
                 MarkdownText(
                     text = message.content,
-                    color = if (isUser) Color.White else clay.onSurface,
+                    color = if (isUser) clay.onUserBubble else clay.onSurface,
                     showCursor = streaming,
                 )
             }
@@ -253,7 +253,7 @@ fun MessageBubble(
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isUser) {
-                            Color.White.copy(alpha = 0.7f)
+                            clay.onUserBubble.copy(alpha = 0.7f)
                         } else {
                             clay.muted
                         },
