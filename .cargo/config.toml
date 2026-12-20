@@ -1,0 +1,8 @@
+# Exe desktop Windows ditautkan ke CRT secara statis: tanpa ini, biner
+# mengimpor VCRUNTIME140/MSVCP140/api-ms-win-crt dan Windows menolak
+# membukanya di PC baru tanpa VC++ 2015-2022 Redistributable (loader
+# gagal sebelum main() jalan — aplikasi tidak bisa memasang
+# dependensinya sendiri dari dalam proses). Target lain tidak
+# terpengaruh oleh tabel ini.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
