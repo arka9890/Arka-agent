@@ -174,7 +174,7 @@ fn show_startup_error_box(title: &str, msg: &str) {
         .chain(std::iter::once(0))
         .collect();
     unsafe {
-        MessageBoxW(std::ptr::null(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
     }
 }
 
