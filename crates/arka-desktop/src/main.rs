@@ -128,6 +128,80 @@ fn init_db(paths: &paths::AppPaths) -> Result<(), String> {
     Ok(())
 }
 
+/// Tulis kegagalan startup ke `arka-startup.log` di folder data aplikasi.
+/// Kegagalan sebelum jendela muncul hanya terlihat sebagai kedipan
+/// konsol yang langsung tertutup — tanpa catatan ini tidak ada yang
+/// bisa didiagnosis sesudahnya. Best-effort: gagal tulis log tidak
+/// boleh menggagalkan jalur error itu sendiri.
+fn log_startup_error(msg: &str) {
+    use std::io::Write;
+    let path = match paths::get() {
+        Ok(p) => p.data_dir.join("arka-startup.log"),
+        Err(_) => match std::env::var("APPDATA") {
+            Ok(d) => std::path::PathBuf::from(d).join("arka-startup.log"),
+            Err(_) => return,
+        },
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
+/// Tampilkan pesan kegagalan startup sebagai dialog Windows, supaya
+/// tetap terbaca walau jendela konsol sudah tertutup. No-op di luar
+/// Windows.
+#[cfg(windows)]
+fn show_startup_error_box(title: &str, msg: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let t: Vec<u16> = std::ffi::OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let m: Vec<u16> = std::ffi::OsStr::new(msg)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MessageBoxW(std::ptr::null(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error_box(_title: &str, _msg: &str) {}
+
+/// Pasang panic hook yang ikut mencatat pesan panic ke log startup
+/// sebelum hook bawaan mencetaknya ke stderr. Tanpa ini, panic saat
+/// startup hanya terlihat sebagai kedipan konsol.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        let payload: &str = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(panic tanpa pesan)");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        log_startup_error(&format!("panic: {payload} ({loc})"));
+    }));
+}
+
 /// Buka jendela UI.
 ///
 /// Shell didaftarkan secara *best effort*: kalau PowerShell tidak ada (mis.
@@ -136,6 +210,7 @@ fn init_db(paths: &paths::AppPaths) -> Result<(), String> {
 fn run_ui() -> i32 {
     if let Err(e) = bootstrap_paths() {
         eprintln!("{e}");
+        log_startup_error(&e);
         return 2;
     }
     if cfg!(windows) {
@@ -152,6 +227,7 @@ fn run_ui() -> i32 {
         Ok(p) => p.clone(),
         Err(e) => {
             eprintln!("{e}");
+            log_startup_error(&e);
             return 2;
         }
     };
@@ -171,32 +247,58 @@ fn run_ui() -> i32 {
         Err(e) => eprintln!("database tidak siap: {e}"),
     }
 
-    let opts = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([900.0, 600.0])
-            .with_title("Arka Agent"),
-        // `persist_window` menyimpan ukuran/posisi jendela; setelan UI
-        // disimpan sendiri lewat `eframe::Storage` (lihat `gui::ArkaGui`).
-        persist_window: true,
-        ..Default::default()
+    // Dua kali percobaan renderer: Glow (OpenGL) lebih dulu seperti
+    // sebelumnya; bila gagal membuat konteks/jendela — khas PC baru
+    // yang driver display-nya masih bawaan Windows (Basic Display
+    // Adapter, tanpa OpenGL ES 3) — ulangi dengan Wgpu (DirectX 12,
+    // yang punya fallback software WARP bawaan Windows). Kegagalan
+    // di kedua renderer dicatat ke log startup dan ditampilkan
+    // sebagai dialog, supaya tidak hilang sebagai kedipan konsol.
+    let run_with = |renderer: eframe::Renderer, paths: paths::AppPaths| {
+        let opts = eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default()
+                .with_inner_size([1200.0, 800.0])
+                .with_min_inner_size([900.0, 600.0])
+                .with_title("Arka Agent"),
+            // `persist_window` menyimpan ukuran/posisi jendela; setelan UI
+            // disimpan sendiri lewat `eframe::Storage` (lihat `gui::ArkaGui`).
+            persist_window: true,
+            renderer,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "Arka Agent",
+            opts,
+            Box::new(move |cc| {
+                let mut gui = gui::ArkaGui::new(cc, paths);
+                // Sambungkan ke database & buka sesi terakhir. Dipanggil di sini,
+                // bukan di `draw`, supaya test UI tetap jalan tanpa database.
+                gui.bootstrap_data();
+                Ok(Box::new(gui))
+            }),
+        )
     };
 
-    match eframe::run_native(
-        "Arka Agent",
-        opts,
-        Box::new(move |cc| {
-            let mut gui = gui::ArkaGui::new(cc, app_paths);
-            // Sambungkan ke database & buka sesi terakhir. Dipanggil di sini,
-            // bukan di `draw`, supaya test UI tetap jalan tanpa database.
-            gui.bootstrap_data();
-            Ok(Box::new(gui))
-        }),
-    ) {
+    match run_with(eframe::Renderer::Glow, app_paths.clone()) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("UI gagal dibuka: {e}");
-            1
+            let first = format!("UI gagal dibuka dengan renderer OpenGL: {e}");
+            eprintln!("{first}");
+            log_startup_error(&first);
+            match run_with(eframe::Renderer::Wgpu, app_paths.clone()) {
+                Ok(()) => 0,
+                Err(e2) => {
+                    let msg = format!(
+                        "UI gagal dibuka.\n\nOpenGL: {e}\nDirectX/Vulkan: {e2}\n\n\
+                         Rincian juga ditulis ke arka-startup.log di folder data aplikasi \
+                         (%APPDATA%)."
+                    );
+                    eprintln!("{msg}");
+                    log_startup_error(&msg);
+                    show_startup_error_box("Arka Agent gagal dibuka", &msg);
+                    1
+                }
+            }
         }
     }
 }
@@ -347,6 +449,7 @@ fn titipkan_berkas(path: &std::path::Path) -> Result<(), String> {
 }
 
 fn main() {
+    install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = single::parse_args(&args);
 

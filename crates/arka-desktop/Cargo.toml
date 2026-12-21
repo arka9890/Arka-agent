@@ -43,6 +43,7 @@ version = "0.32"
 default-features = false
 features = [
     "glow",           # OpenGL; jalan di GPU lama & software (llvmpipe)
+    "wgpu",           # fallback renderer: DirectX 12/Vulkan (PC baru tanpa driver OpenGL ES 3)
     "default_fonts",  # font bawaan + emoji sebagai fallback
     "persistence",    # simpan ukuran/posisi jendela + setelan UI
     "x11",            # Linux: untuk pengembangan UI (Xvfb) & CI
