@@ -36,6 +36,94 @@ use engine::Msg;
 const SIDEBAR_W: f32 = 248.0;
 const NOTICE_SECS: f64 = 4.0;
 
+/// Satu tombol tab top bar: animasi warna/garis bawah seperti sebelumnya.
+/// Mengembalikan `true` bila diklik; pemanggil yang menetapkan
+/// `state.tab` (di dalam closure panel, `state` dipinjam dua kali bila
+/// fungsi ini menulisnya sendiri).
+fn tab_button(
+    ui: &mut egui::Ui,
+    app: &AppState,
+    colors: &theme::ClayColors,
+    tab: state::Tab,
+) -> bool {
+    let active = app.tab == tab;
+    // Warna dan garis bawah dianimasikan saat tab aktif berpindah;
+    // tata letak tidak berubah.
+    let t = theme::anim(
+        ui.ctx(),
+        egui::Id::new(("tab", tab)),
+        active,
+        theme::MOTION_BASE,
+    );
+    let text = if tab.glyph().is_empty() {
+        tab.label(app.lang)
+    } else {
+        format!("{} {}", tab.glyph(), tab.label(app.lang))
+    };
+    // Responsif: font tab mengecil saat compact supaya kelima tab
+    // muat sebaris di lebar minimum jendela (lihat `top_bar`).
+    let text_size = if theme::is_compact_width(ui.ctx().screen_rect().width()) {
+        12.0
+    } else {
+        14.0
+    };
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .size(theme::fs(ui, text_size))
+            .color(theme::lerp_color(colors.muted, colors.accent, t)),
+    )
+    .fill(theme::lerp_color(colors.surface, colors.accent_soft, t));
+
+    let resp = ui.add(btn);
+    if t > 0.02 {
+        let r = resp.rect;
+        let w = r.width() * t;
+        let y = r.bottom() - 2.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(r.center().x - w / 2.0, y),
+                egui::pos2(r.center().x + w / 2.0, y),
+            ],
+            egui::Stroke::new(2.0f32, theme::with_alpha(colors.accent, t)),
+        );
+    }
+    resp.clicked()
+}
+
+/// Tombol ganti tema top bar (matahari / setengah lingkaran).
+fn theme_toggle_button(ui: &mut egui::Ui, app: &mut AppState, colors: &theme::ClayColors) {
+    let system_dark =
+        ui.ctx().input(|i| i.raw.system_theme) == Some(egui::Theme::Dark);
+    let dark = app.theme.is_dark(system_dark);
+    let icon = if dark { "\u{2600}" } else { "\u{25D0}" };
+    if ui
+        .add(
+            egui::Button::new(RichText::new(icon).size(theme::fs(ui, 15.0)))
+                .fill(colors.surface),
+        )
+        .on_hover_text(app.tr("Ganti tema", "Toggle theme", "テーマ切替"))
+        .clicked()
+    {
+        let next = if dark {
+            theme::ThemeMode::Light
+        } else {
+            theme::ThemeMode::Dark
+        };
+        app.theme = next;
+        // Simpan juga ke tabel `settings` (kunci `theme`).
+        // `restore_display` membaca kunci itu saat start, jadi tanpa
+        // baris ini tombol tema di topbar berubah di layar lalu kembali
+        // sendiri setelah aplikasi dibuka ulang — beda dengan tab
+        // Setelan yang sudah menulis kunci yang sama.
+        let key = screens::settings::theme_key(next);
+        app.prefs.theme = key.to_string();
+        // Tulis langsung kunci `theme` saja, bukan `apply_prefs`: fungsi
+        // itu ikut menyegarkan auto-scroll dari database dan bisa
+        // membatalkan perubahan lain yang belum ditekan Simpan.
+        let _ = arka_core::settings::set("theme", key);
+    }
+}
+
 pub struct ArkaGui {
     state: AppState,
     /// Ikon tray Windows (tidak ada di Linux/CI, tapi tipenya tetap ada supaya
@@ -664,8 +752,12 @@ impl ArkaGui {
         let mut commit_rename: Option<(String, String)> = None;
         let mut compact: Option<String> = None;
 
+        // Lebar responsif: penuh di jendela normal, menyusut di jendela
+        // kecil supaya konten utama tetap punya ruang (lihat
+        // `theme::sidebar_width`).
+        let sidebar_w = theme::sidebar_width(ctx.screen_rect().width(), SIDEBAR_W);
         egui::SidePanel::left("sidebar")
-            .exact_width(SIDEBAR_W)
+            .exact_width(sidebar_w)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -903,89 +995,34 @@ impl ArkaGui {
                 egui::Margin::symmetric(theme::SP_LG as i8, theme::SP_SM as i8),
             ))
             .show(ctx, |ui| {
+                // Responsif: top bar tetap SATU baris di semua lebar —
+                // baris kedua di dalam panel atas terbukti terpotong
+                // (tinggi panel frame pertama hanya satu baris, test
+                // jendela sempit menangkapnya). Yang berubah saat
+                // compact hanya ukurannya: padding tombol dan jarak
+                // antar-tab dikecilkan di sini, font tab di
+                // `tab_button`, dan sidebar menyusut lebih agresif
+                // (`theme::sidebar_width`) — bersama-sama kelima tab
+                // muat di lebar minimum jendela 640.
+                if theme::is_compact_width(ctx.screen_rect().width()) {
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                }
                 ui.horizontal(|ui| {
                     if !self.state.sidebar_open && ui.small_button("\u{2261}").clicked() {
                         self.state.sidebar_open = true;
                     }
-
                     for tab in state::Tab::ALL {
-                        let active = self.state.tab == tab;
-                        // Warna dan garis bawah dianimasikan saat tab aktif
-                        // berpindah; tata letak tidak berubah.
-                        let t = theme::anim(
-                            ui.ctx(),
-                            egui::Id::new(("tab", tab)),
-                            active,
-                            theme::MOTION_BASE,
-                        );
-                        let text = if tab.glyph().is_empty() {
-                            tab.label(self.state.lang)
-                        } else {
-                            format!("{} {}", tab.glyph(), tab.label(self.state.lang))
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(text)
-                                .size(theme::fs(ui, 14.0))
-                                .color(theme::lerp_color(colors.muted, colors.accent, t)),
-                        )
-                        .fill(theme::lerp_color(colors.surface, colors.accent_soft, t));
-
-                        let resp = ui.add(btn);
-                        if t > 0.02 {
-                            let r = resp.rect;
-                            let w = r.width() * t;
-                            let y = r.bottom() - 2.0;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(r.center().x - w / 2.0, y),
-                                    egui::pos2(r.center().x + w / 2.0, y),
-                                ],
-                                egui::Stroke::new(2.0, theme::with_alpha(colors.accent, t)),
-                            );
-                        }
-                        if resp.clicked() {
+                        if tab_button(ui, &self.state, colors, tab) {
                             self.state.tab = tab;
                         }
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let system_dark =
-                            ctx.input(|i| i.raw.system_theme) == Some(egui::Theme::Dark);
-                        let dark = self.state.theme.is_dark(system_dark);
-                        let icon = if dark { "\u{2600}" } else { "\u{25D0}" };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(icon).size(theme::fs(ui, 15.0)))
-                                    .fill(colors.surface),
-                            )
-                            .on_hover_text(self.state.tr(
-                                "Ganti tema",
-                                "Toggle theme",
-                                "テーマ切替",
-                            ))
-                            .clicked()
-                        {
-                            let next = if dark {
-                                theme::ThemeMode::Light
-                            } else {
-                                theme::ThemeMode::Dark
-                            };
-                            self.state.theme = next;
-                            // Simpan juga ke tabel `settings` (kunci `theme`).
-                            // `restore_display` membaca kunci itu saat start,
-                            // jadi tanpa baris ini tombol tema di topbar
-                            // berubah di layar lalu kembali sendiri setelah
-                            // aplikasi dibuka ulang — beda dengan tab Setelan
-                            // yang sudah menulis kunci yang sama.
-                            let key = screens::settings::theme_key(next);
-                            self.state.prefs.theme = key.to_string();
-                            // Tulis langsung kunci `theme` saja, bukan
-                            // `apply_prefs`: fungsi itu ikut menyegarkan
-                            // auto-scroll dari database dan bisa membatalkan
-                            // perubahan lain yang belum ditekan Simpan.
-                            let _ = arka_core::settings::set("theme", key);
-                        }
-                    });
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            theme_toggle_button(ui, &mut self.state, colors);
+                        },
+                    );
                 });
             });
     }
@@ -1186,7 +1223,12 @@ impl ArkaGui {
                 )
                 .collapsible(false)
                 .resizable(true)
-                .default_width(440.0 * theme::scale_of(ctx))
+                // Responsif: di jendela kecil lebar bawaan 440 bisa
+                // melewati tepi layar; batasi 92% lebar jendela.
+                .default_width(
+                    (440.0 * theme::scale_of(ctx))
+                        .min(ctx.screen_rect().width() * 0.92),
+                )
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(

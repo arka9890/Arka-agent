@@ -27,6 +27,44 @@ pub const SP_XL: f32 = 24.0;
 pub const MOTION_FAST: f32 = 0.10;
 pub const MOTION_BASE: f32 = 0.18;
 
+// ── Breakpoint responsif ────────────────────────────────────────────────────
+//
+// Lebar jendela dalam poin logis (`Context::screen_rect`). Di bawah
+// COMPACT_WIDTH kontrol-kontrol sebaris (tab top bar, sidebar, header
+// chat) mengecil atau disusun bertumpuk supaya tidak ada yang
+// terpotong keluar layar; di lebar normal (> COMPACT_WIDTH) tata letak
+// lama persis dipertahankan.
+
+/// Lebar jendela di bawah ini dianggap compact: top bar mengecil,
+/// sidebar menyusut lebih agresif, header chat bertumpuk dua baris.
+pub const COMPACT_WIDTH: f32 = 760.0;
+
+/// Lebar jendela di bawah ini dianggap sempit: hanya label tambahan
+/// (nama provider di strip komposer) yang disembunyikan.
+pub const NARROW_WIDTH: f32 = 560.0;
+
+/// Apakah lebar jendela ini compact (lihat [`COMPACT_WIDTH`]).
+pub fn is_compact_width(w: f32) -> bool {
+    w < COMPACT_WIDTH
+}
+
+/// Apakah lebar jendela ini sempit (lihat [`NARROW_WIDTH`]).
+pub fn is_narrow_width(w: f32) -> bool {
+    w < NARROW_WIDTH
+}
+
+/// Lebar sidebar untuk lebar jendela `screen_w`: penuh (`full`, 248)
+/// di jendela normal, menyusut proporsional di jendela kecil supaya
+/// konten utama tetap punya ruang — tapi tidak pernah di bawah 180
+/// (judul sesi dan tombol di dalamnya harus tetap terbaca/diklik).
+/// Di jendela compact faktornya lebih kecil (0.32) karena lebar yang
+/// tersisa dipakai bersama top bar — panel atas hanya mendapat lebar
+/// di kanan sidebar.
+pub fn sidebar_width(screen_w: f32, full: f32) -> f32 {
+    let factor = if is_compact_width(screen_w) { 0.32 } else { 0.38 };
+    full.min((screen_w * factor).max(180.0))
+}
+
 /// Interpolasi dua warna (RGBA) untuk animasi hover/aktif.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -470,6 +508,23 @@ mod tests {
         // Context lain tidak terpengaruh.
         let other = Context::default();
         assert!((fs_of(&other, 20.0) - 20.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn breakpoint_responsif_masuk_akal() {
+        // Urutan breakpoint: sempit di dalam compact di dalam normal.
+        assert!(NARROW_WIDTH < COMPACT_WIDTH);
+        assert!(is_narrow_width(320.0));
+        assert!(is_compact_width(320.0));
+        assert!(!is_narrow_width(640.0));
+        assert!(is_compact_width(640.0));
+        assert!(!is_compact_width(1280.0));
+        // Sidebar: penuh di lebar normal (layout lama tidak berubah),
+        // menyusut di jendela kecil (lebih agresif saat compact),
+        // tidak pernah di bawah lantai.
+        assert_eq!(sidebar_width(1280.0, 248.0), 248.0);
+        assert_eq!(sidebar_width(640.0, 248.0), 640.0 * 0.32);
+        assert_eq!(sidebar_width(320.0, 248.0), 180.0);
     }
 
     #[test]

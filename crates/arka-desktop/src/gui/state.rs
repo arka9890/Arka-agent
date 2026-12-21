@@ -384,6 +384,13 @@ pub(crate) fn read_text_prefix(path: &std::path::Path, max_chars: usize) -> Opti
     Some(text.chars().take(max_chars).collect())
 }
 
+/// Jeda (dtk egui) antara kegagalan muat riwayat lokal dan percobaan
+/// ulang otomatisnya. Cukup panjang supaya kegagalan beruntun tidak
+/// men-spawn thread tiap frame, cukup pendek supaya riwayat pulih
+/// sendiri sesudah penyebab sesaatnya (server berpindah workspace)
+/// selesai.
+const LOAD_RETRY_SECS: f64 = 5.0;
+
 /// Batas langkah per sesi dan output per langkah (sama seperti Android).
 const MAX_STEPS: usize = 40;
 const MAX_STEP_OUTPUT: usize = 6_000;
@@ -970,6 +977,15 @@ pub struct OcUiState {
     /// Status + latest sudah pernah diminta sekali (tanpa itu kartu akan
     /// men-spawn thread baru di setiap frame).
     pub checked: bool,
+    /// Waktu (dtk egui) muat-ulang riwayat lokal boleh dicoba lagi
+    /// sesudah kegagalan terakhir. Kegagalan muat TIDAK menandai sesi
+    /// sebagai "sudah dimuat" (dulu begitu, sehingga riwayat sesi yang
+    /// gagal dimuat sekali — mis. karena server sedang di-restart untuk
+    /// turn sesi lain — kosong terus sampai sesi dibuka ulang); sebagai
+    /// gantinya percobaan diulang terbatas sekali per
+    /// [`Self::load_retry_after`] ini supaya UI tidak men-spawn thread
+    /// muat baru tiap frame.
+    pub load_retry_after: f64,
 }
 
 impl Default for OcUiState {
@@ -992,6 +1008,7 @@ impl Default for OcUiState {
             test_reply: String::new(),
             test_busy: false,
             checked: false,
+            load_retry_after: 0.0,
         }
     }
 }
@@ -1839,6 +1856,10 @@ impl AppState {
         // dipertahankan lintas sesi.
         self.chat.oc_messages.clear();
         self.chat.oc_loaded_for = None;
+        // Buka sesi (termasuk buka-ulang) selalu boleh mencoba muat
+        // riwayat lokal segera: kegagalan muat sesi sebelumnya tidak
+        // boleh menahan muatan sesi ini sampai tenggat percobaan ulang.
+        self.oc.load_retry_after = 0.0;
         // Tab File mengikuti workspace sesi yang baru dibuka, bukan pilihan
         // manual dari sesi sebelumnya.
         self.files_ui.session_root = None;
@@ -2915,6 +2936,7 @@ impl AppState {
     pub fn reset_oc_view(&mut self) {
         self.chat.oc_messages.clear();
         self.chat.oc_loaded_for = None;
+        self.oc.load_retry_after = 0.0;
     }
 
     fn oc_msg_view(m: &crate::ocengine::OcMessage) -> MsgView {
@@ -3085,9 +3107,13 @@ impl AppState {
     }
 
     /// Muat pesan sesi OpenCode yang terpetakan ke sesi Arka aktif, sekali
-    /// per sesi. Dipanggil dari `poll_oc` tiap frame; berhenti sendiri
-    /// setelah sesi termuat (atau gagal sekali) supaya UI tidak men-spawn
-    /// thread tiap frame.
+    /// per sesi yang berhasil. Dipanggil dari `poll_oc` tiap frame;
+    /// berhenti sendiri setelah sesi termuat supaya UI tidak men-spawn
+    /// thread tiap frame. Kegagalan muat tidak menandai sesi sebagai
+    /// termuat — percobaan diulang paling cepat 5 detik sesudah
+    /// kegagalan terakhir (`oc.load_retry_after`), jadi kegagalan
+    /// sesaat (server sedang berpindah workspace untuk sesi lain)
+    /// sembuh sendiri tanpa pengguna harus membuka ulang sesi.
     pub fn oc_ensure_local_loaded(&mut self, ctx: &eframe::egui::Context) {
         // Penjaga dari ASAL sesi, bukan picker: picker yang terwarisi
         // cloud (jalur lama) tidak boleh menghentikan pemuatan riwayat
@@ -3099,6 +3125,11 @@ impl AppState {
             return;
         };
         if self.chat.oc_loaded_for.as_deref() == Some(sid.as_str()) {
+            return;
+        }
+        // Kegagalan muat terakhir masih dalam masa jeda percobaan ulang:
+        // jangan spawn thread muat baru tiap frame.
+        if ctx.input(|i| i.time) < self.oc.load_retry_after {
             return;
         }
         if self.oc.is_running(crate::ocengine::JobKind::Load)
@@ -3339,6 +3370,7 @@ impl AppState {
                         Ok(msgs) => {
                             self.chat.oc_messages = Self::oc_convert(&msgs);
                             self.chat.oc_loaded_for = Some(sid);
+                            self.oc.load_retry_after = 0.0;
                             // Server baru saja dipastikan menyala oleh job
                             // load; sekarang ambil modelnya (fetch saat
                             // warm-up bisa gagal/kosong bila dilakukan
@@ -3350,7 +3382,15 @@ impl AppState {
                             }
                         }
                         Err(e) => {
-                            self.chat.oc_loaded_for = Some(sid);
+                            // JANGAN tandai sudah dimuat: kegagalan
+                            // sesaat (mis. server belum selesai berpindah
+                            // workspace untuk turn sesi lain) harus bisa
+                            // dicoba lagi. Jeda 5 detik di
+                            // `oc_ensure_local_loaded` yang mencegah
+                            // spawn thread tiap frame, bukan lencana
+                            // "sudah dimuat" ini.
+                            self.oc.load_retry_after =
+                                ctx.input(|i| i.time) + LOAD_RETRY_SECS;
                             self.notify(e);
                         }
                     }

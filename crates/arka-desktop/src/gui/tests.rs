@@ -1039,6 +1039,114 @@ fn kirim_tanpa_sesi_memberi_notice() {
     assert_eq!(h.state().draft, "halo");
 }
 
+/// Responsif: di jendela compact (640×500, minimum jendela baru) semua
+/// tab tetap sebaris, tergambar utuh, dan bisa diklik; baris sesi di
+/// sidebar yang menyusut tetap bisa diklik untuk pindah sesi; dan
+/// tombol Kirim di sesi tujuan tetap tergambar serta menjalankan jalur
+/// kirimnya — tidak ada yang terpotong keluar layar.
+#[test]
+fn jendela_sempit_tab_sesi_dan_kirim_tetap_bisa_diklik() {
+    let mut h = Harness::with_default_state();
+    h.screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 500.0));
+    h.state_mut().sessions = vec![baris("a", "Sesi A"), baris("b", "Sesi B")];
+    h.state_mut().active_session = Some("a".into());
+    h.state_mut().draft = "halo".into();
+
+    let shapes = h.frame();
+    // Label tab tergambar utuh (find_text gagal bila terpotong hilang)
+    // dan kliknya benar-benar berpindah tab pada susunan compact.
+    let rect = find_text(&shapes, "Setelan");
+    h.click(rect.center());
+    h.frame();
+    assert_eq!(h.state().tab, Tab::Settings);
+
+    let shapes = h.frame();
+    let rect = find_text(&shapes, "Chat");
+    h.click(rect.center());
+    h.frame();
+    assert_eq!(h.state().tab, Tab::Chat);
+
+    // Pindah sesi lewat sidebar yang menyusut.
+    let shapes = h.frame();
+    let rect = find_text(&shapes, "Sesi B");
+    h.click(rect.center());
+    h.frame();
+    assert_eq!(h.state().active_session.as_deref(), Some("b"));
+
+    // Kirim di sesi B: klik sampai ke `send` sesi B — tanpa database
+    // riwayat gagal dibaca, jadi notice "tidak terkirim" muncul dan
+    // draf dipertahankan (bukti tombolnya tidak hilang/terpotong).
+    let shapes = h.frame();
+    let rect = find_text(&shapes, "Kirim");
+    h.click(rect.center());
+    h.frame();
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("tidak terkirim"),
+        "klik Kirim di sesi B tidak sampai ke jalur kirim: {notice:?}"
+    );
+    assert_eq!(h.state().draft, "halo");
+}
+
+/// Muat riwayat lokal yang gagal tidak boleh terkunci sebagai "sudah
+/// dimuat" (dulu begitu: riwayat kosong terus sampai sesi dibuka
+/// ulang). Kegagalan menjadwalkan percobaan ulang 5 detik, dan muat
+/// berikutnya yang berhasil menandai sesi seperti biasa.
+#[test]
+fn muat_lokal_gagal_tidak_terkunci_dan_dijadwalkan_ulang() {
+    let mut h = Harness::with_default_state();
+    h.state_mut().active_session = Some("s1".into());
+    h.state_mut().chat.session_is_local = true;
+    seed_model_lokal(&mut h);
+    // Muat sedang berjalan (dijaga di `oc.running` supaya
+    // `oc_ensure_local_loaded` tidak men-spawn thread server sungguhan
+    // selama test), lalu hasilnya datang sebagai kegagalan.
+    h.state_mut()
+        .oc
+        .running
+        .insert(crate::ocengine::JobKind::Load);
+    let tx = h.state().oc.tx.clone();
+    tx.send(crate::ocengine::JobEvent::Loaded(
+        "s1".into(),
+        Err("server belum siap".into()),
+    ))
+    .unwrap();
+
+    h.frame();
+    assert_eq!(
+        h.state().chat.oc_loaded_for,
+        None,
+        "gagal muat tidak boleh terkunci sebagai termuat"
+    );
+    assert!(
+        h.state().oc.load_retry_after > h.time,
+        "percobaan ulang harus terjadwal ke depan: retry_after={} time={}",
+        h.state().oc.load_retry_after,
+        h.time
+    );
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("server belum siap"),
+        "kegagalan muat harus terlihat: {notice:?}"
+    );
+
+    // Lewat jeda retries: muat berikutnya berjalan dan berhasil —
+    // sesi ditandai termuat seperti jalur sukses biasa.
+    h.advance(6.0);
+    h.state_mut()
+        .oc
+        .running
+        .insert(crate::ocengine::JobKind::Load);
+    tx.send(crate::ocengine::JobEvent::Loaded("s1".into(), Ok(Vec::new())))
+        .unwrap();
+    h.frame();
+    assert_eq!(
+        h.state().chat.oc_loaded_for.as_deref(),
+        Some("s1"),
+        "muat ulang yang berhasil harus menandai sesi termuat"
+    );
+}
+
 /// Drawer sesi: klik baris membuka sesi itu.
 #[test]
 fn sidebar_membuka_sesi_yang_diklik() {

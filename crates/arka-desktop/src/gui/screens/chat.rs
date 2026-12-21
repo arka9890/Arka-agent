@@ -223,6 +223,11 @@ fn running(state: &AppState) -> bool {
 }
 
 fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut Action) {
+    // Responsif: di lebar content compact, picker model dan tombol
+    // sesi baru turun ke baris sendiri di bawah judul — sebaris penuh
+    // akan terpotong keluar tepi kanan di jendela kecil. Di lebar
+    // normal susunannya persis seperti sebelumnya.
+    let compact = theme::is_compact_width(ui.available_width());
     ui.horizontal(|ui| {
         let title = state
             .active_title()
@@ -244,7 +249,29 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
                 .request_repaint_after(std::time::Duration::from_millis(120));
         }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if !compact {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::clay_pill_button(
+                    ui,
+                    colors,
+                    &state.tr("+ Sesi baru", "+ New session", "+ 新しいセッション"),
+                    colors.accent,
+                )
+                .clicked()
+                {
+                    *action = Action::NewSession;
+                }
+                // Satu dropdown saja: model dikelompokkan per provider, jadi
+                // memilih model sekaligus memilih provider-nya.
+                model_picker(ui, state, colors, action);
+            });
+        }
+    });
+
+    if compact {
+        ui.add_space(theme::SP_SM);
+        ui.horizontal(|ui| {
+            model_picker(ui, state, colors, action);
             if widgets::clay_pill_button(
                 ui,
                 colors,
@@ -255,11 +282,8 @@ fn header(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mut A
             {
                 *action = Action::NewSession;
             }
-            // Satu dropdown saja: model dikelompokkan per provider, jadi
-            // memilih model sekaligus memilih provider-nya.
-            model_picker(ui, state, colors, action);
         });
-    });
+    }
 }
 
 /// Dropdown model gabungan: provider dan model dalam satu pilihan.
@@ -343,7 +367,10 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
     if state.chat.model_menu_open {
         let popup_rect_prev = state.chat.model_popup_rect;
         let screen = ui.ctx().screen_rect();
-        let popup_w = 340.0 * scale;
+        // Responsif: popup tidak boleh lebih lebar dari jendela —
+        // di jendela kecil 340px selebar layar penuh.
+        let popup_w =
+            (340.0 * scale).min((screen.max.x - screen.min.x - 16.0).max(160.0));
         let max_x = (screen.max.x - popup_w - 8.0).max(screen.min.x + 8.0);
         let popup_x = (trigger_rect.right() - popup_w).clamp(screen.min.x + 8.0, max_x);
         let area_resp = egui::Area::new(egui::Id::new("model-picker-popup"))
@@ -353,7 +380,7 @@ fn model_picker(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: 
                 egui::Frame::new()
                     .fill(colors.surface_raised)
                     .corner_radius(egui::CornerRadius::same(12))
-                    .stroke(egui::Stroke::new(1.0, colors.shadow_light))
+                    .stroke(egui::Stroke::new(1.0f32, colors.shadow_light))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(popup_w);
@@ -1126,8 +1153,12 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
             // Dihitung dari lebar baris penuh SEBELUM lampir digambar,
             // supaya sisa lebar yang sudah dikurangi egui sesudah
             // lampir tidak terpotong dua kali.
+            // Lantai lebar kotak teks diturunkan ke 72 supaya di
+            // jendela sangat kecil baris lampir+teks tidak meluap
+            // keluar panel; di lebar normal sisa ruangnya jauh di
+            // atas lantai ini sehingga tidak berubah apa pun.
             let text_w =
-                (ui.available_width() - attach_w - theme::SP_SM * scale).max(120.0);
+                (ui.available_width() - attach_w - theme::SP_SM * scale).max(72.0);
             if ui
                 .add(
                     egui::Button::new(RichText::new("+").size(fs(ui, 15.0)))
@@ -1179,6 +1210,10 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
     // di luar ScrollArea, ia selalu tergambar di dalam panel selama
     // ScrollArea di atas tidak pernah mengambil ruang cadangannya.
     ui.add_space(theme::SP_XS);
+    // Responsif: nama provider di strip hanya ditampilkan bila lebar
+    // strip cukup — di jendela sempit label itu yang pertama
+    // mengorbankan tombol Kirim/Stop ke luar panel.
+    let strip_w = ui.available_width();
     ui.horizontal(|ui| {
         let mut auto = state.chat.auto_scroll;
         if ui
@@ -1191,7 +1226,7 @@ fn input_bar(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, action: &mu
         {
             *action = Action::ToggleAutoScroll;
         }
-        if !state.chat.provider_id.is_empty() {
+        if strip_w >= theme::NARROW_WIDTH && !state.chat.provider_id.is_empty() {
             let name = state
                 .chat
                 .providers

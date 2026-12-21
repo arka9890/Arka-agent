@@ -255,7 +255,10 @@ pub fn show(
     m: &MsgView,
     on_reply: &mut Option<String>,
 ) {
-    let max_w = (ui.available_width() * BUBBLE_RATIO).max(160.0);
+    // Lantai 160px hanya berlaku bila muat: di area pesan yang lebih
+    // sempit dari itu bubble tidak boleh meluap keluar panel.
+    let avail_w = ui.available_width();
+    let max_w = (avail_w * BUBBLE_RATIO).max(160.0).min(avail_w.max(80.0));
     let quoted = m.quote.as_deref().unwrap_or("");
     let alpha = appear_alpha(m.created_at);
     if alpha < 1.0 {
@@ -286,7 +289,7 @@ pub fn show(
             });
         } else {
             widgets::clay_panel(ui, colors, colors.ai_bubble, 18, 14, |ui| {
-                ui.set_max_width((ui.available_width() - 4.0).max(120.0));
+                ui.set_max_width((ui.available_width() - 4.0).max(64.0));
                 if !quoted.is_empty() {
                     quote(ui, colors, quoted, false);
                 }
@@ -302,7 +305,7 @@ pub fn show(
 /// Jawaban yang sedang mengalir.
 pub fn streaming(ui: &mut Ui, colors: &ClayColors, text: &str) {
     widgets::clay_panel(ui, colors, colors.ai_bubble, 18, 14, |ui| {
-        ui.set_max_width((ui.available_width() - 4.0).max(120.0));
+        ui.set_max_width((ui.available_width() - 4.0).max(64.0));
         if text.is_empty() {
             typing(ui, colors);
         } else {

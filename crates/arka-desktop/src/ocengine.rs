@@ -196,6 +196,56 @@ fn restart_refusal_error() -> String {
         .to_string()
 }
 
+/// Batas tunggu turn lain yang masih berjalan sebelum restart ditolak
+/// (jalur terakhir sesudah menunggu). Turn lokal punya deadline sendiri
+/// 900 dtk di `run_chat`, jadi menunggu sedikit lebih lama dari itu
+/// membuat turn yang terdaftar sebelum kita hampir selalu selesai lebih
+/// dulu daripada kita menyerah.
+const RESTART_WAIT_TIMEOUT: Duration = Duration::from_secs(960);
+
+/// Interval polling registry saat menunggu turn lain selesai.
+const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Tunggu sampai tidak ada turn terdaftar selain milik `caller`, atau
+/// sampai batas waktu habis / turn pemanggil dibatalkan pengguna.
+///
+/// Dulu cabang restart di `start_inner` langsung menolak turn sesi lain
+/// ("ga bisa chat di sesi lain"): pengguna yang baru mengirim pesan di
+/// sesi B selagi sesi A masih menjawab langsung mendapat error dan
+/// turn-nya mati. Sekarang turn B **mengantre di thread latarnya
+/// sendiri**: ia menunggu turn A selesai, baru server di-restart ke
+/// workspace B dan prompt dikirim. UI tidak pernah menunggu di sini —
+/// semua pemanggil `start_inner` berjalan di thread latar.
+///
+/// Mengembalikan `true` hanya bila registry sudah bebas dari turn lain.
+/// `false` berarti batas waktu habis atau `cancelled` terpasang;
+/// pemanggil wajib memeriksa flag batalnya sendiri untuk membedakan
+/// keduanya (jalur chat mengubah batal menjadi selesai diam-diam).
+/// `snapshot` adalah sumber daftar turn yang sedang berjalan —
+/// dipisah sebagai closure supaya predikat tunggunya bisa diuji tanpa
+/// registry global dan tanpa thread sungguhan.
+fn wait_until_unblocked<F: Fn() -> HashSet<String>>(
+    snapshot: F,
+    caller: Option<&str>,
+    cancelled: Option<&AtomicBool>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let mulai = Instant::now();
+    loop {
+        if !restart_blocked_by(&snapshot(), caller) {
+            return true;
+        }
+        if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return false;
+        }
+        if mulai.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
 // ── Path ────────────────────────────────────────────────────────────────────
 
 /// Folder engine di data dir (`%APPDATA%\ArkaAgent\engine`). Tidak dibuat di
@@ -1145,27 +1195,43 @@ pub fn start() -> Result<String, String> {
 
 /// Nyalakan di workspace sesi Arka tertentu ("" = workspace global). Kalau
 /// server yang sehat sedang berjalan di workspace lain, ia di-restart dengan
-/// cwd baru supaya folder yang dilihat OpenCode sama dengan sesi aktif —
-/// kecuali restart itu ditolak oleh [`restart_blocked_by`] karena sesi
-/// lokal lain sedang menjalankan turn di workspace berbeda (C-I1).
+/// cwd baru supaya folder yang dilihat OpenCode sama dengan sesi aktif.
+/// Bila sesi lokal lain sedang menjalankan turn di workspace berbeda,
+/// restart **menunggu** turn itu selesai lebih dulu (C-I1) — bukan
+/// menolak pemanggil — dan hanya ditolak bila turn itu tidak selesai
+/// juga setelah [`RESTART_WAIT_TIMEOUT`].
 ///
 /// Pemanggil luar (load/model/OAuth/start manual) tidak punya identitas
 /// turn, jadi panggilannya berjalan dengan `caller = None`: turn yang
 /// sedang berjalan dari sesi mana pun menghalangi restart-nya.
 pub fn start_for_workspace(workspace: &str) -> Result<String, String> {
-    start_for_workspace_as(None, workspace)
+    start_for_workspace_as(None, workspace, None)
 }
 
 /// Seperti [`start_for_workspace`], tetapi dengan identitas sesi Arka
-/// pemanggilnya (`Some`). Hanya `run_chat` yang memakai ini: turn-nya
-/// sendiri sudah terdaftar di registry sebelum meminta start, dan
-/// registrasinya tidak boleh menghalangi start-nya sendiri.
-fn start_for_workspace_as(caller: Option<&str>, workspace: &str) -> Result<String, String> {
+/// pemanggilnya (`Some`): turn-nya sendiri sudah terdaftar di registry
+/// sebelum meminta start, dan registrasinya tidak boleh menghalangi
+/// start-nya sendiri. `cancelled` adalah flag batal turn pemanggil
+/// (hanya `run_chat` yang punya): perubahan workspace yang menunggu
+/// turn lain selesai bisa dibatalkan pengguna lewat tombol Stop —
+/// tanpa flag ini antrean itu hanya berhenti di batas waktu.
+///
+/// Pemanggil luar ([`start_for_workspace`]) meneruskan `caller = None`
+/// dan `cancelled = None`.
+fn start_for_workspace_as(
+    caller: Option<&str>,
+    workspace: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, String> {
     let _guard = lock_recover(start_lock());
-    start_inner(workspace.trim(), caller)
+    start_inner(workspace.trim(), caller, cancelled)
 }
 
-fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String> {
+fn start_inner(
+    desired_ws: &str,
+    caller: Option<&str>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<String, String> {
     // Server dari sesi app sebelumnya bisa masih hidup (mis. app ditutup
     // tanpa mematikan server yatim). Kalau teridentifikasi sebagai server
     // OpenCode kita (auth kita diterima + payload /api/info valid) DAN
@@ -1178,13 +1244,30 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
             return Ok(format!("Server sudah berjalan di port {}", current_port()));
         }
         // Cabang satu-satunya yang merestart server yang sehat: di sinilah
-        // turn lokal sesi lain bisa terputus (C-I1). Tolak bila ada turn
-        // terdaftar selain milik pemanggil. Cabang workspace-sama di atas
-        // tidak pernah sampai sini, dan start pertama/tanpa server sehat
-        // tidak masuk cabang ini sama sekali — keduanya tidak pernah
-        // ditolak oleh aturan ini.
+        // turn lokal sesi lain bisa terputus (C-I1). Bila ada turn
+        // terdaftar selain milik pemanggil, TUNGGU turn itu selesai
+        // (terbatas [`RESTART_WAIT_TIMEOUT`]) alih-alih menolak: inilah
+        // yang membuat chat di sesi lain bisa dimulai selagi sesi ini
+        // masih menjawab — turn pemanggil mengantre di thread latarnya,
+        // lalu berjalan sesudah server berpindah workspace. Cabang
+        // workspace-sama di atas tidak pernah sampai sini, dan start
+        // pertama/tanpa server sehat tidak masuk cabang ini sama sekali.
         if restart_blocked_by(&in_flight_snapshot(), caller) {
-            return Err(restart_refusal_error());
+            let bebas = wait_until_unblocked(
+                in_flight_snapshot,
+                caller,
+                cancelled,
+                RESTART_WAIT_TIMEOUT,
+                RESTART_POLL_INTERVAL,
+            );
+            if !bebas {
+                return Err(restart_refusal_error());
+            }
+            // Selama menunggu, jalur lain bisa sudah meluncurkan server
+            // di workspace tujuan: adopsi, jangan restart sia-sia.
+            if desired_ws == launched_workspace() && healthy_on(current_port()) {
+                return Ok(format!("Server sudah berjalan di port {}", current_port()));
+            }
         }
         // Sudah memegang START_LOCK (dari start_for_workspace_as): panggil
         // stop_inner langsung. stop() publik akan mengambil kunci yang
@@ -1196,10 +1279,21 @@ fn start_inner(desired_ws: &str, caller: Option<&str>) -> Result<String, String>
     // Tanpa penjaga ini loop kandidat di bawah membunuh child tanpa
     // syarat (`stop_child_silent` per kandidat) — server mati di tengah
     // task setiap kali start dipanggil jalur lain (muat riwayat sesi
-    // lain, ambil model, kirim sesi lain). Tolak restart-nya; server
-    // yang hidup tidak disentuh.
+    // lain, ambil model, kirim sesi lain). Sama seperti cabang sehat di
+    // atas: tunggu turn-turn itu selesai lebih dulu (terbatas), dan
+    // hanya gagal bila batas waktu habis — server yang hidup tidak
+    // disentuh selama menunggu.
     if live_child_protected_by_turns(&in_flight_snapshot(), caller, running()) {
-        return Err(restart_refusal_error());
+        let bebas = wait_until_unblocked(
+            in_flight_snapshot,
+            caller,
+            cancelled,
+            RESTART_WAIT_TIMEOUT,
+            RESTART_POLL_INTERVAL,
+        );
+        if !bebas {
+            return Err(restart_refusal_error());
+        }
     }
     if !is_installed() {
         return Err("Engine belum terpasang. Pasang dulu lewat Setelan → OpenCode (engine).".to_string());
@@ -2298,12 +2392,27 @@ pub fn run_chat(
     // sebelum start menutup race launch→register: bila dua turn dari
     // workspace berbeda berlomba menyalakan server, yang kalah lock
     // melihat turn pemenang sudah terdaftar saat gilirannya tiba di
-    // cabang restart, dan restart-nya ditolak alih-alih mematikan
-    // server pemenang. Identitas sendiri diteruskan sebagai caller
-    // supaya start kita tidak terhalangi pendaftaran sendiri.
+    // cabang restart, lalu **menunggu** turn pemenang selesai alih-alih
+    // mematikan servernya (dan alih-alih langsung gagal — pengguna bisa
+    // chat di sesi lain selagi sesi ini menjawab). Identitas sendiri
+    // diteruskan sebagai caller supaya start kita tidak terhalangi
+    // pendaftaran sendiri. Flag batal ikut diteruskan supaya tombol
+    // Stop bisa membatalkan antrean tunggu ini juga.
     let _in_flight =
         InFlightGuard::register(in_flight_registry(), job.arka_session.clone());
-    start_for_workspace_as(Some(job.arka_session.as_str()), &job.workspace)?;
+    if let Err(e) = start_for_workspace_as(
+        Some(job.arka_session.as_str()),
+        &job.workspace,
+        Some(cancelled),
+    ) {
+        // Batal selama menunggu/start tidak boleh tampil sebagai error:
+        // semantik lama batal = selesai diam-diam (`Ok`), sama seperti
+        // pemeriksaan `pre_prompt_cancelled` tepat di bawah ini.
+        if pre_prompt_cancelled(cancelled.load(Ordering::SeqCst)) {
+            return Ok(());
+        }
+        return Err(e);
+    }
     // C-I5 (1/2): Stop yang ditekan selama start yang lambat (atau selama
     // menunggu START_LOCK, yang tidak bisa disela) tidak boleh diam-diam
     // berubah menjadi turn yang sungguh berjalan. Belum ada prompt yang
@@ -2543,17 +2652,18 @@ pub fn test_chat(prompt: &str, workspace: &str) -> Result<String, String> {
     // `run_chat`, SEBELUM meminta start, dan teruskan identitas semu itu
     // sebagai caller supaya start sendiri tidak terhalang pendaftaran
     // sendiri. Trade-off yang disadari: selama tes berjalan, turn nyata
-    // lintas-workspace ditolak restart-nya secara terlihat (bukan
-    // membunuh prompt tes di tengah jalan); sebaliknya start tes juga
-    // ditolak selama turn nyata lintas-workspace lain berjalan (sudah
-    // berlaku sebelumnya lewat `caller = None` pada `start_for_workspace`).
+    // lintas-workspace mengantre menunggu tes selesai (bukan membunuh
+    // prompt tes di tengah jalan, bukan pula langsung gagal);
+    // sebaliknya start tes juga menunggu selama turn nyata
+    // lintas-workspace lain berjalan (sudah berlaku sebelumnya lewat
+    // `caller = None` pada `start_for_workspace`).
     // Turn se-workspace tidak pernah terpengaruh aturan ini.
     // Tes Setelan tidak punya entri model pilihan pengguna, jadi tidak ada
     // `apply_model` di sini yang perlu diteruskan (C-M3 hanya menyentuh
     // jalur yang benar-benar menerapkan model).
     let _in_flight =
         InFlightGuard::register(in_flight_registry(), TEST_CHAT_SESSION_ID);
-    start_for_workspace_as(Some(TEST_CHAT_SESSION_ID), workspace)?;
+    start_for_workspace_as(Some(TEST_CHAT_SESSION_ID), workspace, None)?;
     let oc_sid = match settings::get("oc_test_session").filter(|v| !v.trim().is_empty()) {
         // C-I7: kegagalan probe (status lain/transport) diteruskan —
         // peta `oc_test_session` tidak ditimpa sesi baru karenanya.
@@ -3583,6 +3693,99 @@ mod tests {
         ));
         // Registry kosong: tidak dilindungi.
         assert!(!live_child_protected_by_turns(&set(&[]), None, true));
+    }
+
+    #[test]
+    fn tunggu_turn_lain_bebas_langsung_bila_registry_bersih() {
+        // Tidak ada turn lain: tunggu tidak boleh menunggu sama sekali,
+        // termasuk bila yang terdaftar hanya milik pemanggil sendiri.
+        let bebas = wait_until_unblocked(
+            || HashSet::new(),
+            Some("sesi-b"),
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert!(bebas);
+
+        let milik_sendiri = wait_until_unblocked(
+            || HashSet::from(["sesi-b".to_string()]),
+            Some("sesi-b"),
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert!(milik_sendiri);
+    }
+
+    #[test]
+    fn tunggu_turn_lain_menunggu_sampai_turn_itu_selesai() {
+        // Inti perbaikan "chat di sesi lain tidak bisa": turn sesi-b
+        // yang start-nya terhalang turn sesi-a harus MENUNGGU sesi-a
+        // selesai, bukan langsung gagal. Snapshot palsu: sesi-a ada
+        // untuk dua poll pertama, lalu hilang (turn-nya selesai).
+        use std::sync::atomic::AtomicUsize;
+        let calls = AtomicUsize::new(0);
+        let bebas = wait_until_unblocked(
+            || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n < 2 {
+                    HashSet::from(["sesi-a".to_string(), "sesi-b".to_string()])
+                } else {
+                    HashSet::from(["sesi-b".to_string()])
+                }
+            },
+            Some("sesi-b"),
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert!(bebas, "turn lain selesai -> pemanggil harus dibebaskan");
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "harus benar-benar menunggu beberapa poll, bukan lolos instan"
+        );
+    }
+
+    #[test]
+    fn tunggu_turn_lain_gagal_setelah_batas_waktu() {
+        // Turn lain tidak selesai juga: tunggu berhenti di tenggatnya
+        // sendiri (bukan menggantung selamanya), dan hasilnya gagal
+        // sehingga start_inner menolak restart.
+        let started = Instant::now();
+        let bebas = wait_until_unblocked(
+            || HashSet::from(["sesi-a".to_string()]),
+            Some("sesi-b"),
+            None,
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+        );
+        assert!(!bebas);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "tunggu harus berhenti di tenggatnya sendiri"
+        );
+        // Batas produksi memang lebih panjang dari deadline turn (900 dtk).
+        assert!(
+            RESTART_WAIT_TIMEOUT.as_secs() > 900,
+            "batas tunggu harus melewati deadline turn: {RESTART_WAIT_TIMEOUT:?}"
+        );
+    }
+
+    #[test]
+    fn tunggu_turn_lain_berhenti_saat_dibatalkan() {
+        // Tombol Stop selama antre: tunggu berhenti cepat, hasilnya
+        // gagal — `run_chat` mengubahnya menjadi selesai diam-diam
+        // lewat pemeriksaan flag batalnya sendiri.
+        let cancelled = AtomicBool::new(true);
+        let bebas = wait_until_unblocked(
+            || HashSet::from(["sesi-a".to_string()]),
+            Some("sesi-b"),
+            Some(&cancelled),
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+        );
+        assert!(!bebas);
     }
 
     #[test]

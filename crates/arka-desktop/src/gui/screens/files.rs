@@ -276,7 +276,13 @@ fn list(ui: &mut Ui, state: &mut AppState, colors: &ClayColors, root: &std::path
                                 let mut text = draft.clone();
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut text)
-                                        .desired_width(260.0 * scale_of(ui.ctx()))
+                                        // Responsif: kotak rename berbagi baris
+                                        // dengan tombol Simpan/Batal, jadi
+                                        // lebarnya dibatasi ruang yang ada.
+                                        .desired_width(
+                                            (260.0 * scale_of(ui.ctx()))
+                                                .min((ui.available_width() * 0.6).max(90.0)),
+                                        )
                                         .hint_text(state.tr("Nama baru", "New name", "新しい名前")),
                                 );
                                 if resp.changed() {
@@ -750,7 +756,9 @@ fn preview_window(ctx: &egui::Context, state: &mut AppState, colors: &ClayColors
     egui::Window::new(name)
         .collapsible(false)
         .resizable(true)
-        .default_width(720.0 * scale_of(ctx))
+        // Responsif: batasi 94% lebar jendela supaya pratinjau tidak
+        // dimulai dari luar tepi layar di jendela kecil.
+        .default_width((720.0 * scale_of(ctx)).min(ctx.screen_rect().width() * 0.94))
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .open(&mut win_open)
         .show(ctx, |ui| {

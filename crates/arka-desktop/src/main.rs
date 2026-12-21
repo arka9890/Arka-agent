@@ -258,7 +258,11 @@ fn run_ui() -> i32 {
         let opts = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_inner_size([1200.0, 800.0])
-                .with_min_inner_size([900.0, 600.0])
+                // Minimum diturunkan dari 900×600: dengan breakpoint
+                // responsif di `gui::theme` (sidebar menyusut, tab dan
+                // header membungkus), jendela tetap bisa dipakai pada
+                // 640×480 — misalnya di layar kecil atau separuh layar.
+                .with_min_inner_size([640.0, 480.0])
                 .with_title("Arka Agent"),
             // `persist_window` menyimpan ukuran/posisi jendela; setelan UI
             // disimpan sendiri lewat `eframe::Storage` (lihat `gui::ArkaGui`).
